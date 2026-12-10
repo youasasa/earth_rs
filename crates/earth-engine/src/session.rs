@@ -28,6 +28,8 @@ pub struct RenderSession {
     renderer: GlobeRenderer,
     size: (u32, u32),
     base_color: [f32; 4],
+    /// 上次上传的瓦片集版本号。`u64::MAX` 是哨兵，保证第一帧必同步。
+    tile_generation: u64,
 }
 
 impl RenderSession {
@@ -47,6 +49,7 @@ impl RenderSession {
             renderer,
             size: (width, height),
             base_color: config.base_color,
+            tile_generation: u64::MAX,
         })
     }
 
@@ -55,6 +58,10 @@ impl RenderSession {
     /// 两样都在这里上传，是为了让「离屏」与「窗口」走完全相同的资源路径：
     /// 只上传网格不上传影像，画面会退回 UV 网格调试视图，
     /// 而这类分化恰恰是最难排查的 bug 来源。
+    ///
+    /// 这里上传的是**单个整球网格**作为占位：此时还没调用
+    /// [`Engine::update`](crate::Engine::update)，LOD 可见集尚未产生。
+    /// 第一帧 [`Self::prepare`] 会按瓦片集把它替换成分块网格。
     pub fn upload(&mut self, engine: &Engine) -> Result<(), EngineError> {
         self.renderer
             .upload_mesh(&self.ctx, engine.mesh(), self.base_color)?;
@@ -62,24 +69,57 @@ impl RenderSession {
         Ok(())
     }
 
-    /// 把一帧的相机与相对变换上传到 uniform。
+    /// 按当前帧的可见瓦片集同步 GPU 几何。
+    ///
+    /// # 为什么不每帧重建
+    ///
+    /// 相机静止时 LOD 结果逐帧相同，`TileMeshCache::generation` 不变，
+    /// 这里直接返回，零 buffer 重建、零 CPU 网格生成。只有瓦片集真的
+    /// 变化（相机移动 / 缩放 / 层级切换）才整批替换。
+    ///
+    /// 关闭分块 LOD 时什么都不做，`upload` 上传的整球网格保持不变。
+    pub fn sync_tiles(&mut self, engine: &Engine, frame: &FrameState) -> Result<(), EngineError> {
+        if !engine.config().tile_lod.enabled {
+            return Ok(());
+        }
+        if self.tile_generation == engine.tile_generation() {
+            return Ok(());
+        }
+        let meshes = engine.tile_meshes().ordered(&frame.visible_tiles);
+        if meshes.is_empty() {
+            // 极端视角（例如相机被拉到行星内部）可能一个可见瓦片都没有，
+            // 退回整球网格，避免整帧空画面。
+            self.renderer
+                .upload_mesh(&self.ctx, engine.mesh(), self.base_color)?;
+        } else {
+            self.renderer
+                .upload_tiles(&self.ctx, &meshes, self.base_color)?;
+        }
+        self.tile_generation = engine.tile_generation();
+        Ok(())
+    }
+
+    /// 同步本帧几何，并把相机与相对变换上传到 uniform。
     ///
     /// 注意 `set_camera` **只传投影矩阵 P**；视图旋转在
     /// `FrameState.relative.linear` 里。把 `P·V` 传进来会让平移被旋转两次，
     /// 几何直接飞出视野而没有任何报错。
-    pub fn prepare(&self, frame: &FrameState) {
+    pub fn prepare(&mut self, engine: &Engine, frame: &FrameState) -> Result<(), EngineError> {
+        self.sync_tiles(engine, frame)?;
         self.renderer.set_camera(&self.ctx, frame.projection);
         self.renderer
             .set_object(&self.ctx, &frame.relative, self.base_color);
+        Ok(())
     }
 
     /// 绘制到任意目标（窗口 Surface 或离屏纹理）。
     pub fn render_to_view(
-        &self,
+        &mut self,
+        engine: &Engine,
         frame: &FrameState,
         view: &wgpu::TextureView,
     ) -> Result<(), EngineError> {
-        self.prepare(frame);
+        self.prepare(engine, frame)?;
         self.renderer.render(&self.ctx, view)?;
         Ok(())
     }
@@ -90,14 +130,14 @@ impl RenderSession {
     /// 这个坑在 `earth-viewer` 里踩过一次，测试用「与清屏色距离」判定，
     /// 不依赖通道顺序假设。
     pub fn render_offscreen(
-        &self,
+        &mut self,
         engine: &Engine,
         frame: &FrameState,
     ) -> Result<Vec<u8>, EngineError> {
         debug_assert!(engine.mesh().triangle_count() > 0, "上传的网格不能为空");
         let (w, h) = frame.viewport;
         let target = OffscreenTarget::new(&self.ctx, w, h);
-        self.prepare(frame);
+        self.prepare(engine, frame)?;
         self.renderer.render(&self.ctx, &target.view)?;
         let pixels = target.read_back(&self.ctx)?;
         Ok(pixels)
@@ -121,6 +161,16 @@ impl RenderSession {
     /// 当前已上传的影像尺寸。`(1, 1)` 表示未绑定真实影像（调试白纹理）。
     pub fn imagery_size(&self) -> (u32, u32) {
         self.renderer.imagery_size()
+    }
+
+    /// 当前 GPU 上的几何段数，也就是一帧的 draw call 数。
+    pub fn tile_count(&self) -> usize {
+        self.renderer.tile_count()
+    }
+
+    /// 当前上传的索引总数（三角形数 = 索引数 / 3）。
+    pub fn total_index_count(&self) -> u64 {
+        self.renderer.total_index_count()
     }
 
     /// 渲染上下文（供 platform 层创建 Surface 与查询能力）。
@@ -197,5 +247,77 @@ mod tests {
         let frame = engine.update(400, 300).unwrap();
         let pixels = session.render_offscreen(&engine, &frame).unwrap();
         assert_eq!(pixels.len(), 400 * 300 * 4);
+    }
+
+    #[test]
+    fn 分块lod路径真的上传多段几何并出图() {
+        let Some(mut session) = try_session() else {
+            println!("跳过：无可用 GPU");
+            return;
+        };
+        let mut engine = Engine::with_defaults().unwrap();
+        session.upload(&engine).unwrap();
+        assert_eq!(session.tile_count(), 1, "upload 阶段仍是整球占位网格");
+
+        let frame = engine.update(320, 240).unwrap();
+        assert!(!frame.visible_tiles.is_empty());
+        let pixels = session.render_offscreen(&engine, &frame).unwrap();
+
+        assert_eq!(
+            session.tile_count(),
+            frame.visible_tiles.len(),
+            "每个可见瓦片应各上传一段几何"
+        );
+        assert!(session.tile_count() > 1, "分块 LOD 应产生多次 draw call");
+        assert_eq!(
+            session.total_index_count(),
+            u64::from(
+                frame.visible_tiles.len() as u32
+                    * engine.config().tile_lod.segments.index_count() as u32
+            )
+        );
+
+        let mut non_bg = 0usize;
+        for px in pixels.as_chunks::<4>().0 {
+            let dist = ((f64::from(px[0]) - 69.0).powi(2)
+                + (f64::from(px[1]) - 48.0).powi(2)
+                + (f64::from(px[2]) - 39.0).powi(2))
+            .sqrt();
+            if dist > 6.0 {
+                non_bg += 1;
+            }
+        }
+        assert!(non_bg > 1000, "分块拼接后画面仍应有地球，实际 {non_bg}");
+    }
+
+    #[test]
+    fn 静态帧不重复上传瓦片() {
+        let Some(mut session) = try_session() else {
+            println!("跳过：无可用 GPU");
+            return;
+        };
+        let mut engine = Engine::with_defaults().unwrap();
+        session.upload(&engine).unwrap();
+        let f1 = engine.update(320, 240).unwrap();
+        session.render_offscreen(&engine, &f1).unwrap();
+        let count = session.tile_count();
+        let f2 = engine.update(320, 240).unwrap();
+        assert_eq!(f2.stats.tiles_generated, 0);
+        session.render_offscreen(&engine, &f2).unwrap();
+        assert_eq!(session.tile_count(), count, "可见集不变不应重建几何");
+    }
+
+    #[test]
+    fn 关闭lod时单网格仍可出图() {
+        let Some(mut session) = try_session() else {
+            println!("跳过：无可用 GPU");
+            return;
+        };
+        let mut engine = Engine::new(EngineConfig::desktop().without_tile_lod()).unwrap();
+        session.upload(&engine).unwrap();
+        let frame = engine.update(320, 240).unwrap();
+        let pixels = session.render_offscreen(&engine, &frame).unwrap();
+        assert_eq!(session.tile_count(), 1);
+        assert_eq!(pixels.len(), 320 * 240 * 4);
     }
 }

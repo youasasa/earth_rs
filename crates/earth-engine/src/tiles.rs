@@ -1,0 +1,329 @@
+//! 瓦片网格缓存：把 LOD 选出的 `TileId` 变成可上传的 `Mesh`。
+//!
+//! # 为什么需要缓存
+//!
+//! 每个瓦片网格有几百个顶点，一帧几十个瓦片。若每帧重新生成，
+//! 纯 CPU 的三角函数与向量运算会白白吃掉几毫秒；而相机静止时，
+//! 可见集逐帧完全相同，一个顶点都不用重算。
+//!
+//! 缓存按 `TileId` 索引，只在**可见集变化**时递增 `generation`，
+//! `RenderSession` 据此决定要不要重新上传 GPU buffer。这样：
+//!
+//! - 静态画面：零网格生成、零 GPU 上传；
+//! - 相机移动：只为新进入视野的瓦片生成；
+//! - 拉远后细化层级回退：旧瓦片被裁剪，不会无限增长。
+//!
+//! # 无缝拼接的关键
+//!
+//! [`geographic_rect`] 用 `-π + k·dlon` 这种**同一个表达式**计算每条
+//! 边界，使 `east(x)` 与 `west(x+1)` 逐位相等。若改用 `west + dlon`
+//! 之类的递推，浮点误差会让相邻瓦片边界差 1 ULP，栅格化后可能留下
+//! 亚像素裂缝。`tile_mesh` 的单元测试钉住了这一点。
+//!
+//! 0° 经线是 UV 接缝，边界值会被**吸附到精确的 0.0**：否则
+//! `-π + (nx/2)·dlon` 可能算出 `1e-16`，让 `GeoRect` 误判为
+//! 「跨 0° 经线」而拒绝一个合法的东/西半球根瓦片。
+
+use std::collections::{HashMap, HashSet};
+use std::f64::consts::{FRAC_PI_2, PI, TAU};
+
+use earth_formats::{
+    FormatError, Mesh,
+    tile_mesh::{GeoRect, TileSegments, generate_tile_mesh},
+};
+use earth_math::ellipsoid::Ellipsoid;
+use earth_streaming::{MAX_LEVEL, TileId, TilingScheme};
+
+/// 把接近 0 的浮点边界吸附到精确的 0（UV 接缝）。
+fn snap_zero(v: f64) -> f64 {
+    if v.abs() < 1e-12 { 0.0 } else { v }
+}
+
+/// 计算 Geographic 剖分下一个瓦片的经纬度矩形。
+///
+/// 只支持 [`TilingScheme::Geographic`]：WebMercator 的纬度需要反投影，
+/// 且 ±85° 以外没有影像数据，与当前整幅 EPSG:4326 底图不匹配。
+/// 显式拒绝比静默给出错位矩形更安全。
+pub fn geographic_rect(id: TileId) -> Result<GeoRect, FormatError> {
+    if id.scheme != TilingScheme::Geographic {
+        return Err(FormatError::param(
+            "分块网格当前只支持 Geographic 剖分（与等距圆柱影像匹配）",
+        ));
+    }
+    if id.level > MAX_LEVEL {
+        return Err(FormatError::param(format!(
+            "瓦片层级 {} 超过上限 {MAX_LEVEL}",
+            id.level
+        )));
+    }
+    let n = 1u64
+        .checked_shl(id.level)
+        .ok_or_else(|| FormatError::param("层级位移溢出"))?;
+    let nx = n
+        .checked_mul(2)
+        .ok_or_else(|| FormatError::param("列数溢出"))?;
+    let ny = n;
+    if u64::from(id.x) >= nx || u64::from(id.y) >= ny {
+        return Err(FormatError::param("瓦片坐标越界"));
+    }
+
+    let dlon = TAU / nx as f64;
+    let dlat = PI / ny as f64;
+    let west = snap_zero(-PI + id.x as f64 * dlon);
+    let east = snap_zero(-PI + (id.x + 1) as f64 * dlon);
+    let south = -FRAC_PI_2 + id.y as f64 * dlat;
+    let north = -FRAC_PI_2 + (id.y + 1) as f64 * dlat;
+    GeoRect::new(west, south, east, north)
+}
+
+/// 瓦片网格缓存。
+#[derive(Debug)]
+pub struct TileMeshCache {
+    meshes: HashMap<TileId, Mesh>,
+    last_ids: Vec<TileId>,
+    generation: u64,
+    max_entries: usize,
+    generated_total: u64,
+}
+
+impl TileMeshCache {
+    /// 创建缓存。`max_entries` 是常驻网格数上限，超过后按当前可见集裁剪。
+    pub fn new(max_entries: usize) -> Self {
+        Self {
+            meshes: HashMap::new(),
+            last_ids: Vec::new(),
+            generation: 0,
+            max_entries: max_entries.max(1),
+            generated_total: 0,
+        }
+    }
+
+    /// 用桌面默认容量创建（可见瓦片上限的 2 倍，留出 LOD 过渡的余量）。
+    pub fn with_defaults() -> Self {
+        Self::new(1024)
+    }
+
+    /// 确保 `ids` 中每个瓦片都有网格，返回本帧新生成的数量。
+    ///
+    /// 可见集变化时递增 `generation`；同一可见集重复调用不会重复生成，
+    /// 也不会重复递增（否则静态画面每帧都会重建 GPU buffer）。
+    pub fn ensure(
+        &mut self,
+        ids: &[TileId],
+        ellipsoid: &Ellipsoid,
+        segments: TileSegments,
+    ) -> Result<u64, FormatError> {
+        if self.last_ids != ids {
+            self.generation = self.generation.wrapping_add(1);
+            self.last_ids = ids.to_vec();
+        }
+
+        let mut created = 0u64;
+        for &id in ids {
+            if self.meshes.contains_key(&id) {
+                continue;
+            }
+            let rect = geographic_rect(id)?;
+            let mesh = generate_tile_mesh(ellipsoid, rect, segments)?;
+            self.meshes.insert(id, mesh);
+            created += 1;
+        }
+        self.generated_total = self.generated_total.saturating_add(created);
+
+        if self.meshes.len() > self.max_entries {
+            let keep: HashSet<TileId> = ids.iter().copied().collect();
+            self.meshes.retain(|k, _| keep.contains(k));
+        }
+        Ok(created)
+    }
+
+    /// 按 `ids` 的顺序取出网格引用，供 `GlobeRenderer::upload_tiles`。
+    ///
+    /// 缺失的 id（正常情况下不会发生）被跳过而不是 panic：宁可少画
+    /// 一个瓦片，也不能让整帧渲染因为一个缓存 miss 而崩溃。
+    pub fn ordered<'a>(&'a self, ids: &[TileId]) -> Vec<&'a Mesh> {
+        ids.iter().filter_map(|id| self.meshes.get(id)).collect()
+    }
+
+    /// 当前可见集版本号。
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// 常驻网格数。
+    pub fn len(&self) -> usize {
+        self.meshes.len()
+    }
+
+    /// 是否为空。
+    pub fn is_empty(&self) -> bool {
+        self.meshes.is_empty()
+    }
+
+    /// 累计生成的网格数（用于性能诊断）。
+    pub fn generated_total(&self) -> u64 {
+        self.generated_total
+    }
+
+    /// 清空缓存。
+    pub fn clear(&mut self) {
+        self.meshes.clear();
+        self.last_ids.clear();
+        self.generation = self.generation.wrapping_add(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn e() -> Ellipsoid {
+        Ellipsoid::WGS84
+    }
+
+    fn l2_tiles() -> Vec<TileId> {
+        // Geographic level 2：8 列 × 4 行，全部瓦片
+        let mut out = Vec::new();
+        for y in 0..4 {
+            for x in 0..8 {
+                out.push(TileId::new(TilingScheme::Geographic, 2, x, y).unwrap());
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn 矩形覆盖全球且接壤处逐位一致() {
+        let ids = l2_tiles();
+        let rects: Vec<GeoRect> = ids.iter().map(|&id| geographic_rect(id).unwrap()).collect();
+        // 所有瓦片都能通过 GeoRect 校验（含 0° 接缝吸附）
+        assert_eq!(rects.len(), 32);
+        // 同一行相邻列：east(x) == west(x+1)
+        for y in 0..4 {
+            for x in 0..7 {
+                let a = rects[y * 8 + x];
+                let b = rects[y * 8 + x + 1];
+                assert_eq!(a.east, b.west, "行 {y} 列 {x} 经度边界应逐位一致");
+            }
+        }
+        // 同一列相邻行：north(y) == south(y+1)
+        for y in 0..3 {
+            for x in 0..8 {
+                let a = rects[y * 8 + x];
+                let b = rects[(y + 1) * 8 + x];
+                assert_eq!(a.north, b.south, "行 {y} 列 {x} 纬度边界应逐位一致");
+            }
+        }
+        assert_eq!(rects[0].west, -PI);
+        assert_eq!(rects[7].east, PI);
+        assert_eq!(rects[0].south, -FRAC_PI_2);
+        assert_eq!(rects[24].north, FRAC_PI_2);
+    }
+
+    #[test]
+    fn 零度经线边界精确为零且不跨接缝() {
+        let west_half = TileId::new(TilingScheme::Geographic, 1, 1, 0).unwrap();
+        let east_half = TileId::new(TilingScheme::Geographic, 1, 2, 0).unwrap();
+        let a = geographic_rect(west_half).unwrap();
+        let b = geographic_rect(east_half).unwrap();
+        assert_eq!(a.east, 0.0);
+        assert_eq!(b.west, 0.0);
+        assert!(a.west < 0.0 && b.east > 0.0);
+    }
+
+    #[test]
+    fn 非法瓦片被拒绝() {
+        let merc = TileId::new(TilingScheme::WebMercator, 2, 0, 0).unwrap();
+        assert!(geographic_rect(merc).is_err());
+        assert!(
+            geographic_rect(TileId {
+                level: MAX_LEVEL + 1,
+                ..TileId::new(TilingScheme::Geographic, 0, 0, 0).unwrap()
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn ensure生成网格且generation随可见集变化() {
+        let mut cache = TileMeshCache::with_defaults();
+        let ids = l2_tiles();
+        let n = cache
+            .ensure(&ids, &e(), TileSegments::new(8, 8).unwrap())
+            .unwrap();
+        assert_eq!(n, 32);
+        assert_eq!(cache.len(), 32);
+        assert_eq!(cache.generation(), 1);
+        assert_eq!(cache.generated_total(), 32);
+
+        // 同一可见集：零新增、generation 不变
+        let n2 = cache
+            .ensure(&ids, &e(), TileSegments::new(8, 8).unwrap())
+            .unwrap();
+        assert_eq!(n2, 0);
+        assert_eq!(cache.generation(), 1);
+        assert_eq!(cache.generated_total(), 32);
+    }
+
+    #[test]
+    fn 可见集变化才递增generation() {
+        let mut cache = TileMeshCache::with_defaults();
+        let ids = l2_tiles();
+        cache.ensure(&ids, &e(), TileSegments::default()).unwrap();
+        let subset = &ids[0..4];
+        cache.ensure(subset, &e(), TileSegments::default()).unwrap();
+        assert_eq!(cache.generation(), 2);
+        assert_eq!(cache.ordered(subset).len(), 4);
+        // 切回全量：已缓存的仍在，不重新生成
+        let created = cache.ensure(&ids, &e(), TileSegments::default()).unwrap();
+        assert_eq!(created, 0, "之前生成的瓦片应仍在缓存中");
+        assert_eq!(cache.generation(), 3);
+    }
+
+    #[test]
+    fn ordered保持顺序且每个网格合法() {
+        let mut cache = TileMeshCache::with_defaults();
+        let ids = l2_tiles();
+        cache
+            .ensure(&ids, &e(), TileSegments::new(4, 4).unwrap())
+            .unwrap();
+        let meshes = cache.ordered(&ids);
+        assert_eq!(meshes.len(), 32);
+        for m in meshes {
+            m.validate().unwrap();
+            assert_eq!(m.triangle_count(), 4 * 4 * 2);
+        }
+    }
+
+    #[test]
+    fn 容量上限触发按可见集裁剪() {
+        let mut cache = TileMeshCache::new(8);
+        let ids = l2_tiles();
+        cache
+            .ensure(&ids, &e(), TileSegments::new(2, 2).unwrap())
+            .unwrap();
+        assert_eq!(cache.len(), 32, "本帧可见集本身大于容量时全部保留");
+        let subset = &ids[0..4];
+        cache
+            .ensure(subset, &e(), TileSegments::new(2, 2).unwrap())
+            .unwrap();
+        assert_eq!(cache.len(), 4, "不可见的旧瓦片应被裁掉");
+    }
+
+    #[test]
+    fn clear后重新生成() {
+        let mut cache = TileMeshCache::with_defaults();
+        let ids = l2_tiles();
+        cache
+            .ensure(&ids, &e(), TileSegments::new(2, 2).unwrap())
+            .unwrap();
+        let g = cache.generation();
+        cache.clear();
+        assert!(cache.is_empty());
+        assert!(cache.generation() > g);
+        let n = cache
+            .ensure(&ids, &e(), TileSegments::new(2, 2).unwrap())
+            .unwrap();
+        assert_eq!(n, 32);
+    }
+}

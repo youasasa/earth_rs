@@ -12,6 +12,7 @@
 use earth_math::camera::Camera;
 use earth_math::relative::RelativeTransform;
 use earth_renderer::CommandGraph;
+use earth_streaming::TileId;
 
 /// 一帧的统计。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -28,6 +29,16 @@ pub struct FrameStats {
     pub draw_commands: usize,
     /// 本帧派发的流式请求数。
     pub dispatched_requests: usize,
+    /// 本帧 LOD 选出的可见瓦片数（关闭分块 LOD 时为 0）。
+    pub visible_tiles: usize,
+    /// 本帧实际提交给 GPU 的几何段数（= draw call 数）。
+    ///
+    /// 关闭分块 LOD 时为 1；启用时等于可见瓦片数（每瓦片一次绘制）。
+    pub tile_draws: usize,
+    /// 可见瓦片中最深的层级（关闭分块 LOD 时为 0）。
+    pub lod_max_level: u32,
+    /// 本帧新生成的瓦片网格数（缓存命中时为 0）。
+    pub tiles_generated: u64,
 }
 
 impl FrameStats {
@@ -55,6 +66,11 @@ pub struct FrameState {
     pub relative: RelativeTransform,
     /// 已排序的命令图。
     pub commands: CommandGraph,
+    /// 本帧 LOD 选出的可见瓦片（按 `TileId` 排序）。
+    ///
+    /// `RenderSession` 用它从 `TileMeshCache` 取出对应网格；
+    /// 关闭分块 LOD 时为空，会话走单网格路径。
+    pub visible_tiles: Vec<TileId>,
     /// 统计。
     pub stats: FrameStats,
 }
@@ -73,7 +89,7 @@ impl FrameState {
     /// 可读摘要，用于自检输出与性能面板。
     pub fn summary(&self) -> String {
         format!(
-            "帧 {} | {}×{} | 可见 {} / 遍历 {} / 剔除 {} | 命令 {} | 派发请求 {}",
+            "帧 {} | {}×{} | 可见 {} / 遍历 {} / 剔除 {} | 命令 {} | 派发请求 {} | 瓦片 {} (L{}, 绘制 {}, 新生成 {})",
             self.frame,
             self.viewport.0,
             self.viewport.1,
@@ -81,7 +97,11 @@ impl FrameState {
             self.stats.visited_nodes,
             self.stats.culled_nodes,
             self.draw_command_count(),
-            self.stats.dispatched_requests
+            self.stats.dispatched_requests,
+            self.stats.visible_tiles,
+            self.stats.lod_max_level,
+            self.stats.tile_draws,
+            self.stats.tiles_generated,
         )
     }
 }
@@ -118,10 +138,46 @@ mod tests {
             projection: [[0.0; 4]; 4],
             relative: RelativeTransform::IDENTITY,
             commands: CommandGraph::new(),
+            visible_tiles: vec![],
             stats: FrameStats::default(),
         };
         assert!(state.is_empty());
+        assert!(state.visible_tiles.is_empty());
         assert_eq!(state.draw_command_count(), 0);
         assert!(state.summary().contains("800×600"));
+    }
+
+    #[test]
+    fn 瓦片统计进入摘要() {
+        let s = FrameStats {
+            visible_tiles: 26,
+            tile_draws: 26,
+            lod_max_level: 3,
+            tiles_generated: 12,
+            ..Default::default()
+        };
+        assert_eq!(s.visible_tiles, 26);
+        let state = FrameState {
+            frame: 2,
+            viewport: (800, 600),
+            camera: earth_math::camera::Camera::look_at(
+                glam::DVec3::new(0.0, 0.0, 2.0e7),
+                glam::DVec3::ZERO,
+                glam::DVec3::Y,
+                1.0,
+                800,
+                600,
+            )
+            .unwrap(),
+            projection: [[0.0; 4]; 4],
+            relative: RelativeTransform::IDENTITY,
+            commands: CommandGraph::new(),
+            visible_tiles: vec![],
+            stats: s,
+        };
+        let text = state.summary();
+        assert!(text.contains("瓦片 26"));
+        assert!(text.contains("L3"));
+        assert!(text.contains("新生成 12"));
     }
 }

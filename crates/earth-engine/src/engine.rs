@@ -40,12 +40,14 @@ use earth_renderer::{CommandGraph, PipelineId, ResourceId};
 use earth_scene::record::{RecordConfig, record_commands};
 use earth_scene::{Model, Node, cull::cull_tree, node::GeometryHandle};
 use earth_streaming::{
-    RequestPriority, ResourceBudget, Scheduler, TileId, TilingScheme, screen_space_error, tile_at,
+    LodView, RequestPriority, ResourceBudget, Scheduler, TileId, TilingScheme, screen_space_error,
+    select_tiles, tile_at,
 };
 use glam::{DMat4, DVec3};
 
 use crate::{
     EngineError, config::EngineConfig, frame::FrameState, frame::FrameStats, orbit::OrbitCamera,
+    tiles::TileMeshCache,
 };
 
 /// 逻辑资源槽位。
@@ -104,6 +106,10 @@ pub struct Engine {
     mesh: Mesh,
     imagery: RgbaImage,
     scheduler: Scheduler<TileId>,
+    /// 瓦片网格缓存（CPU 侧），`RenderSession` 按可见集取用。
+    tile_meshes: TileMeshCache,
+    /// 上一帧 LOD 选出的可见瓦片。
+    visible_tiles: Vec<TileId>,
     record_config: RecordConfig,
     frame: u64,
     diagnostics: Vec<Diagnostic>,
@@ -143,6 +149,8 @@ impl Engine {
             mesh,
             imagery,
             scheduler: Scheduler::new(budget),
+            tile_meshes: TileMeshCache::with_defaults(),
+            visible_tiles: Vec::new(),
             record_config,
             frame: 0,
             diagnostics,
@@ -174,9 +182,27 @@ impl Engine {
         &self.scene
     }
 
-    /// 程序化地球网格（只读，`RenderSession` 上传时用）。
+    /// 程序化地球网格（只读）。
+    ///
+    /// 这是**关闭分块 LOD 时**的唯一几何；启用 LOD 后它只作为
+    /// `RenderSession::upload` 的初始占位，`prepare` 会换成瓦片集。
     pub fn mesh(&self) -> &Mesh {
         &self.mesh
+    }
+
+    /// 瓦片网格缓存（只读，`RenderSession::sync_tiles` 取用）。
+    pub fn tile_meshes(&self) -> &TileMeshCache {
+        &self.tile_meshes
+    }
+
+    /// 上一帧 LOD 选出的可见瓦片（只读）。
+    pub fn visible_tiles(&self) -> &[TileId] {
+        &self.visible_tiles
+    }
+
+    /// 当前瓦片集版本号。可见集变化时递增，静态画面保持不变。
+    pub fn tile_generation(&self) -> u64 {
+        self.tile_meshes.generation()
     }
 
     /// 当前地球影像（只读）。`RenderSession::upload` 会把它上传到 GPU。
@@ -240,8 +266,76 @@ impl Engine {
         commands.retain_drawable();
         commands.sort();
 
+        // --- 分块 LOD：由相机与 SSE 真正选出本帧要画的瓦片 ---
+        //
+        // 之前调度器的可见集是「视线中心 3×3 邻域」的近似，几何仍是
+        // 单个整球网格。现在四叉树遍历的结果直接决定：
+        //   1) 生成哪些瓦片网格；
+        //   2) 向调度器提交 / 取消哪些请求；
+        //   3) RenderSession 上传多少段几何、发多少次 draw call。
+        let mut visible_tiles: Vec<TileId> = Vec::new();
+        let mut lod_scores: Vec<f64> = Vec::new();
+        let mut lod_max_level = 0u32;
+        let mut tiles_generated = 0u64;
+        if self.config.tile_lod.enabled {
+            let lod = self.config.tile_lod;
+            let eye = camera.eye;
+            let fwd = camera.forward();
+            // 球形近似用短半轴：保证「相机在行星外」的校验在任何纬度、
+            // 任何 range 下都成立（长半轴在极区会略大于 |eye| 的最小值）。
+            let view = LodView {
+                camera_position: [eye.x, eye.y, eye.z],
+                camera_forward: [fwd.x, fwd.y, fwd.z],
+                vertical_fov: earth_math::camera::Camera::cesium_fov(width, height),
+                viewport_height: height,
+                max_sse: self.config.max_screen_space_error,
+                min_level: lod.min_level,
+                max_level: lod.max_level,
+                geometric_error_level0: lod.geometric_error_level0,
+                planet_radius: self.config.ellipsoid.semi_minor,
+                max_tiles: lod.max_tiles,
+            };
+            let selection = select_tiles(lod.scheme, &view)?;
+            tiles_generated =
+                self.tile_meshes
+                    .ensure(&selection.tiles, &self.config.ellipsoid, lod.segments)?;
+            visible_tiles = selection.tiles;
+            lod_scores = selection.scores;
+            lod_max_level = selection.max_level_reached;
+        }
+
+        // --- 流式调度：可见集来自 LOD，而不是手工邻域 ---
         self.scheduler.begin_frame();
-        let dispatched = self.scheduler.tick().len();
+        if !visible_tiles.is_empty() {
+            let visible_set: HashSet<TileId> = visible_tiles.iter().copied().collect();
+            // 相机一动，上一帧的瓦片大半出画，当场取消。
+            self.scheduler.cancel_not_in(&visible_set);
+            for (i, &tile) in visible_tiles.iter().enumerate() {
+                let priority = if tile.level <= self.config.tile_lod.min_level {
+                    // 粗层瓦片先到，避免细化时地表出现空洞。
+                    RequestPriority::critical()
+                } else {
+                    RequestPriority::from_sse(lod_scores[i], tile.level)
+                };
+                // DuplicateRequest / 预算已满都是正常调度状态，忽略即可。
+                let _ = self.scheduler.request(tile, priority);
+            }
+        }
+        let batch = self.scheduler.tick();
+        let dispatched = batch.len();
+        // 程序化瓦片的数据在本地即时就绪，因此派发后立刻完成请求：
+        // 释放并发额度、把资源键写入 LRU 缓存。真实网络 / 磁盘后端会在
+        // 数据到达时做同一步，调度器本身一行都不用改。
+        for id in batch {
+            let data = id.value().to_string().into_bytes();
+            let _ = self.scheduler.complete(id, data);
+        }
+
+        let tile_draws = if self.config.tile_lod.enabled {
+            visible_tiles.len()
+        } else {
+            1 // 关闭 LOD：单个整球网格，一次 draw call
+        };
 
         let stats = FrameStats {
             visible_models: cull.len(),
@@ -250,7 +344,12 @@ impl Engine {
             lod_skipped: cull.lod_skipped,
             draw_commands: commands.len(),
             dispatched_requests: dispatched,
+            visible_tiles: visible_tiles.len(),
+            tile_draws,
+            lod_max_level,
+            tiles_generated,
         };
+        self.visible_tiles = visible_tiles.clone();
 
         Ok(FrameState {
             frame: self.frame,
@@ -259,6 +358,7 @@ impl Engine {
             projection,
             relative,
             commands,
+            visible_tiles,
             stats,
         })
     }
@@ -483,5 +583,108 @@ mod tests {
             FALLBACK_IMAGERY
         );
         assert!(!e.diagnostics().is_empty());
+    }
+
+    #[test]
+    fn 默认启用分块lod且一帧产出多个可见瓦片() {
+        let mut e = engine();
+        let f = e.update(1280, 720).unwrap();
+        assert!(
+            f.visible_tiles.len() > 1,
+            "全球视图应由多个瓦片拼成，实际 {}",
+            f.visible_tiles.len()
+        );
+        assert_eq!(f.stats.visible_tiles, f.visible_tiles.len());
+        assert_eq!(f.stats.tile_draws, f.visible_tiles.len());
+        assert!(f.stats.lod_max_level >= e.config().tile_lod.min_level);
+        assert_eq!(e.tile_meshes().len(), f.visible_tiles.len());
+        assert_eq!(e.visible_tiles(), f.visible_tiles.as_slice());
+        assert!(f.summary().contains("瓦片"));
+    }
+
+    #[test]
+    fn 静态画面不重复生成瓦片也不递增版本号() {
+        let mut e = engine();
+        let f1 = e.update(800, 600).unwrap();
+        let g1 = e.tile_generation();
+        assert!(f1.stats.tiles_generated > 0, "首帧应生成网格");
+        let f2 = e.update(800, 600).unwrap();
+        assert_eq!(f2.stats.tiles_generated, 0, "同一可见集不应重复生成");
+        assert_eq!(e.tile_generation(), g1, "版本号应保持不变");
+        assert_eq!(f1.visible_tiles, f2.visible_tiles);
+    }
+
+    #[test]
+    fn 拉近后层级变深且瓦片集变化() {
+        let mut e = engine();
+        let far = e.update(800, 600).unwrap();
+        let g0 = e.tile_generation();
+        for _ in 0..4 {
+            e.camera_mut().zoom(0.5);
+        }
+        let near = e.update(800, 600).unwrap();
+        println!(
+            "拉近诊断：L{} → L{}，瓦片 {} → {}，eye 距离 {:.3e}",
+            far.stats.lod_max_level,
+            near.stats.lod_max_level,
+            far.visible_tiles.len(),
+            near.visible_tiles.len(),
+            near.camera.eye.length()
+        );
+        assert!(
+            near.stats.lod_max_level > far.stats.lod_max_level,
+            "拉近应细化：L{} → L{}",
+            far.stats.lod_max_level,
+            near.stats.lod_max_level
+        );
+        assert_ne!(far.visible_tiles, near.visible_tiles);
+        assert!(e.tile_generation() > g0);
+        assert!(near.stats.tiles_generated > 0, "新层级的瓦片应被生成");
+    }
+
+    #[test]
+    fn 关闭分块lod回退到单网格() {
+        let mut e = Engine::new(EngineConfig::desktop().without_tile_lod()).unwrap();
+        let f = e.update(800, 600).unwrap();
+        assert!(f.visible_tiles.is_empty());
+        assert_eq!(f.stats.visible_tiles, 0);
+        assert_eq!(f.stats.tile_draws, 1);
+        assert_eq!(f.stats.lod_max_level, 0);
+        assert!(e.tile_meshes().is_empty());
+        assert!(e.mesh().triangle_count() > 0, "整球网格仍应存在");
+    }
+
+    #[test]
+    fn 可见瓦片请求被真正写入调度缓存() {
+        let mut e = engine();
+        e.update(800, 600).unwrap();
+        let s = e.scheduler().stats();
+        assert!(s.completed > 0, "程序化瓦片应即时完成请求并写入缓存");
+        assert!(s.dispatched > 0);
+        assert!(
+            s.cache.entries > 0,
+            "完成的瓦片键应留在 LRU 缓存里，实际 {}",
+            s.cache.entries
+        );
+    }
+
+    #[test]
+    fn 相机移动后上一帧的瓦片请求被取消() {
+        let mut e = engine();
+        e.update(800, 600).unwrap();
+        // 视线中心换到地球另一侧
+        e.camera_mut().set_center_degrees(-70.0, -30.0).unwrap();
+        e.update(800, 600).unwrap();
+        let cancelled = e.scheduler().stats().requests.cancelled;
+        assert!(cancelled > 0, "视角变化应取消失效请求，实际 {cancelled}");
+    }
+
+    #[test]
+    fn 零视口在lod计算之前就被拒绝() {
+        let mut e = engine();
+        assert!(matches!(
+            e.update(0, 600),
+            Err(EngineError::ZeroViewport(0, 600))
+        ));
     }
 }

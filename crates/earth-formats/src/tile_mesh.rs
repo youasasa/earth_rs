@@ -1,0 +1,516 @@
+//! 分块瓦片网格生成。
+//!
+//! # 与 [`crate::sphere::generate_ellipsoid`] 的关系
+//!
+//! 整球网格把整个椭球一次性剖成 `(lon+1) × (lat+1)` 个顶点；这里只剖
+//! **一个经纬度矩形**，但用的是**完全相同**的参数方程、法线公式和
+//! **全局 UV**。因此任意一组互不重叠、铺满全球的瓦片拼起来，与整球网格
+//! 在数学上等价，只是被拆成了多个可独立上传的 [`Mesh`]。
+//!
+//! # 为什么 UV 必须是「全局」而不是瓦片局部 0..1
+//!
+//! 影像底图是一整张等距圆柱贴图，所有瓦片共用一个纹理绑定组。若每个
+//! 瓦片用局部 UV，就必须在着色器里再乘一个 `uv_rect`，或者给每个瓦片
+//! 换一张纹理——前者要改 WGSL 与 uniform 布局，后者要管理几十个绑定组。
+//! 全局 UV 让分块网格**对渲染层完全透明**：`GpuMesh` 只是多存了几组
+//! vertex/index buffer，绘制时多几次 `draw_indexed` 而已。
+//!
+//! # 半幅平移后的 UV 约定（最容易错的地方）
+//!
+//! `tools/fetch_imagery.py` 把标准世界地图做了半幅平移，使纹理 `u=0`
+//! 对应 **0° 经线**（欧非）、`u=0.5` 对应 ±180°（太平洋）、`u=1`
+//! 又回到 0°。整球网格的 `lon = u·TAU`（`lon ∈ [0, 2π)`）正好与之对齐。
+//!
+//! 而 [`TileId::rect`](earth_streaming 层) 的经度是 `[-π, π]`。所以这里
+//! 必须用
+//!
+//! ```text
+//! u = (lon / 2π).rem_euclid(1.0)
+//! v = (π/2 − lat) / π
+//! ```
+//!
+//! 换算：`lon = -π/2`（90°W）→ `u = 0.75`，正是整球网格中
+//! `lon = 3π/2` 的 `u`。若漏掉 `rem_euclid`，负经度会给出负 UV，
+//! 在 `Repeat` 采样下看起来「也能显示」，但大陆会整体镜像错位——
+//! **不报错、只画错**，与本项目踩过的 R 双重旋转同类。
+//!
+//! # 为什么矩形不能跨 0° 经线
+//!
+//! `u` 在 `lon = 0` 处从 1 跳回 0，是 UV 接缝。若一个瓦片横跨 0°，
+//! 顶点 UV 会在瓦片内部从 0.99 跳到 0.01，纹理插值沿反方向绕地球一圈，
+//! 出现一条明显的错位带。[`GeoRect::validate`] 直接拒绝这种矩形。
+//! `TilingScheme::Geographic` 的列边界天然落在 0°（level 0 是 2×1），
+//! 所以按该方案剖分永远不会触发这个错误。
+//!
+//! # 无缝拼接：边界顶点必须逐位一致
+//!
+//! 相邻瓦片共用一条边。若两边各自用 `west + t·width` 计算边界经度，
+//! 浮点误差可能让端点差 1 ULP，栅格化后留下亚像素裂缝。这里在
+//! `ix == 0` / `ix == lon_n` 时**直接取 `rect.west` / `rect.east`**，
+//! 纬度同理取 `north` / `south`。上层只要让
+//! `east(x) == west(x+1)`（同一个表达式），边界就逐位相同。
+//!
+//! 混合 LOD 层级时会出现 T-junction（粗瓦片边上的顶点比细瓦片少），
+//! 但每瓦片默认 16 段，弦高误差在 6.4e6 m 半径下约数百米，
+//! 在千万米级观测距离上是**亚像素**的，不会漏出背景。
+
+use std::f64::consts::{FRAC_PI_2, PI, TAU};
+
+use earth_math::ellipsoid::Ellipsoid;
+use glam::DVec3;
+
+use crate::{FormatError, Mesh, Vertex};
+
+/// `GeoRect` 校验允许的浮点余量（弧度）。
+const RECT_EPS: f64 = 1e-9;
+
+/// 经纬度矩形（弧度）。
+///
+/// 经度范围 `[-π, π]`，纬度范围 `[-π/2, π/2]`，且**不得跨 0° 经线**
+/// （UV 接缝，见模块文档）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GeoRect {
+    /// 西边界经度。
+    pub west: f64,
+    /// 南边界纬度。
+    pub south: f64,
+    /// 东边界经度。
+    pub east: f64,
+    /// 北边界纬度。
+    pub north: f64,
+}
+
+impl GeoRect {
+    /// 构造并校验。
+    pub fn new(west: f64, south: f64, east: f64, north: f64) -> Result<Self, FormatError> {
+        let r = Self {
+            west,
+            south,
+            east,
+            north,
+        };
+        r.validate()?;
+        Ok(r)
+    }
+
+    /// 校验矩形合法。
+    pub fn validate(&self) -> Result<(), FormatError> {
+        for (name, v) in [
+            ("west", self.west),
+            ("south", self.south),
+            ("east", self.east),
+            ("north", self.north),
+        ] {
+            if !v.is_finite() {
+                return Err(FormatError::param(format!("{name} 非有限数")));
+            }
+        }
+        if self.east <= self.west || self.north <= self.south {
+            return Err(FormatError::param("矩形宽高必须为正"));
+        }
+        if self.west < -PI - RECT_EPS || self.east > PI + RECT_EPS {
+            return Err(FormatError::param("经度超出 [-π, π]"));
+        }
+        if self.south < -FRAC_PI_2 - RECT_EPS || self.north > FRAC_PI_2 + RECT_EPS {
+            return Err(FormatError::param("纬度超出 [-π/2, π/2]"));
+        }
+        if self.east - self.west > TAU + RECT_EPS || self.north - self.south > PI + RECT_EPS {
+            return Err(FormatError::param("矩形跨度超过全球范围"));
+        }
+        // 0° 经线是 UV 接缝，跨它的瓦片内部 UV 会反向绕行。
+        if self.west < 0.0 && self.east > 0.0 {
+            return Err(FormatError::param(
+                "矩形不得跨 0° 经线（UV 接缝）；请使用 Geographic 剖分",
+            ));
+        }
+        Ok(())
+    }
+
+    /// 经度跨度。
+    pub fn width(&self) -> f64 {
+        self.east - self.west
+    }
+
+    /// 纬度跨度。
+    pub fn height(&self) -> f64 {
+        self.north - self.south
+    }
+
+    /// 中心点 `(经度, 纬度)`。
+    pub fn center(&self) -> (f64, f64) {
+        (
+            (self.west + self.east) * 0.5,
+            (self.south + self.north) * 0.5,
+        )
+    }
+}
+
+/// 单个瓦片内部的细分参数。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TileSegments {
+    /// 经度方向分段数，至少 1。
+    pub lon: u32,
+    /// 纬度方向分段数，至少 1。
+    pub lat: u32,
+}
+
+impl TileSegments {
+    /// 创建并校验。
+    pub fn new(lon: u32, lat: u32) -> Result<Self, FormatError> {
+        if lon == 0 || lat == 0 {
+            return Err(FormatError::param("瓦片分段数至少 1"));
+        }
+        // 上限防止误传导致几十万顶点把显存打满。
+        if lon > 256 || lat > 256 {
+            return Err(FormatError::param("瓦片分段数上限 256"));
+        }
+        Ok(Self { lon, lat })
+    }
+
+    /// 顶点数：`(lon+1) × (lat+1)`。
+    pub fn vertex_count(&self) -> usize {
+        (self.lon as usize + 1) * (self.lat as usize + 1)
+    }
+
+    /// 三角形数：`lon × lat × 2`。
+    pub fn triangle_count(&self) -> usize {
+        self.lon as usize * self.lat as usize * 2
+    }
+
+    /// 索引数。
+    pub fn index_count(&self) -> usize {
+        self.triangle_count() * 3
+    }
+}
+
+impl Default for TileSegments {
+    /// 默认每瓦片 16×16。
+    ///
+    /// 配合 `min_level = 2` 的 Geographic 剖分（8×4 瓦片），全球等效
+    /// 128×64 网格，比原来的 96×48 整球更细，且只需 32 次 draw call。
+    fn default() -> Self {
+        Self { lon: 16, lat: 16 }
+    }
+}
+
+/// 经纬度 → 全局等距圆柱 UV。
+///
+/// 与 [`crate::sphere::generate_ellipsoid`] 及半幅平移后的影像严格一致。
+/// 公开出来是为了让测试可以独立钉住这个约定，也方便上层做拾取反算。
+pub fn global_uv(lon: f64, lat: f64) -> [f64; 2] {
+    [(lon / TAU).rem_euclid(1.0), (FRAC_PI_2 - lat) / PI]
+}
+
+/// 生成单个瓦片的椭球面网格。
+///
+/// # 坐标约定（与整球网格逐点一致）
+///
+/// - 位置是相对地心的几何坐标，按 `(a, a, b)` 缩放；
+/// - 法线是**椭球面法线** `(x/a², y/a², z/b²)` 归一化，不是径向；
+/// - UV 是全局 UV，见 [`global_uv`]；
+/// - 索引绕序从椭球外部看为逆时针。
+///
+/// 两极瓦片会包含退化三角形（所有经线收敛到一点），法线仍由解析式
+/// 给出，因此光照不受影响，与整球网格的处理一致。
+pub fn generate_tile_mesh(
+    ellipsoid: &Ellipsoid,
+    rect: GeoRect,
+    segments: TileSegments,
+) -> Result<Mesh, FormatError> {
+    rect.validate()?;
+    // 结构体字面量可绕过 TileSegments::new，这里重新校验一次。
+    TileSegments::new(segments.lon, segments.lat)?;
+
+    let lon_n = segments.lon as usize;
+    let lat_n = segments.lat as usize;
+    let a2 = ellipsoid.semi_major * ellipsoid.semi_major;
+    let b2 = ellipsoid.semi_minor * ellipsoid.semi_minor;
+    if !(a2.is_finite() && b2.is_finite() && a2 > 0.0 && b2 > 0.0) {
+        return Err(FormatError::param("椭球参数非法"));
+    }
+
+    let mut vertices = Vec::with_capacity(segments.vertex_count());
+    let mut indices = Vec::with_capacity(segments.index_count());
+
+    for iy in 0..=lat_n {
+        let t = iy as f64 / lat_n as f64;
+        // 从北往南；两端直接取 rect 边界，保证与相邻瓦片逐位一致。
+        let lat = if iy == 0 {
+            rect.north
+        } else if iy == lat_n {
+            rect.south
+        } else {
+            rect.north - t * rect.height()
+        };
+
+        for ix in 0..=lon_n {
+            let s = ix as f64 / lon_n as f64;
+            let lon = if ix == 0 {
+                rect.west
+            } else if ix == lon_n {
+                rect.east
+            } else {
+                rect.west + s * rect.width()
+            };
+
+            let (sin_lat, cos_lat) = lat.sin_cos();
+            let (sin_lon, cos_lon) = lon.sin_cos();
+            let unit = DVec3::new(cos_lat * cos_lon, cos_lat * sin_lon, sin_lat);
+            let position = DVec3::new(
+                unit.x * ellipsoid.semi_major,
+                unit.y * ellipsoid.semi_major,
+                unit.z * ellipsoid.semi_minor,
+            );
+            let n_raw = DVec3::new(position.x / a2, position.y / a2, position.z / b2).normalize();
+            let [u, v] = global_uv(lon, lat);
+
+            vertices.push(Vertex::new(
+                [position.x as f32, position.y as f32, position.z as f32],
+                [n_raw.x as f32, n_raw.y as f32, n_raw.z as f32],
+                [u as f32, v as f32],
+            ));
+        }
+    }
+
+    let stride = lon_n + 1;
+    for iy in 0..lat_n {
+        for ix in 0..lon_n {
+            let top_left = (iy * stride + ix) as u32;
+            let top_right = (iy * stride + ix + 1) as u32;
+            let bottom_left = ((iy + 1) * stride + ix) as u32;
+            let bottom_right = ((iy + 1) * stride + ix + 1) as u32;
+            indices.extend_from_slice(&[top_left, bottom_left, top_right]);
+            indices.extend_from_slice(&[top_right, bottom_left, bottom_right]);
+        }
+    }
+
+    let mesh = Mesh { vertices, indices };
+    mesh.validate()?;
+    Ok(mesh)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sphere;
+
+    fn wgs84() -> Ellipsoid {
+        Ellipsoid::WGS84
+    }
+
+    fn eq_rect() -> GeoRect {
+        // 东半球、赤道以北，避开 0° 接缝
+        GeoRect::new(0.0, 0.0, FRAC_PI_2, FRAC_PI_2).unwrap()
+    }
+
+    #[test]
+    fn 矩形校验拒绝非法输入() {
+        assert!(GeoRect::new(0.0, 0.0, 0.0, 1.0).is_err(), "零宽");
+        assert!(GeoRect::new(0.0, 1.0, 1.0, 0.0).is_err(), "负高");
+        assert!(GeoRect::new(f64::NAN, 0.0, 1.0, 1.0).is_err());
+        assert!(GeoRect::new(-4.0, 0.0, 4.0, 1.0).is_err(), "经度越界");
+        assert!(GeoRect::new(0.0, -2.0, 1.0, 2.0).is_err(), "纬度越界");
+        assert!(GeoRect::new(-0.5, 0.0, 0.5, 1.0).is_err(), "跨 0° 接缝");
+        assert!(GeoRect::new(-PI, -FRAC_PI_2, 0.0, FRAC_PI_2).is_ok());
+        assert!(GeoRect::new(0.0, -FRAC_PI_2, PI, FRAC_PI_2).is_ok());
+    }
+
+    #[test]
+    fn 矩形宽高与中心() {
+        let r = eq_rect();
+        assert!((r.width() - FRAC_PI_2).abs() < 1e-12);
+        assert!((r.height() - FRAC_PI_2).abs() < 1e-12);
+        let (lon, lat) = r.center();
+        assert!((lon - std::f64::consts::FRAC_PI_4).abs() < 1e-12);
+        assert!((lat - std::f64::consts::FRAC_PI_4).abs() < 1e-12);
+    }
+
+    #[test]
+    fn 分段参数校验与计数() {
+        assert!(TileSegments::new(0, 4).is_err());
+        assert!(TileSegments::new(4, 0).is_err());
+        assert!(TileSegments::new(257, 4).is_err());
+        let s = TileSegments::new(8, 4).unwrap();
+        assert_eq!(s.vertex_count(), 9 * 5);
+        assert_eq!(s.triangle_count(), 8 * 4 * 2);
+        assert_eq!(s.index_count(), s.triangle_count() * 3);
+        assert_eq!(TileSegments::default(), TileSegments::new(16, 16).unwrap());
+    }
+
+    #[test]
+    fn 全局uv与整球网格一致() {
+        // 整球：u = lon/TAU（lon ∈ [0, 2π)），v = (π/2 - lat)/π
+        for deg in [-180.0_f64, -90.0, -45.0, 0.0, 45.0, 90.0, 180.0] {
+            let lon = deg.to_radians();
+            let [u, v] = global_uv(lon, 30.0_f64.to_radians());
+            let lon_sphere = lon.rem_euclid(TAU);
+            let expected_u = lon_sphere / TAU;
+            assert!(
+                (u - expected_u).abs() < 1e-12,
+                "{deg}°: u={u}, 期望 {expected_u}"
+            );
+            let expected_v = (FRAC_PI_2 - 30.0_f64.to_radians()) / PI;
+            assert!((v - expected_v).abs() < 1e-12);
+        }
+        // 关键点：0° -> u=0，±180° -> u=0.5，90°W -> u=0.75
+        assert!(global_uv(0.0, 0.0)[0].abs() < 1e-15);
+        assert!((global_uv(PI, 0.0)[0] - 0.5).abs() < 1e-12);
+        assert!((global_uv(-PI, 0.0)[0] - 0.5).abs() < 1e-12);
+        assert!((global_uv(-FRAC_PI_2, 0.0)[0] - 0.75).abs() < 1e-12);
+        assert!((global_uv(FRAC_PI_2, 0.0)[0] - 0.25).abs() < 1e-12);
+    }
+
+    #[test]
+    fn 生成网格通过校验且计数正确() {
+        let s = TileSegments::new(8, 6).unwrap();
+        let m = generate_tile_mesh(&wgs84(), eq_rect(), s).unwrap();
+        m.validate().unwrap();
+        assert_eq!(m.vertex_count(), s.vertex_count());
+        assert_eq!(m.triangle_count(), s.triangle_count());
+    }
+
+    #[test]
+    fn 顶点在椭球面上且法线为单位椭球法线() {
+        let e = wgs84();
+        let m = generate_tile_mesh(&e, eq_rect(), TileSegments::new(6, 6).unwrap()).unwrap();
+        for v in &m.vertices {
+            let p = DVec3::new(
+                v.position[0] as f64,
+                v.position[1] as f64,
+                v.position[2] as f64,
+            );
+            let n = DVec3::new(p.x / e.semi_major, p.y / e.semi_major, p.z / e.semi_minor);
+            assert!((n.length() - 1.0).abs() < 1e-5);
+            let gn = DVec3::new(v.normal[0] as f64, v.normal[1] as f64, v.normal[2] as f64);
+            assert!((gn.length() - 1.0).abs() < 1e-4);
+            // 法线应与解析式一致（而非径向）
+            let expected = DVec3::new(
+                p.x / (e.semi_major * e.semi_major),
+                p.y / (e.semi_major * e.semi_major),
+                p.z / (e.semi_minor * e.semi_minor),
+            )
+            .normalize();
+            assert!((gn - expected).length() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn 所有数值有限含极区退化() {
+        let e = wgs84();
+        let polar = GeoRect::new(0.0, std::f64::consts::FRAC_PI_3, FRAC_PI_2, FRAC_PI_2)
+            .expect("合法极区矩形");
+        let m = generate_tile_mesh(&e, polar, TileSegments::new(4, 4).unwrap()).unwrap();
+        m.validate().unwrap();
+        for v in &m.vertices {
+            assert!(v.position.iter().all(|x| x.is_finite()));
+            assert!(v.normal.iter().all(|x| x.is_finite()));
+            assert!(v.uv.iter().all(|x| x.is_finite()));
+        }
+    }
+
+    #[test]
+    fn uv落在对应全局区间() {
+        let m = generate_tile_mesh(&wgs84(), eq_rect(), TileSegments::new(8, 8).unwrap()).unwrap();
+        // 东半球 0..90°E → u ∈ [0, 0.25]；赤道到北极 → v ∈ [0, 0.5]
+        for v in &m.vertices {
+            assert!((-1e-6..=0.25 + 1e-6).contains(&v.uv[0]), "u={}", v.uv[0]);
+            assert!((-1e-6..=0.5 + 1e-6).contains(&v.uv[1]), "v={}", v.uv[1]);
+        }
+    }
+
+    #[test]
+    fn 与整球网格同经纬度点逐位一致() {
+        // 这是最重要的正确性测试：瓦片网格必须是整球网格的一个子集。
+        // 取 8×4 整球（经度步长 45°、纬度步长 45°），其顶点
+        // (ix=2, iy=1) 对应 lon=90°E、lat=45°N。
+        let e = wgs84();
+        let seg = sphere::SphereSegments::new(8, 4).unwrap();
+        let whole = sphere::generate_ellipsoid(&e, seg).unwrap();
+        let stride = seg.lon as usize + 1;
+        let reference = whole.vertices[stride + 2];
+
+        // 瓦片矩形恰好覆盖 [45°E, 135°E] × [0°, 90°N]，内部 2×2 分段，
+        // 其中心顶点 (ix=1, iy=1) 应落在 lon=90°E、lat=45°N。
+        let rect = GeoRect::new(
+            std::f64::consts::FRAC_PI_4,
+            0.0,
+            std::f64::consts::FRAC_PI_4 * 3.0,
+            FRAC_PI_2,
+        )
+        .unwrap();
+        let tile = generate_tile_mesh(&e, rect, TileSegments::new(2, 2).unwrap()).unwrap();
+        let center = tile.vertices[3 + 1];
+
+        for i in 0..3 {
+            assert!(
+                (f64::from(center.position[i]) - f64::from(reference.position[i])).abs() < 1e-2,
+                "位置[{i}] 不一致：瓦片 {} vs 整球 {}",
+                center.position[i],
+                reference.position[i]
+            );
+        }
+        assert!((f64::from(center.uv[0]) - f64::from(reference.uv[0])).abs() < 1e-6);
+        assert!((f64::from(center.uv[1]) - f64::from(reference.uv[1])).abs() < 1e-6);
+    }
+
+    #[test]
+    fn 相邻瓦片边界顶点逐位一致() {
+        // 用「同一个表达式」构造相邻矩形，模拟 Geographic 剖分：
+        // east(x) = -π + (x+1)·dlon 与 west(x+1) 完全相同。
+        let e = wgs84();
+        let dlon = PI / 4.0;
+        let left = GeoRect::new(-PI + 2.0 * dlon, -FRAC_PI_2, -PI + 3.0 * dlon, 0.0).unwrap();
+        let right = GeoRect::new(-PI + 3.0 * dlon, -FRAC_PI_2, -PI + 4.0 * dlon, 0.0).unwrap();
+        let s = TileSegments::new(4, 4).unwrap();
+        let a = generate_tile_mesh(&e, left, s).unwrap();
+        let b = generate_tile_mesh(&e, right, s).unwrap();
+        let stride = s.lon as usize + 1;
+
+        for iy in 0..=s.lat as usize {
+            let va = a.vertices[iy * stride + s.lon as usize]; // 左瓦片右边界
+            let vb = b.vertices[iy * stride]; // 右瓦片左边界
+            for k in 0..3 {
+                assert_eq!(
+                    va.position[k], vb.position[k],
+                    "行 {iy} 边界位置应逐位一致（分量 {k}）"
+                );
+                assert_eq!(va.normal[k], vb.normal[k], "行 {iy} 法线应逐位一致");
+            }
+            assert_eq!(va.uv[0], vb.uv[0], "行 {iy} u 应逐位一致");
+            assert_eq!(va.uv[1], vb.uv[1], "行 {iy} v 应逐位一致");
+        }
+    }
+
+    #[test]
+    fn 索引绕序为逆时针() {
+        let e = wgs84();
+        let m = generate_tile_mesh(&e, eq_rect(), TileSegments::new(4, 4).unwrap()).unwrap();
+        let i = &m.indices[0..3];
+        let p = |k: usize| {
+            let v = m.vertices[i[k] as usize];
+            DVec3::new(
+                v.position[0] as f64,
+                v.position[1] as f64,
+                v.position[2] as f64,
+            )
+        };
+        let (a, b, c) = (p(0), p(1), p(2));
+        let face = (b - a).cross(c - a);
+        assert!(face.dot(((a + b + c) / 3.0).normalize()) > 0.0);
+    }
+
+    #[test]
+    fn 非法椭球被拒绝() {
+        let bad = Ellipsoid {
+            semi_major: 0.0,
+            semi_minor: 0.0,
+        };
+        assert!(generate_tile_mesh(&bad, eq_rect(), TileSegments::default()).is_err());
+    }
+
+    #[test]
+    fn 结构体字面量绕过分段校验也会被拦住() {
+        let bad = TileSegments { lon: 0, lat: 0 };
+        assert!(generate_tile_mesh(&wgs84(), eq_rect(), bad).is_err());
+    }
+}

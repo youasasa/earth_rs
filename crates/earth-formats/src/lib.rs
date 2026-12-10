@@ -21,11 +21,13 @@
 //! |---|---|
 //! | [`sphere`] | 程序化经纬网格（地球本体、天空球、调试用的球） |
 //! | [`imagery`] | 影像数据：`RgbaImage`、P6 PPM 解析、离线程序化世界底图 |
+//! | [`tile_mesh`] | 分块瓦片网格：按经纬度矩形剖分，全局 UV，与整球网格逐点一致 |
 //!
 //! 后续会加：`glb`（glTF 2.0）、`b3dm` / `pnts` / `i3dm`、`quantized_mesh`。
 
 pub mod imagery;
 pub mod sphere;
+pub mod tile_mesh;
 
 use thiserror::Error;
 

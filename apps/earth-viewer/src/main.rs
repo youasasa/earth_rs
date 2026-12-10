@@ -24,6 +24,7 @@
 //! 加 `png` / `image` 会拉长编译时间，而这里的目的只是「看一眼对不对」。
 
 use std::path::PathBuf;
+use std::time::Instant;
 
 use earth_core::compat::{CESIUM_BASELINE, CESIUM_BASELINE_COMMIT};
 use earth_core::conventions::{axes, ellipsoid, precision};
@@ -62,6 +63,12 @@ fn dispatch() -> Result<(), Box<dyn std::error::Error>> {
             render_to_file(w, h, view)?;
         }
         Some("window") => run_window_mode()?,
+        Some("bench") => {
+            let n = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(60);
+            let w = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(800);
+            let h = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(600);
+            run_bench(n, w, h)?;
+        }
         Some("help") | Some("--help") | Some("-h") => print_usage(),
         Some(other) => {
             print_usage();
@@ -81,7 +88,10 @@ fn print_usage() {
         "  cargo run -p earth-viewer -- render [W] [H] [lon] [lat]   离屏渲染 → earth_render.ppm"
     );
     println!("  cargo run -p earth-viewer -- window              原生窗口（拖拽/滚轮/Esc）");
+    println!("  cargo run -p earth-viewer -- bench [N] [W] [H]    性能基准（LOD vs 单网格 A/B）");
     println!("  cargo run -p earth-viewer -- help                 本帮助");
+    println!();
+    println!("环境变量 EARTH_NO_LOD=1 可关闭分块 LOD，用于同机 A/B 出图对比。");
     println!();
     println!("可选：python tools/fetch_imagery.py 从在线 GIS 获取真实卫星影像，");
     println!("      生成 {IMAGERY_FILE}；文件不存在时自动回退程序化离线底图。");
@@ -108,6 +118,19 @@ fn with_imagery(config: EngineConfig) -> EngineConfig {
             println!("       运行 `python tools/fetch_imagery.py` 可获取真实卫星影像");
             config
         }
+    }
+}
+
+/// A/B 开关：`EARTH_NO_LOD=1` 时走单网格基线。
+///
+/// 只用于出图对比与性能基线，不改变默认行为。放在 viewer 而不是
+/// 引擎配置里，是为了让「同一份代码、同一台机器」的对比不需要改代码。
+fn maybe_disable_lod(config: EngineConfig) -> EngineConfig {
+    if std::env::var_os("EARTH_NO_LOD").is_some() {
+        println!("  分块 LOD：已关闭（单网格基线模式）");
+        config.without_tile_lod()
+    } else {
+        config
     }
 }
 
@@ -232,6 +255,102 @@ fn self_check() {
     println!("下一步：");
     println!("  cargo run -p earth-viewer -- render     离屏出图");
     println!("  cargo run -p earth-viewer -- window     打开交互窗口");
+    println!("  cargo run -p earth-viewer -- bench      同机 A/B 性能基准");
+}
+
+/// 同机同口径性能基准：分块 LOD vs 单网格基线。
+///
+/// 分两段计时，因为它们对应完全不同的瓶颈：
+///
+/// - `CPU` = `Engine::update`：四叉树 LOD、地平线/视锥剔除、瓦片网格生成、
+///   场景剔除、命令录制、流式调度。纯 CPU，与显卡无关。
+/// - `渲染 + 读回` = `render_offscreen`：GPU 提交 + 同步等待 + 像素读回。
+///   **包含读回开销**（约几 MB 的 PCIe 拷贝），所以不是纯粹的 GPU 时间，
+///   这一点在与 Cesium 比对时必须说清楚，不能拿它当帧率。
+///
+/// 两种模式在同一进程、同一设备、同一影像、同一视口下各跑相同的帧数，
+/// 预热 3 帧排除首次着色器编译 / 网格生成的冷启动偏差。
+fn run_bench(frames: usize, width: u32, height: u32) -> Result<(), Box<dyn std::error::Error>> {
+    let frames = frames.max(1);
+    println!();
+    println!("性能基准：{frames} 帧 @ {width}×{height}（同机同口径 A/B）");
+    println!("==================================================");
+
+    for (label, lod_enabled) in [("分块 LOD", true), ("单网格基线", false)] {
+        let base = EngineConfig::desktop().with_segments(sphere::SphereSegments::new(96, 48)?)?;
+        let base = with_imagery(base);
+        let config = if lod_enabled {
+            base
+        } else {
+            base.without_tile_lod()
+        };
+        let mut engine = Engine::new(config)?;
+        let mut session = RenderSession::new(engine.config(), width, height)?;
+        session.upload(&engine)?;
+
+        // 预热：排除首次管线编译与瓦片网格生成的冷启动开销。
+        for _ in 0..3 {
+            let f = engine.update(width, height)?;
+            session.render_offscreen(&engine, &f)?;
+        }
+
+        let mut cpu_ms = 0.0f64;
+        let mut draw_ms = 0.0f64;
+        let mut last = None;
+        for _ in 0..frames {
+            let t0 = Instant::now();
+            let f = engine.update(width, height)?;
+            let t1 = Instant::now();
+            session.render_offscreen(&engine, &f)?;
+            let t2 = Instant::now();
+            cpu_ms += t1.duration_since(t0).as_secs_f64() * 1000.0;
+            draw_ms += t2.duration_since(t1).as_secs_f64() * 1000.0;
+            last = Some(f);
+        }
+        let Some(f) = last else {
+            return Ok(());
+        };
+        let n = frames as f64;
+        println!();
+        println!("  {label}");
+        println!(
+            "    CPU 装配（LOD/剔除/调度/网格生成）：{:>8.3} ms/帧",
+            cpu_ms / n
+        );
+        println!(
+            "    渲染 + 读回（含 GPU 同步）        ：{:>8.3} ms/帧",
+            draw_ms / n
+        );
+        println!(
+            "    合计                              ：{:>8.3} ms/帧",
+            (cpu_ms + draw_ms) / n
+        );
+        println!(
+            "    可见瓦片 {} | draw call {} | 三角形 {} | 最深 L{} | 缓存网格 {} | 末帧新生成 {}",
+            f.stats.visible_tiles,
+            session.tile_count(),
+            session.total_index_count() / 3,
+            f.stats.lod_max_level,
+            engine.tile_meshes().len(),
+            f.stats.tiles_generated,
+        );
+    }
+
+    println!();
+    println!("口径：同一进程 / 同一 GPU / 同一影像 / 同一视口；预热 3 帧。");
+    println!("      「渲染 + 读回」含像素拷贝与同步等待，不是纯 GPU 执行时间。");
+    println!();
+    println!("与 CesiumJS 1.146 的参数对照（同为四叉树 LOD）：");
+    println!("  参数                          Cesium Globe / 3D Tiles      earth_rs");
+    println!("  maximumScreenSpaceError       Globe=2 / 3DTileset=16       16（对齐 3DTileset）");
+    println!("  瓦片缓存                      Globe.tileCacheSize=100       网格缓存上限 1024");
+    println!("  缓存字节                      3DTileset.cacheBytes=512 MiB   cache_bytes=256 MiB");
+    println!("  loadingDescendantLimit        Globe=20                      无（单帧同步遍历）");
+    println!("  预加载                        preloadAncestors=true          min_level 保底");
+    println!(
+        "  跨语言绝对帧时间不可直接比较，可比的是「瓦片数 / draw call / 几何量」随距离的变化趋势。"
+    );
+    Ok(())
 }
 
 /// 离屏渲染一帧并写出 PPM。走与窗口模式完全相同的 Engine → RenderSession 链路。
@@ -242,7 +361,7 @@ fn render_to_file(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let config = EngineConfig::desktop().with_segments(sphere::SphereSegments::new(96, 48)?)?;
     println!("离屏渲染 {width}×{height}");
-    let config = with_imagery(config);
+    let config = maybe_disable_lod(with_imagery(config));
     let mut engine = Engine::new(config)?;
     if let Some((lon, lat)) = view {
         engine.camera_mut().set_center_degrees(lon, lat)?;
@@ -285,7 +404,7 @@ fn run_window_mode() -> Result<(), Box<dyn std::error::Error>> {
     println!("启动原生窗口：{}", WindowConfig::desktop().title);
     println!("  左键拖拽 = 旋转地球（改变视线中心，看到不同大陆）");
     println!("  右键拖拽 = 调整方位 / 俯仰，滚轮 = 缩放，Esc = 退出");
-    let engine_config = with_imagery(EngineConfig::desktop());
+    let engine_config = maybe_disable_lod(with_imagery(EngineConfig::desktop()));
     earth_platform::run_window(WindowConfig::desktop(), engine_config)?;
     Ok(())
 }

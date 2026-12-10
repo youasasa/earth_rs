@@ -167,7 +167,7 @@ impl WindowApp {
         let view = texture
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
-        self.session.render_to_view(&frame, &view)?;
+        self.session.render_to_view(&self.engine, &frame, &view)?;
         self.session.ctx().queue().present(texture);
         self.frames += 1;
         log::trace!("已呈现第 {} 帧（{}×{}）", self.frames, width, height);

@@ -5,6 +5,13 @@
 //! 接收 [`earth_formats::Mesh`] 与相机，把画面画出来。
 //! 它是 renderer crate 里**唯一**真正调用 wgpu 绘制 API 的地方。
 //!
+//! # 分块 LOD 后的职责
+//!
+//! 一次可以上传多段几何（每个瓦片一段），绘制时对每段各发一次
+//! `draw_indexed`。所有瓦片共享同一份相机 / 物体 / 影像绑定，
+//! 纹理由整幅等距圆柱影像提供（瓦片顶点带**全局 UV**），
+//! 因此分块对 WGSL 完全透明：着色器一行都不用改。
+//!
 //! # 深度：Reverse-Z 的完整落实
 //!
 //! 三处必须一致，任何一处错了都是「画面全黑」或「深度完全错乱」：
@@ -82,24 +89,38 @@ struct ObjectUniform {
     base_color: [f32; 4],
 }
 
-/// 上传到 GPU 的网格。
+/// 上传到 GPU 的**一段**几何。
+///
+/// 分块 LOD 下每帧有几十个这样的对象。它们共享同一个 object uniform
+/// （地球本体的变换对所有瓦片都相同），因此这里只持有顶点/索引缓冲，
+/// 不再各自创建 uniform 与绑定组——否则瓦片数一多，绑定组数量会
+/// 随瓦片线性增长，而实际内容完全一样。
 struct GpuMesh {
     vertex_buffer: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
     index_count: u32,
-    object_uniform: wgpu::Buffer,
-    object_bind_group: wgpu::BindGroup,
 }
 
 /// 地球表面渲染器。
 ///
 /// 持有管线与屏幕尺寸相关的资源。屏幕尺寸变化时需要重建深度纹理，
 /// 通过 [`Self::resize`] 更新。
+///
+/// # 多网格 / 多绘制命令
+///
+/// [`Self::upload_tiles`] 一次替换整批瓦片，[`Self::render`] 对每段几何
+/// 各发一次 `draw_indexed`。相机（group 0）、物体（group 1）、影像
+/// （group 2）三组绑定在整个 pass 里只设一次，状态切换开销与瓦片数无关。
+/// 旧的单网格入口 [`Self::upload_mesh`] 保留为「只有一个瓦片」的特例，
+/// 因此已有调用点与测试逐字节兼容。
 pub struct GlobeRenderer {
     pipeline: wgpu::RenderPipeline,
     camera_uniform: wgpu::Buffer,
     camera_bind_group: wgpu::BindGroup,
-    mesh: Option<GpuMesh>,
+    object_uniform: wgpu::Buffer,
+    object_bind_group: wgpu::BindGroup,
+    tiles: Vec<GpuMesh>,
+    total_indices: u64,
     depth_view: Option<wgpu::TextureView>,
     size: (u32, u32),
     // 分组 2：影像。纹理必须自己持有，否则 bind group 里的 view 会悬空。
@@ -291,11 +312,43 @@ impl GlobeRenderer {
             }],
         });
 
+        // --- 物体 uniform：所有瓦片共享一份 ---
+        //
+        // 地球本体是一个刚体，R·A 与 R·(O−C) 对每个瓦片都相同。
+        // 把 uniform 提到渲染器级别后，group 1 在整个 render pass 里
+        // 只需 set 一次；瓦片数从 1 涨到几百也不会多出绑定组。
+        let object_data = ObjectUniform {
+            linear: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+            translation: [0.0, 0.0, 0.0, 0.0],
+            base_color: [1.0, 1.0, 1.0, 1.0],
+        };
+        let object_uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("object uniform"),
+            contents: bytemuck::bytes_of(&object_data),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let object_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("object bind group"),
+            layout: &object_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: object_uniform.as_entire_binding(),
+            }],
+        });
+
         let mut renderer = Self {
             pipeline,
             camera_uniform,
             camera_bind_group,
-            mesh: None,
+            object_uniform,
+            object_bind_group,
+            tiles: Vec::new(),
+            total_indices: 0,
             depth_view: None,
             size: (0, 0),
             imagery_bgl,
@@ -308,84 +361,93 @@ impl GlobeRenderer {
         Ok(renderer)
     }
 
-    /// 上传网格到 GPU。
+    /// 上传**单个**网格（旧入口，等价于只上传一个瓦片）。
     ///
-    /// 会替换之前的网格。首版只支持单个网格——
-    /// 正式版会改成资源池，按句柄索引。
+    /// 保留它是为了让「先看到地球」的调用点与全部既有测试不受影响；
+    /// 分块 LOD 路径请直接用 [`Self::upload_tiles`]。
     pub fn upload_mesh(
         &mut self,
         ctx: &RenderContext,
         mesh: &Mesh,
         color: [f32; 4],
     ) -> Result<(), RenderError> {
-        mesh.validate()
-            .map_err(|e| RenderError::Upload(format!("网格非法：{e}")))?;
+        self.upload_tiles(ctx, &[mesh], color)
+    }
+
+    /// 用一批瓦片网格**整体替换**当前几何。
+    ///
+    /// # 为什么是整体替换而不是增量
+    ///
+    /// LOD 每帧选出的瓦片集可能完全不同（相机一转，上一帧的瓦片大半
+    /// 作废）。增量更新要维护句柄映射、处理父瓦片被四个子瓦片替换的
+    /// 情况，复杂度高且容易留下「已删除却仍被绘制」的幽灵网格。
+    /// 瓦片数在几十到几百量级、每段几何只有几百个顶点，整批重建
+    /// GPU buffer 的成本远低于把状态机写错的风险。
+    ///
+    /// 调用方负责只在瓦片集真的变化时调用（见
+    /// `earth-engine::RenderSession::sync_tiles`），静态画面不会每帧重建。
+    pub fn upload_tiles(
+        &mut self,
+        ctx: &RenderContext,
+        meshes: &[&Mesh],
+        color: [f32; 4],
+    ) -> Result<(), RenderError> {
+        for (i, m) in meshes.iter().enumerate() {
+            m.validate()
+                .map_err(|e| RenderError::Upload(format!("瓦片[{i}] 网格非法：{e}")))?;
+        }
 
         let device = ctx.device();
+        let mut tiles = Vec::with_capacity(meshes.len());
+        let mut total_indices = 0u64;
+        for m in meshes {
+            let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("tile vertices"),
+                contents: m.vertex_bytes(),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+            let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("tile indices"),
+                contents: m.index_bytes(),
+                usage: wgpu::BufferUsages::INDEX,
+            });
+            let index_count = m.indices.len() as u32;
+            total_indices += u64::from(index_count);
+            tiles.push(GpuMesh {
+                vertex_buffer,
+                index_buffer,
+                index_count,
+            });
+        }
 
-        let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("earth vertices"),
-            contents: mesh.vertex_bytes(),
-            usage: wgpu::BufferUsages::VERTEX,
-        });
-
-        let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("earth indices"),
-            contents: mesh.index_bytes(),
-            usage: wgpu::BufferUsages::INDEX,
-        });
-
-        let identity4 = [
-            [1.0, 0.0, 0.0, 0.0],
-            [0.0, 1.0, 0.0, 0.0],
-            [0.0, 0.0, 1.0, 0.0],
-            [0.0, 0.0, 0.0, 1.0],
-        ];
         let object_data = ObjectUniform {
-            linear: identity4,
+            linear: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
             translation: [0.0, 0.0, 0.0, 0.0],
             base_color: color,
         };
-        let object_uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("object uniform"),
-            contents: bytemuck::bytes_of(&object_data),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
+        ctx.queue()
+            .write_buffer(&self.object_uniform, 0, bytemuck::bytes_of(&object_data));
 
-        // 物体绑定组：需要一个与管线布局兼容的 layout。
-        // 这里用管线的 BGL 重新取——首版简化处理。
-        let object_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("object bgl"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            }],
-        });
-
-        let object_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("object bind group"),
-            layout: &object_bgl,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: object_uniform.as_entire_binding(),
-            }],
-        });
-
-        self.mesh = Some(GpuMesh {
-            vertex_buffer,
-            index_buffer,
-            index_count: mesh.indices.len() as u32,
-            object_uniform,
-            object_bind_group,
-        });
-
+        self.tiles = tiles;
+        self.total_indices = total_indices;
         Ok(())
+    }
+
+    /// 当前瓦片（几何段）数量，也就是一帧里的 draw call 数。
+    pub fn tile_count(&self) -> usize {
+        self.tiles.len()
+    }
+
+    /// 当前上传的索引总数（三角形数 = `total_index_count() / 3`）。
+    ///
+    /// 供性能面板统计几何吞吐量，不需要额外遍历 GPU 资源。
+    pub fn total_index_count(&self) -> u64 {
+        self.total_indices
     }
 
     /// 更新相机投影矩阵。
@@ -455,9 +517,6 @@ impl GlobeRenderer {
         rel: &earth_math::relative::RelativeTransform,
         color: [f32; 4],
     ) {
-        let Some(mesh) = &self.mesh else {
-            return;
-        };
         let l = rel.linear;
         let data = ObjectUniform {
             linear: [
@@ -474,8 +533,9 @@ impl GlobeRenderer {
             ],
             base_color: color,
         };
+        // 所有瓦片共享这一份 uniform，写一次即可。
         ctx.queue()
-            .write_buffer(&mesh.object_uniform, 0, bytemuck::bytes_of(&data));
+            .write_buffer(&self.object_uniform, 0, bytemuck::bytes_of(&data));
     }
 
     /// 上传地球影像纹理，替换当前影像。
@@ -522,7 +582,8 @@ impl GlobeRenderer {
 
     /// 绘制一帧。
     ///
-    /// `target` 是 swapchain 或离屏纹理的视图。
+    /// `target` 是 swapchain 或离屏纹理的视图。已上传的每段几何
+    /// （[`Self::tile_count`] 个瓦片）各产生一次 `draw_indexed`。
     ///
     /// # 清屏值
     ///
@@ -537,9 +598,9 @@ impl GlobeRenderer {
         if self.depth_view.is_none() {
             return Err(RenderError::SurfaceUnavailable("尺寸为零，跳过绘制".into()));
         }
-        let Some(mesh) = &self.mesh else {
+        if self.tiles.is_empty() {
             return Err(RenderError::InvalidHandle("尚未上传网格".into()));
-        };
+        }
 
         let mut encoder = ctx
             .device()
@@ -580,11 +641,15 @@ impl GlobeRenderer {
 
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &self.camera_bind_group, &[]);
-            pass.set_bind_group(1, &mesh.object_bind_group, &[]);
+            pass.set_bind_group(1, &self.object_bind_group, &[]);
             pass.set_bind_group(2, &self.imagery_bind_group, &[]);
-            pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
-            pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+            // 分块 LOD：每段几何一次 draw call。三组绑定只设一次，
+            // 每瓦片仅切换 vertex/index buffer，状态切换成本最低。
+            for mesh in &self.tiles {
+                pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+                pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+            }
         }
 
         ctx.queue().submit(Some(encoder.finish()));
@@ -593,7 +658,7 @@ impl GlobeRenderer {
 
     /// 当前是否可绘制。
     pub fn is_ready(&self) -> bool {
-        self.mesh.is_some() && self.depth_view.is_some()
+        !self.tiles.is_empty() && self.depth_view.is_some()
     }
 
     /// 当前尺寸。

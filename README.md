@@ -4,11 +4,13 @@
 
 对标基线：**CesiumJS 1.146**（commit `b8d3a36`）。
 
-> **项目状态：端到端链路已打通，并已贴上真实卫星影像。** 9 个 crate 全部落地，能离屏渲染出带真实地表纹理的地球，并能打开原生交互窗口（左键拖拽旋转地球、右键调倾角、滚轮缩放、Esc 退出）。**299 个测试通过**，clippy 零警告，fmt 干净，`wasm32-unknown-unknown` 全 workspace 编译通过。
+> **项目状态：端到端链路已打通，贴上真实卫星影像，并实现分块 LOD 四叉树渲染。** 9 个 crate 全部落地，能离屏渲染出带真实地表纹理的地球，并能打开原生交互窗口（左键拖拽旋转地球、右键调倾角、滚轮缩放、Esc 退出）。**356 个测试通过**，clippy 零警告，fmt 干净，`wasm32-unknown-unknown` 全 workspace 编译通过。
 >
 > 影像数据来自在线 GIS 服务（Esri World Imagery），由 `tools/fetch_imagery.py` 一次请求获取；没有数据文件时自动回退到程序化离线底图，CI 与无网环境不受影响。
 >
-> 尚未实现：影像/地形瓦片的**运行时网络流式加载**（当前是一张整幅等距圆柱贴图）、3D Tiles 树遍历、GPU 拾取、Web/Android 运行后端。地球本体仍是程序化经纬网格。
+> 分块 LOD 已全链路打通：四叉树 SSE 选择 → 瓦片网格生成/缓存 → 流式调度 → 每瓦片一次 draw call。用 `EARTH_NO_LOD=1` 可切回单网格基线做 A/B，`bench` 子命令输出同机同口径的性能对照与 Cesium 参数对照表。
+>
+> 尚未实现：**按瓦片的纹理图集 / 运行时网络影像加载**（当前所有瓦片共享一张整幅等距圆柱贴图）、地形高程、3D Tiles 树遍历、GPU 拾取、Web/Android 运行后端。地球本体仍是程序化经纬网格。
 
 ---
 
@@ -17,11 +19,13 @@
 需要 Rust 1.90+。
 
 ```bash
-cargo test --workspace                        # 299 个测试
+cargo test --workspace                        # 356 个测试
 cargo run -p earth-viewer                     # 自检（无 GPU 也能跑）
 cargo run -p earth-viewer -- render 800 600   # 离屏渲染 → earth_render.ppm
 cargo run -p earth-viewer -- render 800 600 0 40   # 指定视线中心经纬度（度）
 cargo run -p earth-viewer -- window           # 打开原生交互窗口
+cargo run -p earth-viewer -- bench 60 800 600 # 同机 A/B 性能基准
+EARTH_NO_LOD=1 cargo run -p earth-viewer -- render 800 600  # 单网格基线出图
 cargo run -p earth-viewer -- help             # 全部命令
 
 # 可选：获取真实卫星影像（需要 Pillow 与网络，一次 HTTP 请求）
@@ -38,7 +42,7 @@ python tools/fetch_imagery.py                 # → assets/earth_equirect.ppm
 瓦片坐标自检
   北京所在瓦片：web-mercator/L3/X6/Y4
 引擎装配自检（纯 CPU，无需 GPU）
-  帧 1 | 1280×720 | 可见 1 / 遍历 2 / 剔除 0 | 命令 1 | 派发请求 0
+  帧 1 | 1280×720 | 可见 1 / 遍历 2 / 剔除 0 | 命令 1 | 派发请求 6 | 瓦片 19 (L2, 绘制 19, 新生成 19)
 平台
   当前：windows / 原生窗口：支持
 ```
@@ -181,6 +185,65 @@ q_eye = R·A·p  +  R·(O − C)
 
 ---
 
+## 分块 LOD 与四叉树调度
+
+单张整球网格无法做 LOD：细分度写死在 `SphereSegments` 里，靠近时不能只加密眼前那一块。现在改成**每个可见瓦片一段独立网格**，整条链路是：
+
+```
+LodView（相机 / SSE / 视口 / 半径）
+  → select_tiles()            四叉树 BFS + SSE 细化 + 地平线剔除 + 视锥剔除
+  → Vec<TileId>               FrameState.visible_tiles
+  → TileMeshCache::ensure()   按可见集增量生成 / 复用 / 裁剪 Mesh
+  → Scheduler                 cancel_not_in → request → tick → complete
+  → RenderSession::sync_tiles 仅 generation 变化时 upload_tiles
+  → GlobeRenderer             每瓦片一次 draw_indexed
+```
+
+几个关键设计：
+
+- **全局 UV，WGSL 不用改。** 瓦片顶点写 `u = (lon/TAU).rem_euclid(1.0)`、`v = (π/2 − lat)/π`，与整球网格、半幅平移后的等距圆柱影像三者一致。所有瓦片共享同一张纹理与同一组 bind group（`group(0)` 相机 / `group(1)` 物体 / `group(2)` 影像），只切换 vertex/index buffer。
+- **逐位无缝。** `generate_tile_mesh` 在 `ix==0 / ix==lon_n / iy==0 / iy==lat_n` 时直接取 `rect.west/east/north/south`，不做插值，相邻瓦片共用边界顶点完全相等。`GeoRect::validate` 直接拒绝跨 0° 经线的矩形，避免 UV 接缝。
+- **用 Geographic 而非 WebMercator。** 影像是 EPSG:4326 等距圆柱且覆盖两极，Geographic level 0 是 `2×1`；WebMercator level 0 是 `1×1` 且到不了极区。
+- **静态帧零重建。** `TileMeshCache` 只在可见集变化时递增 `generation`，`RenderSession` 比对 generation 决定是否重建 GPU buffer；`sync_tiles` 之外只做 uniform 更新。
+- **地平线剔除留余量。** 判据是 `dot(n, eye_dir) > R/|eye| − horizon_margin`。余量太小会把球体轮廓咬出 2–4 px 的凹口——这个 bug 不报错、不花屏，只有像素级 A/B 才看得出来。放宽到 `(angular_radius × 0.5).min(0.32) + 0.02` 后，轮廓半径标准差从 1.21 降到 0.48，与单网格的 IoU 从 0.99552 升到 **0.99846**，「仅单网格有像素」从 590 降到 94。
+- **调度器真的接上了可见集。** 每帧 `cancel_not_in(&visible_set)` 取消视锥外旧请求，`request` 按 SSE 优先级排队，`tick` 取批次。当前是程序化瓦片，数据在 `tick` 后立刻 `complete` 写入 LRU 缓存以释放并发额度；换成真实网络/磁盘后端时，只需在数据到达时执行同一步。
+
+`EARTH_NO_LOD=1` 走 `EngineConfig::without_tile_lod()` 回到单网格基线，出图与基准都共用同一条 `Engine → RenderSession` 链路，差别只在几何来源。
+
+---
+
+## 性能基准与 Cesium 比对
+
+`cargo run -q -p earth-viewer -- bench 60 800 600` 在同一进程、同一 GPU、同一影像、同一视口下跑两种模式各 60 帧，预热 3 帧排除着色器编译与网格生成的冷启动偏差。计时分两段：`CPU 装配` = `Engine::update`（LOD / 剔除 / 调度 / 网格生成），`渲染 + 读回` = `render_offscreen`（GPU 提交 + 同步 + 像素拷贝）。
+
+| 指标 @ 800×600, 60 帧 | 分块 LOD | 单网格基线 |
+|---|---|---|
+| CPU 装配 | 0.039 ms/帧 | 0.006 ms/帧 |
+| 渲染 + 读回 | 2.315 ms/帧 | 2.178 ms/帧 |
+| 合计 | 2.354 ms/帧 | 2.185 ms/帧 |
+| 可见瓦片 / draw call | 19 / 19 | 0 / 1 |
+| 三角形 | 9728 | 9216 |
+| 最深层级 | L2 | L0 |
+| 缓存网格 | 19 | 0 |
+
+数字是一次采样，缓存冷热与驱动调度会让绝对耗时有几成波动；**同一进程内两种模式的相对关系**才是稳定结论。
+
+**这份数字不能当帧率读。** 「渲染 + 读回」含约几 MB 的 PCIe 像素拷贝与 CPU/GPU 同步等待，是读回链路的耗时，不是纯 GPU 执行时间；在这个全球视图下几何量基本相同（9728 vs 9216 三角形），LOD 多出的开销主要是 19 次 draw call 与状态切换，属于**为可细化能力付的固定成本**，拉近后单网格必须换更密的整球网格才追得上，而 LOD 只细化眼前几块。
+
+与 CesiumJS 1.146 的参数对照（同为四叉树 LOD，语义对齐但默认值不同，**不要混用**）：
+
+| 参数 | CesiumJS 1.146 | earth_rs |
+|---|---|---|
+| `maximumScreenSpaceError` | `Globe` = **2**；`Cesium3DTileset` = **16** | `16.0`（对齐 3DTileset；若要对齐 Globe 应为 2） |
+| 瓦片缓存 | `Globe.tileCacheSize` = 100 | `TileMeshCache` 上限 1024 个网格 |
+| 缓存字节 | `Cesium3DTileset.cacheBytes` = 512 MiB | `cache_bytes` = 256 MiB |
+| 加载并发 | `Globe.loadingDescendantLimit` = 20 | 单帧同步遍历，无异步后代限制 |
+| 预加载 | `preloadAncestors` = true / `preloadSiblings` = false | `min_level` 保底细化 |
+
+跨语言绝对帧时间不可直接比较（浏览器 JS + WebGL vs 原生 Rust + wgpu，且 Cesium 带地形/影像双层瓦片与网络 IO）。**可比的是「瓦片数 / draw call / 几何量」随相机距离的变化趋势**：本项目拉近诊断显示 `eye=2.4e7 → L2/14 片`、`1.0e7 → L3/26 片`、`8.0e6 → L4/4 片`——层级随距离变深，而瓦片数先增后减（地球张角超过 fov 后可见区域反而变小），与 Cesium 的 SSE 细化行为一致。这也是测试里断言「层级变深」而不是「瓦片数增加」的原因。
+
+---
+
 ## 坐标约定
 
 所有上层代码必须遵守 `earth-core::conventions`，违反会在此后某个角度、某台设备上表现为难以定位的 bug。
@@ -242,9 +305,11 @@ q_eye = R·A·p  +  R·(O − C)
 
 ## 测试与 CI
 
-**299 个测试**：core 11 / math 46 / formats 28 / streaming 73 / renderer 28 + 3 影像集成 + 7 离屏集成 / scene 37 / engine 42 + 1 doctest / platform 23。
+**356 个测试**：core 11 / math 46 / formats 41 / streaming 90 / renderer 28 + 3 影像集成 + 7 离屏集成 + 4 多瓦片绘制 / scene 37 / engine 65 + 1 doctest / platform 23。
 
 真实 GPU 相关的测试用「有设备才跑」的条件跳过（`try_ctx()` 返回 `None` 时打印跳过而不是失败），所以无显卡的 CI 也能绿。集成测试覆盖真实绘制、Reverse-Z 遮挡、读回字节序、引擎端到端出图（断言非背景像素数），以及影像上传前后的画面差异、非 256 对齐宽度、纯色纹理确实参与着色、清除影像后恢复初始帧。
+
+分块 LOD 的 GPU 集成测试（`earth-renderer/tests/tile_render.rs`）会验证每个瓦片**真的被绘制**而不是重复画第一个：全量瓦片的画面覆盖率必须明显大于单瓦片、且接近整球单网格；另外覆盖空瓦片集合与非法网格被安全拒绝。引擎层的端到端测试验证分块路径真的上传多段几何并出图、静态帧不重复上传、关闭 LOD 后单网格仍可出图。
 
 GitHub Actions 四个 job：fmt + clippy（`-D warnings`）、Win/Linux/macOS 三平台测试、wasm32 全 workspace 检查、依赖审计（允许失败但不静默）。
 

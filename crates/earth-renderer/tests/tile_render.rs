@@ -1,0 +1,220 @@
+//! 分块 LOD 渲染集成测试：**真的画多个瓦片并读回像素**。
+//!
+//! # 这里要抓的静默 bug
+//!
+//! `GlobeRenderer` 改成遍历 `Vec<GpuMesh>` 之后，最容易犯的错是：
+//! 绑定组只设一次，但循环里忘了切换 vertex/index buffer，结果
+//! **所有 draw call 都在重复画第一个瓦片**。画面不会黑、不报错，
+//! 只是地球少了一多半——和之前「R 被乘两次」是同一类问题。
+//!
+//! 所以这里不只检查「画面非空」，还做两个对照：
+//!
+//! 1. 全量瓦片 vs 单个瓦片：覆盖率必须显著不同（证明每段都画了）；
+//! 2. 全量瓦片 vs 整球单网格：覆盖率必须接近（证明拼接无缺块）。
+//!
+//! 无 GPU 的 CI 环境跳过而不是失败。
+
+use std::f64::consts::{FRAC_PI_2, PI};
+
+use earth_formats::{
+    Mesh, sphere,
+    tile_mesh::{GeoRect, TileSegments, generate_tile_mesh},
+};
+use earth_math::camera::Camera;
+use earth_math::ellipsoid::{Cartographic, Ellipsoid};
+use earth_math::relative::RelativeTransform;
+use earth_renderer::globe::OffscreenTarget;
+use earth_renderer::{CapabilityTier, GlobeRenderer, RenderContext};
+use glam::{DMat4, DVec3};
+
+const W: u32 = 320;
+const H: u32 = 240;
+const COLOR: [f32; 4] = [0.25, 0.5, 0.85, 1.0];
+/// Geographic level 1：4 列 × 2 行，铺满全球。
+const NX: u64 = 4;
+const NY: u64 = 2;
+
+fn try_ctx() -> Option<RenderContext> {
+    RenderContext::new_headless(CapabilityTier::Basic).ok()
+}
+
+fn camera_over_earth() -> Camera {
+    let e = Ellipsoid::WGS84;
+    let eye = e.to_cartesian(Cartographic::from_degrees(116.39, 39.91, 2.0e7).expect("坐标合法"));
+    Camera::look_at(eye, DVec3::ZERO, DVec3::Z, 60.0_f64.to_radians(), W, H).expect("相机应可创建")
+}
+
+fn setup(r: &GlobeRenderer, ctx: &RenderContext, cam: &Camera) {
+    let rel = RelativeTransform::compute(DMat4::IDENTITY, cam.eye, cam.camera_to_ecef).unwrap();
+    r.set_camera(ctx, cam.projection_matrix().unwrap().to_cols_array_2d());
+    r.set_object(ctx, &rel, COLOR);
+}
+
+/// 生成 Geographic level 1 的全部 8 个瓦片网格。
+///
+/// 边界用 `-π + k·dlon` 这种统一表达式，保证相邻瓦片的 `east` 与
+/// `west` 逐位相同（见 `tile_mesh` 的无缝拼接测试）。
+fn global_tiles() -> Vec<Mesh> {
+    let e = Ellipsoid::WGS84;
+    let dlon = 2.0 * PI / NX as f64;
+    let dlat = PI / NY as f64;
+    let seg = TileSegments::new(16, 16).unwrap();
+    let mut out = Vec::new();
+    for y in 0..NY {
+        for x in 0..NX {
+            let rect = GeoRect::new(
+                -PI + x as f64 * dlon,
+                -FRAC_PI_2 + y as f64 * dlat,
+                -PI + (x + 1) as f64 * dlon,
+                -FRAC_PI_2 + (y + 1) as f64 * dlat,
+            )
+            .expect("瓦片矩形合法");
+            out.push(generate_tile_mesh(&e, rect, seg).expect("瓦片网格应可生成"));
+        }
+    }
+    out
+}
+
+/// 统计与清屏色明显不同的像素数（BGRA8 sRGB）。
+fn non_background(pixels: &[u8]) -> usize {
+    const BG: [f64; 3] = [69.0, 48.0, 39.0]; // B, G, R
+    let mut n = 0;
+    for px in pixels.as_chunks::<4>().0 {
+        let dist = ((f64::from(px[0]) - BG[0]).powi(2)
+            + (f64::from(px[1]) - BG[1]).powi(2)
+            + (f64::from(px[2]) - BG[2]).powi(2))
+        .sqrt();
+        if dist > 6.0 {
+            n += 1;
+        }
+    }
+    n
+}
+
+fn render_pixels(ctx: &RenderContext, r: &GlobeRenderer, cam: &Camera) -> Vec<u8> {
+    setup(r, ctx, cam);
+    let target = OffscreenTarget::new(ctx, W, H);
+    r.render(ctx, &target.view).expect("绘制应成功");
+    target.read_back(ctx).expect("读回应成功")
+}
+
+#[test]
+fn 多瓦片上传产生对应数量的绘制资源() {
+    let Some(ctx) = try_ctx() else {
+        println!("跳过：无可用 GPU");
+        return;
+    };
+    let mut r = GlobeRenderer::new(&ctx, W, H).unwrap();
+    assert_eq!(r.tile_count(), 0);
+    assert!(!r.is_ready(), "未上传几何时不可绘制");
+
+    let tiles = global_tiles();
+    let refs: Vec<&Mesh> = tiles.iter().collect();
+    r.upload_tiles(&ctx, &refs, COLOR).unwrap();
+
+    assert_eq!(r.tile_count(), 8);
+    assert_eq!(r.total_index_count(), 8 * 16 * 16 * 2 * 3);
+    assert!(r.is_ready());
+
+    // 旧入口必须仍然等价于「一个瓦片」
+    let whole = sphere::generate_ellipsoid(
+        &Ellipsoid::WGS84,
+        sphere::SphereSegments::new(48, 24).unwrap(),
+    )
+    .unwrap();
+    r.upload_mesh(&ctx, &whole, COLOR).unwrap();
+    assert_eq!(r.tile_count(), 1);
+    assert_eq!(r.total_index_count(), 48 * 24 * 2 * 3);
+}
+
+#[test]
+fn 每个瓦片都真的被绘制而不是重复画第一个() {
+    let Some(ctx) = try_ctx() else {
+        println!("跳过：无可用 GPU");
+        return;
+    };
+    let cam = camera_over_earth();
+    let tiles = global_tiles();
+    let mut r = GlobeRenderer::new(&ctx, W, H).unwrap();
+
+    // 全量 8 个瓦片
+    let refs: Vec<&Mesh> = tiles.iter().collect();
+    r.upload_tiles(&ctx, &refs, COLOR).unwrap();
+    let full = non_background(&render_pixels(&ctx, &r, &cam));
+
+    // 只上传正对相机的一个瓦片（0..90°E, 0..90°N，含中国）
+    r.upload_tiles(&ctx, &[&tiles[NX as usize + 2]], COLOR)
+        .unwrap();
+    let single = non_background(&render_pixels(&ctx, &r, &cam));
+
+    println!("全量瓦片非背景 {full} px，单瓦片 {single} px");
+    assert!(single > 100, "单个瓦片本身也应画出可见区域");
+    assert!(
+        full > single * 2,
+        "全量应明显大于单瓦片，否则说明循环里没切换 buffer（全 {full} / 单 {single}）"
+    );
+}
+
+#[test]
+fn 分块拼接覆盖率接近整球单网格() {
+    let Some(ctx) = try_ctx() else {
+        println!("跳过：无可用 GPU");
+        return;
+    };
+    let cam = camera_over_earth();
+    let mut r = GlobeRenderer::new(&ctx, W, H).unwrap();
+
+    let whole = sphere::generate_ellipsoid(
+        &Ellipsoid::WGS84,
+        sphere::SphereSegments::new(48, 24).unwrap(),
+    )
+    .unwrap();
+    r.upload_mesh(&ctx, &whole, COLOR).unwrap();
+    let whole_n = non_background(&render_pixels(&ctx, &r, &cam));
+
+    let tiles = global_tiles();
+    let refs: Vec<&Mesh> = tiles.iter().collect();
+    r.upload_tiles(&ctx, &refs, COLOR).unwrap();
+    let tiled_n = non_background(&render_pixels(&ctx, &r, &cam));
+
+    println!("整球 {whole_n} px，8 瓦片拼接 {tiled_n} px");
+    let tiled = tiled_n as f64;
+    let whole = whole_n as f64;
+    assert!(
+        tiled > whole * 0.9,
+        "分块后不应出现明显缺块（整球 {whole_n} / 分块 {tiled_n}）"
+    );
+    assert!(
+        tiled > whole * 0.8 && tiled < whole * 1.3,
+        "覆盖率量级应一致，避免瓦片整体错位或重复覆盖"
+    );
+}
+
+#[test]
+fn 空瓦片集合与非法网格被安全拒绝() {
+    let Some(ctx) = try_ctx() else {
+        println!("跳过：无可用 GPU");
+        return;
+    };
+    let mut r = GlobeRenderer::new(&ctx, W, H).unwrap();
+    let cam = camera_over_earth();
+    setup(&r, &ctx, &cam);
+
+    // 空集合：render 明确报错而不是崩溃
+    r.upload_tiles(&ctx, &[], COLOR).unwrap();
+    assert_eq!(r.tile_count(), 0);
+    assert!(!r.is_ready());
+    let target = OffscreenTarget::new(&ctx, W, H);
+    assert!(r.render(&ctx, &target.view).is_err());
+
+    // 非法网格：整体上传失败，且不破坏已有状态
+    let tiles = global_tiles();
+    let refs: Vec<&Mesh> = tiles.iter().collect();
+    r.upload_tiles(&ctx, &refs, COLOR).unwrap();
+    let bad = Mesh {
+        vertices: vec![],
+        indices: vec![0, 1, 2],
+    };
+    assert!(r.upload_tiles(&ctx, &[&bad], COLOR).is_err());
+    assert_eq!(r.tile_count(), 8, "失败的上传不应清空已有瓦片");
+}

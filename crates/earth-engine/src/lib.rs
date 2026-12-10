@@ -38,7 +38,8 @@
 //! | [`config`] | 引擎配置与构造期完整校验 |
 //! | [`orbit`] | 轨道相机（heading / pitch / range），Cesium fov 语义 |
 //! | [`frame`] | 一帧的不可变输出 |
-//! | [`engine`] | 装配场景树、剔除、录制、流式调度 |
+//! | [`engine`] | 装配场景树、剔除、录制、四叉树 LOD 与流式调度 |
+//! | [`tiles`] | 瓦片网格缓存：按可见集增量生成 / 裁剪，边界逐位无缝 |
 //! | [`session`] | GPU 设备、网格上传、离屏/窗口绘制 |
 //!
 //! # 快速使用
@@ -70,12 +71,14 @@ pub mod engine;
 pub mod frame;
 pub mod orbit;
 pub mod session;
+pub mod tiles;
 
-pub use config::EngineConfig;
+pub use config::{EngineConfig, TileLodConfig};
 pub use engine::Engine;
 pub use frame::{FrameState, FrameStats};
 pub use orbit::{MAX_PAN_LATITUDE, MAX_PITCH, MIN_PITCH, OrbitCamera};
 pub use session::RenderSession;
+pub use tiles::{TileMeshCache, geographic_rect};
 
 use earth_formats::FormatError;
 use earth_math::MathError;

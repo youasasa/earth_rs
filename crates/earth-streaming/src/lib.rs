@@ -25,11 +25,13 @@
 //! | [`budget`] | 内存 / 并发 / 排队三重上限 |
 //! | [`cache`] | 按字节计容量的 LRU 缓存 |
 //! | [`scheduler`] | 把上面串成一帧内可驱动的状态机 |
+//! | [`lod`] | 四叉树 LOD 选择：按 SSE 递归细化 + 背面剔除，产出本帧可见瓦片 |
 //!
 //! # 一帧
 //!
 //! ```text
-//! begin_frame → request(可见瓦片) → cancel_not_in(可见集)
+//! select_tiles(相机, 阈值) → 可见瓦片集
+//!   → begin_frame → request(可见瓦片) → cancel_not_in(可见集)
 //!   → tick() 得到本帧要发起的请求 → complete(id, bytes) 写缓存
 //! ```
 //!
@@ -50,6 +52,7 @@
 
 pub mod budget;
 pub mod cache;
+pub mod lod;
 pub mod priority;
 pub mod request;
 pub mod scheduler;
@@ -57,6 +60,7 @@ pub mod tile;
 
 pub use budget::{BudgetSnapshot, ResourceBudget};
 pub use cache::{CacheStats, InsertOutcome, LruCache};
+pub use lod::{LodSelection, LodView, MAX_VISITED_NODES, select_tiles};
 pub use priority::{RequestPriority, screen_space_error};
 pub use request::{Request, RequestId, RequestQueue, RequestState, RequestStats};
 pub use scheduler::{Completion, Scheduler, SchedulerStats};
@@ -176,6 +180,19 @@ pub enum StreamingError {
         /// 缓存容量。
         capacity: u64,
     },
+
+    /// LOD 遍历的输入参数非法（非有限数、零向量、层级区间倒置等）。
+    #[error("LOD 输入非法：{0}")]
+    InvalidLodInput(String),
+
+    /// LOD 遍历访问的节点数超过硬上限。
+    #[error("LOD 遍历访问 {visited} 个节点，超过上限 {limit}")]
+    LodNodeBudgetExceeded {
+        /// 实际访问数。
+        visited: usize,
+        /// 上限。
+        limit: usize,
+    },
 }
 
 impl From<StreamingError> for EarthError {
@@ -266,6 +283,11 @@ mod tests {
             StreamingError::EntryTooLarge {
                 bytes: 200,
                 capacity: 100,
+            },
+            StreamingError::InvalidLodInput("零向量".into()),
+            StreamingError::LodNodeBudgetExceeded {
+                visited: 100_001,
+                limit: 100_000,
             },
         ];
         for e in &all {

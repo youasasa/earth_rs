@@ -10,10 +10,91 @@
 use std::path::PathBuf;
 
 use earth_formats::sphere::SphereSegments;
+use earth_formats::tile_mesh::TileSegments;
 use earth_math::ellipsoid::Ellipsoid;
 use earth_renderer::CapabilityTier;
+use earth_streaming::{MAX_LEVEL, TilingScheme};
 
 use crate::EngineError;
+
+/// 分块 LOD 配置。
+///
+/// # 为什么单独一个结构体而不是散落七个字段
+///
+/// 这些参数必须**成套**才自洽（例如 `min_level` 超过 `max_level` 会让
+/// LOD 永远停在最粗层，且不报错）。收进一个结构体后可以在
+/// [`TileLodConfig::validate`] 里一次性校验，也方便整体关闭：
+/// `enabled = false` 时引擎走旧的单网格路径，用于回归对比与性能基线。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TileLodConfig {
+    /// 是否启用分块 LOD。关闭后退回单个整球网格 + 一次 draw call。
+    pub enabled: bool,
+    /// 剖分方案。影像是 EPSG:4326 等距圆柱，故默认 Geographic（覆盖两极）。
+    pub scheme: TilingScheme,
+    /// 保底层级：全球视图也至少切到这一层，保证基础网格密度。
+    pub min_level: u32,
+    /// 最大层级。
+    pub max_level: u32,
+    /// 每个瓦片内部的经纬度细分。
+    pub segments: TileSegments,
+    /// level 0 的几何误差基准（米），每下沉一级减半。
+    ///
+    /// 这不是真实的地形误差，而是 **LOD 灵敏度旋钮**：默认 5e5 m 让
+    /// 2.4e7 m 的全球视图停在 `min_level`，拉近到 1e7 m 时才逐级细化。
+    /// 真实 3D Tiles 会从 tileset.json 逐层读取 `geometricError`。
+    pub geometric_error_level0: f64,
+    /// 单帧最多产出的瓦片数（也是 draw call 上限的软保护）。
+    pub max_tiles: usize,
+}
+
+impl TileLodConfig {
+    /// 桌面默认：Geographic 剖分，L2 保底、L6 封顶，每瓦片 16×16。
+    pub fn desktop() -> Self {
+        Self {
+            enabled: true,
+            scheme: TilingScheme::Geographic,
+            min_level: 2,
+            max_level: 6,
+            segments: TileSegments::default(),
+            geometric_error_level0: 5.0e5,
+            max_tiles: 512,
+        }
+    }
+
+    /// 校验参数自洽。
+    pub fn validate(&self) -> Result<(), EngineError> {
+        TileSegments::new(self.segments.lon, self.segments.lat)?;
+        if self.min_level > self.max_level || self.max_level > MAX_LEVEL {
+            return Err(EngineError::InvalidConfig(format!(
+                "瓦片层级区间非法：min={} max={} 上限={MAX_LEVEL}",
+                self.min_level, self.max_level
+            )));
+        }
+        if !self.geometric_error_level0.is_finite() || self.geometric_error_level0 <= 0.0 {
+            return Err(EngineError::InvalidConfig(
+                "瓦片几何误差基准必须为正的有限数".into(),
+            ));
+        }
+        if self.max_tiles == 0 {
+            return Err(EngineError::InvalidConfig("瓦片数上限必须非零".into()));
+        }
+        Ok(())
+    }
+
+    /// 关闭分块 LOD（回到单网格），其余原配置保持不变。
+    pub fn disabled() -> Self {
+        Self {
+            enabled: false,
+            ..Self::desktop()
+        }
+    }
+}
+
+impl Default for TileLodConfig {
+    fn default() -> Self {
+        Self::desktop()
+    }
+}
 
 /// 引擎配置。
 #[derive(Debug, Clone, PartialEq)]
@@ -32,13 +113,21 @@ pub struct EngineConfig {
     pub max_in_flight: usize,
     /// 排队请求上限。
     pub max_queued: usize,
-    /// 最大屏幕空间误差（像素），Cesium 默认 16。
+    /// 最大屏幕空间误差（像素）。
+    ///
+    /// 默认 `16.0` 对齐的是 CesiumJS 1.146 的
+    /// `Cesium3DTileset.maximumScreenSpaceError`（默认 16）；若对齐
+    /// `Globe.maximumScreenSpaceError`（地形/影像四叉树瓦片），默认值应为 `2`。
+    /// 本项目目前用它驱动 `Globe` 式影像四叉树，取 16 是偏宽松的档位，
+    /// 可在保证轮廓的前提下减少瓦片与 draw call。
     pub max_screen_space_error: f64,
     /// 等距圆柱影像 PPM 路径。
     ///
     /// `None`、文件不存在或文件损坏时，引擎自动回退到程序化离线底图，
     /// 而不是启动失败——这样 CI 与无网环境始终能编译、测试、出图。
     pub imagery_path: Option<PathBuf>,
+    /// 分块 LOD 配置。
+    pub tile_lod: TileLodConfig,
 }
 
 impl EngineConfig {
@@ -54,6 +143,7 @@ impl EngineConfig {
             max_queued: 512,
             max_screen_space_error: 16.0,
             imagery_path: None,
+            tile_lod: TileLodConfig::desktop(),
         };
         c.validate()?;
         Ok(c)
@@ -93,6 +183,7 @@ impl EngineConfig {
                 "最大屏幕空间误差必须为正的有限数".into(),
             ));
         }
+        self.tile_lod.validate()?;
         Ok(())
     }
 
@@ -137,6 +228,20 @@ impl EngineConfig {
     pub fn with_imagery_path(mut self, path: impl Into<PathBuf>) -> Self {
         self.imagery_path = Some(path.into());
         self
+    }
+
+    /// 替换整套分块 LOD 配置并立即校验。
+    pub fn with_tile_lod(mut self, lod: TileLodConfig) -> Result<Self, EngineError> {
+        self.tile_lod = lod;
+        self.validate()?;
+        Ok(self)
+    }
+
+    /// 关闭分块 LOD，回到单网格路径（回归对比 / 性能基线用）。
+    pub fn without_tile_lod(self) -> Self {
+        let mut out = self;
+        out.tile_lod = TileLodConfig::disabled();
+        out
     }
 }
 
@@ -226,5 +331,78 @@ mod tests {
             Some(std::path::Path::new("assets/earth_equirect.ppm"))
         );
         c.validate().unwrap();
+    }
+
+    #[test]
+    fn 默认启用分块lod且参数自洽() {
+        let c = EngineConfig::desktop();
+        assert!(c.tile_lod.enabled);
+        assert_eq!(c.tile_lod.scheme, TilingScheme::Geographic);
+        assert_eq!(c.tile_lod.min_level, 2);
+        assert_eq!(c.tile_lod.max_level, 6);
+        assert_eq!(c.tile_lod.segments, TileSegments::default());
+        c.tile_lod.validate().unwrap();
+    }
+
+    #[test]
+    fn 分块lod非法参数被拒绝() {
+        let bad_level = TileLodConfig {
+            min_level: 7,
+            max_level: 3,
+            ..TileLodConfig::desktop()
+        };
+        assert!(bad_level.validate().is_err());
+        let too_deep = TileLodConfig {
+            max_level: MAX_LEVEL + 1,
+            ..TileLodConfig::desktop()
+        };
+        assert!(too_deep.validate().is_err());
+        let bad_ge = TileLodConfig {
+            geometric_error_level0: f64::NAN,
+            ..TileLodConfig::desktop()
+        };
+        assert!(bad_ge.validate().is_err());
+        let zero_tiles = TileLodConfig {
+            max_tiles: 0,
+            ..TileLodConfig::desktop()
+        };
+        assert!(zero_tiles.validate().is_err());
+        let bad_seg = TileLodConfig {
+            segments: TileSegments { lon: 0, lat: 0 },
+            ..TileLodConfig::desktop()
+        };
+        assert!(bad_seg.validate().is_err());
+    }
+
+    #[test]
+    fn 可以整体关闭分块lod做回归对比() {
+        let c = EngineConfig::desktop().without_tile_lod();
+        assert!(!c.tile_lod.enabled);
+        c.validate().unwrap();
+        // 关闭后其余参数不变
+        assert_eq!(c.segments, EngineConfig::desktop().segments);
+    }
+
+    #[test]
+    fn with_tile_lod会触发校验() {
+        let bad = TileLodConfig {
+            min_level: 9,
+            max_level: 2,
+            ..TileLodConfig::desktop()
+        };
+        assert!(EngineConfig::desktop().with_tile_lod(bad).is_err());
+        let good = TileLodConfig {
+            min_level: 3,
+            max_level: 5,
+            ..TileLodConfig::desktop()
+        };
+        assert_eq!(
+            EngineConfig::desktop()
+                .with_tile_lod(good)
+                .unwrap()
+                .tile_lod
+                .min_level,
+            3
+        );
     }
 }
