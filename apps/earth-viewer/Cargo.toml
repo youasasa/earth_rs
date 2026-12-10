@@ -13,6 +13,8 @@ path = "src/main.rs"
 [dependencies]
 earth-core.workspace = true
 earth-math.workspace = true
+earth-renderer.workspace = true
+log.workspace = true
 
 [lints]
 workspace = true

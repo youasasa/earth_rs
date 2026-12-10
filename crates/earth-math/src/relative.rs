@@ -63,6 +63,15 @@ pub struct RelativeTransform {
 }
 
 impl RelativeTransform {
+    /// 单位变换：线性部分为单位矩阵，无平移。
+    ///
+    /// 用于「顶点已经是眼空间坐标」的场合，例如全屏四边形、
+    /// 或尚未与相机建立联系的调试几何。
+    pub const IDENTITY: Self = Self {
+        linear: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        translation: [0.0, 0.0, 0.0],
+    };
+
     /// 计算资产相对相机的眼空间变换。
     ///
     /// # 参数

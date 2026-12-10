@@ -7,6 +7,24 @@ license.workspace = true
 description = "wgpu 渲染层：设备协商、命令图、管线缓存、上传队列、拾取"
 
 [dependencies]
+bytemuck.workspace = true
+glam.workspace = true
+thiserror.workspace = true
+log.workspace = true
+
+# wgpu 是原生与 Web 共用的唯一图形抽象。
+# 不在其上再包一层通用 HAL：地球引擎需要的资源种类是有限的
+# （缓冲、纹理、管线、绑定组），多一层抽象只会增加维护成本。
+wgpu.workspace = true
+
+earth-core.workspace = true
+earth-math.workspace = true
+
+# 原生平台上把 wgpu 的异步初始化同步化。
+# Web 上没有阻塞原语（阻塞会死锁浏览器主线程），
+# 因此这个依赖只在非 wasm 目标下引入，由调用方改用 async 路径。
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+pollster.workspace = true
 
 [lints]
 workspace = true

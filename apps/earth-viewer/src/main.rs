@@ -1,14 +1,15 @@
 //! earth-viewer：earth_rs 的入口程序。
 //!
-//! 当前处于地基阶段，渲染管线尚未落地。这个二进制暂时承担「自检」职责：
-//! 打印基线锚点、坐标常量与精度预算，让任何人 clone 下来后
-//! 一条 `cargo run` 就能确认工程是通的、数值是对的。
+//! 当前处于地基阶段，渲染管线尚未落地。这个二进制暂时承担「自检 + 设备探测」职责：
+//! 打印基线锚点、坐标常量、精度预算，并真实初始化一次 wgpu 设备，
+//! 让任何人 clone 下来后一条 `cargo run` 就能确认工程是通的、GPU 链路可用。
 //!
-//! 后续 wgpu 设备与地球渲染就位后，这里会替换为真正的窗口与渲染循环。
+//! 后续地球渲染就位后，这里会替换为真正的窗口与渲染循环。
 
 use earth_core::compat::{CESIUM_BASELINE, CESIUM_BASELINE_COMMIT};
 use earth_core::conventions::{axes, ellipsoid, precision};
 use earth_math::ellipsoid::{Cartographic, Ellipsoid};
+use earth_renderer::{CapabilityTier, RenderContext};
 
 fn main() {
     println!("earth_rs — Rust + wgpu 三维地球引擎");
@@ -55,5 +56,25 @@ fn main() {
     println!("  往返误差 = {roundtrip:.3e}（应接近 0）");
     println!();
 
-    println!("状态：core 与 math 层已就绪，渲染层待实现");
+    // 真实初始化一次 wgpu 设备。这是验证渲染链路最直接的方式：
+    // 如果这里能过，说明后端可用、能力探测正确、limits 协商成功。
+    println!("GPU 设备探测");
+    match RenderContext::new_headless(CapabilityTier::Compute) {
+        Ok(ctx) => {
+            let caps = ctx.capabilities();
+            for line in caps.summary().lines() {
+                println!("  {line}");
+            }
+            if caps.was_downgraded() {
+                println!("  注意：渲染路径已降级，性能可能不如预期");
+            }
+        }
+        Err(e) => {
+            println!("  跳过：{e}");
+            println!("  （无可用 GPU 时这是正常的，数学层自检已通过）");
+        }
+    }
+    println!();
+
+    println!("状态：core / math / renderer 骨架已就绪，场景与地球待实现");
 }
