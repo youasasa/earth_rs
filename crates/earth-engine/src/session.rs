@@ -30,6 +30,8 @@ pub struct RenderSession {
     base_color: [f32; 4],
     /// 上次上传的瓦片集版本号。`u64::MAX` 是哨兵，保证第一帧必同步。
     tile_generation: u64,
+    /// 上次上传的图集内容版本号，用于增量更新 GPU 纹理。
+    imagery_generation: u64,
 }
 
 impl RenderSession {
@@ -50,6 +52,7 @@ impl RenderSession {
             size: (width, height),
             base_color: config.base_color,
             tile_generation: u64::MAX,
+            imagery_generation: u64::MAX,
         })
     }
 
@@ -65,7 +68,11 @@ impl RenderSession {
     pub fn upload(&mut self, engine: &Engine) -> Result<(), EngineError> {
         self.renderer
             .upload_mesh(&self.ctx, engine.mesh(), self.base_color)?;
-        self.renderer.set_imagery(&self.ctx, engine.imagery())?;
+        // 图集模式下传的是拼好的图集，而不是整幅等距圆柱贴图：
+        // 瓦片网格的 UV 已重映射到各自的 slot。
+        self.renderer
+            .set_imagery(&self.ctx, engine.active_imagery())?;
+        self.imagery_generation = engine.atlas_generation();
         Ok(())
     }
 
@@ -85,12 +92,25 @@ impl RenderSession {
         if self.tile_generation == engine.tile_generation() {
             return Ok(());
         }
+        // 图集内容随可见集变化：尺寸固定，原地写纹理即可。
+        if self.imagery_generation != engine.atlas_generation() {
+            self.renderer
+                .update_imagery(&self.ctx, engine.active_imagery())?;
+            self.imagery_generation = engine.atlas_generation();
+        }
+
         let meshes = engine.tile_meshes().ordered(&frame.visible_tiles);
         if meshes.is_empty() {
             // 极端视角（例如相机被拉到行星内部）可能一个可见瓦片都没有，
-            // 退回整球网格，避免整帧空画面。
+            // 退回整球网格，避免整帧空画面。整球网格用全局 UV，
+            // 因此这里必须换回整幅贴图，并强制下次恢复图集。
             self.renderer
                 .upload_mesh(&self.ctx, engine.mesh(), self.base_color)?;
+            if self.renderer.imagery_size() != (engine.imagery().width(), engine.imagery().height())
+            {
+                self.renderer.set_imagery(&self.ctx, engine.imagery())?;
+                self.imagery_generation = u64::MAX;
+            }
         } else {
             self.renderer
                 .upload_tiles(&self.ctx, &meshes, self.base_color)?;
@@ -288,6 +308,33 @@ mod tests {
             }
         }
         assert!(non_bg > 1000, "分块拼接后画面仍应有地球，实际 {non_bg}");
+    }
+
+    #[test]
+    fn 图集模式上传的是图集且静态帧不重复更新纹理() {
+        let Some(mut session) = try_session() else {
+            println!("跳过：无可用 GPU");
+            return;
+        };
+        let cfg = EngineConfig::desktop();
+        let dim = cfg.tile_lod.atlas.unwrap().dimension();
+        let mut engine = Engine::new(cfg).unwrap();
+        session.upload(&engine).unwrap();
+        assert_eq!(session.imagery_size(), (dim, dim), "应上传图集而非整幅贴图");
+        assert_eq!(engine.active_imagery().width(), dim);
+
+        let f1 = engine.update(320, 240).unwrap();
+        assert!(engine.atlas_used_slots() > 0, "可见瓦片应各自占用 slot");
+        session.render_offscreen(&engine, &f1).unwrap();
+        let gen0 = session.imagery_generation;
+        assert_eq!(gen0, engine.atlas_generation());
+
+        // 静态帧：可见集不变 → atlas generation 不变 → 不重复写纹理
+        let f2 = engine.update(320, 240).unwrap();
+        session.render_offscreen(&engine, &f2).unwrap();
+        assert_eq!(engine.atlas_generation(), gen0);
+        assert_eq!(session.imagery_generation, gen0);
+        assert_eq!(engine.atlas_used_slots(), f1.stats.visible_tiles);
     }
 
     #[test]

@@ -9,6 +9,7 @@
 
 use std::path::PathBuf;
 
+use earth_formats::atlas::AtlasConfig;
 use earth_formats::sphere::SphereSegments;
 use earth_formats::tile_mesh::TileSegments;
 use earth_math::ellipsoid::Ellipsoid;
@@ -45,6 +46,11 @@ pub struct TileLodConfig {
     pub geometric_error_level0: f64,
     /// 单帧最多产出的瓦片数（也是 draw call 上限的软保护）。
     pub max_tiles: usize,
+    /// 按瓦片影像图集配置。`None` 时所有瓦片共享整幅贴图（全局 UV）。
+    ///
+    /// 图集让每个瓦片采样自己的影像子图，为将来接入按瓦片的在线影像
+    /// 服务留好位置；WGSL 与 bind group 不需要任何改动。
+    pub atlas: Option<AtlasConfig>,
 }
 
 impl TileLodConfig {
@@ -58,6 +64,7 @@ impl TileLodConfig {
             segments: TileSegments::default(),
             geometric_error_level0: 5.0e5,
             max_tiles: 512,
+            atlas: Some(AtlasConfig::desktop()),
         }
     }
 
@@ -78,6 +85,15 @@ impl TileLodConfig {
         if self.max_tiles == 0 {
             return Err(EngineError::InvalidConfig("瓦片数上限必须非零".into()));
         }
+        if let Some(a) = self.atlas
+            && a.capacity() < self.max_tiles
+        {
+            return Err(EngineError::InvalidConfig(format!(
+                "图集 slot 数 {} 少于 max_tiles {}，近景会静默丢失影像",
+                a.capacity(),
+                self.max_tiles
+            )));
+        }
         Ok(())
     }
 
@@ -85,6 +101,7 @@ impl TileLodConfig {
     pub fn disabled() -> Self {
         Self {
             enabled: false,
+            atlas: None,
             ..Self::desktop()
         }
     }
@@ -404,5 +421,27 @@ mod tests {
                 .min_level,
             3
         );
+    }
+
+    #[test]
+    fn 图集容量必须覆盖瓦片数上限() {
+        let cfg = TileLodConfig::desktop();
+        assert!(cfg.atlas.is_some());
+        assert!(cfg.atlas.unwrap().capacity() >= cfg.max_tiles);
+        let small = TileLodConfig {
+            atlas: Some(AtlasConfig::new(16, 2, 2).unwrap()),
+            ..cfg
+        };
+        assert!(small.validate().is_err(), "16 个 slot 撑不住 max_tiles=512");
+    }
+
+    #[test]
+    fn 关闭lod时同时关闭图集() {
+        let off = TileLodConfig::disabled();
+        assert!(!off.enabled);
+        assert!(off.atlas.is_none(), "单网格用全局 UV，不能用图集");
+        let c = EngineConfig::desktop().without_tile_lod();
+        assert!(c.tile_lod.atlas.is_none());
+        c.validate().unwrap();
     }
 }

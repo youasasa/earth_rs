@@ -125,13 +125,19 @@ fn with_imagery(config: EngineConfig) -> EngineConfig {
 ///
 /// 只用于出图对比与性能基线，不改变默认行为。放在 viewer 而不是
 /// 引擎配置里，是为了让「同一份代码、同一台机器」的对比不需要改代码。
-fn maybe_disable_lod(config: EngineConfig) -> EngineConfig {
+fn apply_env_overrides(config: EngineConfig) -> EngineConfig {
+    let mut out = config;
     if std::env::var_os("EARTH_NO_LOD").is_some() {
         println!("  分块 LOD：已关闭（单网格基线模式）");
-        config.without_tile_lod()
-    } else {
-        config
+        out = out.without_tile_lod();
     }
+    if std::env::var_os("EARTH_NO_ATLAS").is_some() {
+        println!("  按瓦片影像图集：已关闭（共享整幅贴图基线模式）");
+        let mut lod = out.tile_lod;
+        lod.atlas = None;
+        out.tile_lod = lod;
+    }
+    out
 }
 
 /// 自检模式：不需要 GPU，也不需要窗口。
@@ -361,7 +367,7 @@ fn render_to_file(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let config = EngineConfig::desktop().with_segments(sphere::SphereSegments::new(96, 48)?)?;
     println!("离屏渲染 {width}×{height}");
-    let config = maybe_disable_lod(with_imagery(config));
+    let config = apply_env_overrides(with_imagery(config));
     let mut engine = Engine::new(config)?;
     if let Some((lon, lat)) = view {
         engine.camera_mut().set_center_degrees(lon, lat)?;
@@ -404,7 +410,7 @@ fn run_window_mode() -> Result<(), Box<dyn std::error::Error>> {
     println!("启动原生窗口：{}", WindowConfig::desktop().title);
     println!("  左键拖拽 = 旋转地球（改变视线中心，看到不同大陆）");
     println!("  右键拖拽 = 调整方位 / 俯仰，滚轮 = 缩放，Esc = 退出");
-    let engine_config = maybe_disable_lod(with_imagery(EngineConfig::desktop()));
+    let engine_config = apply_env_overrides(with_imagery(EngineConfig::desktop()));
     earth_platform::run_window(WindowConfig::desktop(), engine_config)?;
     Ok(())
 }

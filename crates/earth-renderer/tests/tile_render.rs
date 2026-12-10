@@ -17,7 +17,10 @@
 use std::f64::consts::{FRAC_PI_2, PI};
 
 use earth_formats::{
-    Mesh, sphere,
+    Mesh,
+    atlas::{AtlasConfig, TileAtlas, UvRect, UvTransform, remap_uv},
+    imagery::RgbaImage,
+    sphere,
     tile_mesh::{GeoRect, TileSegments, generate_tile_mesh},
 };
 use earth_math::camera::Camera;
@@ -50,29 +53,38 @@ fn setup(r: &GlobeRenderer, ctx: &RenderContext, cam: &Camera) {
     r.set_object(ctx, &rel, COLOR);
 }
 
-/// 生成 Geographic level 1 的全部 8 个瓦片网格。
+/// Geographic level 1 的全部 8 个经纬度矩形。
 ///
 /// 边界用 `-π + k·dlon` 这种统一表达式，保证相邻瓦片的 `east` 与
 /// `west` 逐位相同（见 `tile_mesh` 的无缝拼接测试）。
-fn global_tiles() -> Vec<Mesh> {
-    let e = Ellipsoid::WGS84;
+fn global_rects() -> Vec<GeoRect> {
     let dlon = 2.0 * PI / NX as f64;
     let dlat = PI / NY as f64;
-    let seg = TileSegments::new(16, 16).unwrap();
     let mut out = Vec::new();
     for y in 0..NY {
         for x in 0..NX {
-            let rect = GeoRect::new(
-                -PI + x as f64 * dlon,
-                -FRAC_PI_2 + y as f64 * dlat,
-                -PI + (x + 1) as f64 * dlon,
-                -FRAC_PI_2 + (y + 1) as f64 * dlat,
-            )
-            .expect("瓦片矩形合法");
-            out.push(generate_tile_mesh(&e, rect, seg).expect("瓦片网格应可生成"));
+            out.push(
+                GeoRect::new(
+                    -PI + x as f64 * dlon,
+                    -FRAC_PI_2 + y as f64 * dlat,
+                    -PI + (x + 1) as f64 * dlon,
+                    -FRAC_PI_2 + (y + 1) as f64 * dlat,
+                )
+                .expect("瓦片矩形合法"),
+            );
         }
     }
     out
+}
+
+/// 生成 Geographic level 1 的全部 8 个瓦片网格。
+fn global_tiles() -> Vec<Mesh> {
+    let e = Ellipsoid::WGS84;
+    let seg = TileSegments::new(16, 16).unwrap();
+    global_rects()
+        .iter()
+        .map(|&rect| generate_tile_mesh(&e, rect, seg).expect("瓦片网格应可生成"))
+        .collect()
 }
 
 /// 统计与清屏色明显不同的像素数（BGRA8 sRGB）。
@@ -96,6 +108,20 @@ fn render_pixels(ctx: &RenderContext, r: &GlobeRenderer, cam: &Camera) -> Vec<u8
     let target = OffscreenTarget::new(ctx, W, H);
     r.render(ctx, &target.view).expect("绘制应成功");
     target.read_back(ctx).expect("读回应成功")
+}
+
+/// 量化颜色桶数（RGB 各取高 3 位），用来衡量画面颜色多样性。
+///
+/// 读回是 **BGRA8 sRGB**，所以 R 在索引 2、B 在索引 0。
+fn color_buckets(pixels: &[u8]) -> usize {
+    let mut seen = [false; 512];
+    for px in pixels.as_chunks::<4>().0 {
+        let r = (px[2] >> 5) as usize;
+        let g = (px[1] >> 5) as usize;
+        let b = (px[0] >> 5) as usize;
+        seen[(r << 6) | (g << 3) | b] = true;
+    }
+    seen.iter().filter(|&&v| v).count()
 }
 
 #[test]
@@ -217,4 +243,86 @@ fn 空瓦片集合与非法网格被安全拒绝() {
     };
     assert!(r.upload_tiles(&ctx, &[&bad], COLOR).is_err());
     assert_eq!(r.tile_count(), 8, "失败的上传不应清空已有瓦片");
+}
+
+/// 图集链路的 GPU 验证：每个瓦片必须采样**自己**的 slot。
+///
+/// 这里要抓的静默 bug 是「UV 重映射没生效，所有瓦片都采样图集同一个
+/// 角落」。画面不会黑、不报错，只是所有瓦片长得一模一样。做法是把
+/// 8 个 slot 填成 8 种纯色，再和「全部重映射到同一个 slot」的基线
+/// 比较量化颜色桶数。
+#[test]
+fn 图集模式下每个瓦片采样各自的slot() {
+    let Some(ctx) = try_ctx() else {
+        println!("跳过：无可用 GPU");
+        return;
+    };
+    let cam = camera_over_earth();
+    let mut r = GlobeRenderer::new(&ctx, W, H).unwrap();
+    setup(&r, &ctx, &cam);
+
+    let mut atlas = TileAtlas::new(AtlasConfig::new(16, 2, 4).unwrap()).unwrap();
+    let keys: Vec<u64> = (0..8).collect();
+    let rects = vec![
+        UvRect {
+            u0: 0.0,
+            v0: 0.0,
+            u1: 0.5,
+            v1: 0.5,
+        };
+        8
+    ];
+    let src = RgbaImage::solid(4, 4, [0, 0, 0, 255]).unwrap();
+    atlas.ensure(&keys, &rects, &src).unwrap();
+    assert_eq!(atlas.used_slots(), 8);
+
+    let palette: [[u8; 4]; 8] = [
+        [230, 40, 40, 255],
+        [40, 220, 60, 255],
+        [50, 70, 240, 255],
+        [240, 220, 40, 255],
+        [40, 220, 220, 255],
+        [230, 60, 220, 255],
+        [240, 240, 240, 255],
+        [240, 140, 40, 255],
+    ];
+    let full = UvRect {
+        u0: 0.0,
+        v0: 0.0,
+        u1: 1.0,
+        v1: 1.0,
+    };
+    for (i, c) in palette.iter().enumerate() {
+        let slot = atlas.slot_of(keys[i]).unwrap();
+        let solid = RgbaImage::solid(4, 4, *c).unwrap();
+        atlas.write_slot(slot, full, &solid).unwrap();
+    }
+    r.set_imagery(&ctx, atlas.image()).unwrap();
+
+    let geo = global_rects();
+    let tiles = global_tiles();
+    let mut meshes: Vec<Mesh> = tiles.clone();
+    for (i, m) in meshes.iter_mut().enumerate() {
+        let t = atlas.transform(keys[i]).unwrap();
+        remap_uv(m, UvRect::from_geo(geo[i]), &t).unwrap();
+    }
+    let refs: Vec<&Mesh> = meshes.iter().collect();
+    r.upload_tiles(&ctx, &refs, COLOR).unwrap();
+    let atlas_buckets = color_buckets(&render_pixels(&ctx, &r, &cam));
+
+    // 基线：所有瓦片都重映射到第一个 slot（remap_uv 不幂等，从原始网格开始）
+    let only: UvTransform = atlas.transform(keys[0]).unwrap();
+    let mut single: Vec<Mesh> = tiles;
+    for (i, m) in single.iter_mut().enumerate() {
+        remap_uv(m, UvRect::from_geo(geo[i]), &only).unwrap();
+    }
+    let refs2: Vec<&Mesh> = single.iter().collect();
+    r.upload_tiles(&ctx, &refs2, COLOR).unwrap();
+    let single_buckets = color_buckets(&render_pixels(&ctx, &r, &cam));
+
+    println!("图集多 slot 色桶 {atlas_buckets}，单 slot 基线 {single_buckets}");
+    assert!(
+        atlas_buckets > single_buckets * 2,
+        "各瓦片应采样不同 slot（多 {atlas_buckets} / 单 {single_buckets}）"
+    );
 }

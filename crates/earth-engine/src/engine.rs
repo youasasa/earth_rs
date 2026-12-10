@@ -142,6 +142,13 @@ impl Engine {
 
         let (imagery, diagnostics) = load_imagery(&config)?;
 
+        let mut tile_meshes = TileMeshCache::with_defaults();
+        if config.tile_lod.enabled
+            && let Some(atlas) = config.tile_lod.atlas
+        {
+            tile_meshes.enable_atlas(atlas)?;
+        }
+
         Ok(Self {
             config,
             camera: OrbitCamera::beijing_overview(),
@@ -149,7 +156,7 @@ impl Engine {
             mesh,
             imagery,
             scheduler: Scheduler::new(budget),
-            tile_meshes: TileMeshCache::with_defaults(),
+            tile_meshes,
             visible_tiles: Vec::new(),
             record_config,
             frame: 0,
@@ -208,6 +215,26 @@ impl Engine {
     /// 当前地球影像（只读）。`RenderSession::upload` 会把它上传到 GPU。
     pub fn imagery(&self) -> &RgbaImage {
         &self.imagery
+    }
+
+    /// 当前应上传到 GPU 的影像：启用图集时是图集，否则是整幅贴图。
+    pub fn active_imagery(&self) -> &RgbaImage {
+        if self.config.tile_lod.enabled
+            && let Some(img) = self.tile_meshes.atlas_image()
+        {
+            return img;
+        }
+        &self.imagery
+    }
+
+    /// 图集内容版本号（未启用图集时恒为 0）。
+    pub fn atlas_generation(&self) -> u64 {
+        self.tile_meshes.atlas_generation()
+    }
+
+    /// 图集已占用 slot 数。
+    pub fn atlas_used_slots(&self) -> usize {
+        self.tile_meshes.atlas_used_slots()
     }
 
     /// 流式调度器（只读）。
@@ -296,9 +323,17 @@ impl Engine {
                 max_tiles: lod.max_tiles,
             };
             let selection = select_tiles(lod.scheme, &view)?;
-            tiles_generated =
+            tiles_generated = if lod.atlas.is_some() {
+                self.tile_meshes.ensure_with_imagery(
+                    &selection.tiles,
+                    &self.config.ellipsoid,
+                    lod.segments,
+                    &self.imagery,
+                )?
+            } else {
                 self.tile_meshes
-                    .ensure(&selection.tiles, &self.config.ellipsoid, lod.segments)?;
+                    .ensure(&selection.tiles, &self.config.ellipsoid, lod.segments)?
+            };
             visible_tiles = selection.tiles;
             lod_scores = selection.scores;
             lod_max_level = selection.max_level_reached;

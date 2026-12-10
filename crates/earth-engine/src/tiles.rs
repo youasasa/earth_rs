@@ -29,10 +29,25 @@ use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use earth_formats::{
     FormatError, Mesh,
+    atlas::{AtlasConfig, TileAtlas, UvRect, UvTransform, remap_uv},
+    imagery::RgbaImage,
     tile_mesh::{GeoRect, TileSegments, generate_tile_mesh},
 };
 use earth_math::ellipsoid::Ellipsoid;
 use earth_streaming::{MAX_LEVEL, TileId, TilingScheme};
+
+/// `TileId` → 图集 key 的无碰撞位编码。
+///
+/// `MAX_LEVEL = 24`：y 需 24 位、x 需 25 位、level 需 5 位、scheme 需 1 位，
+/// 合计 55 位，装得进 `u64`。用哈希会有（极小但非零的）碰撞风险，
+/// 碰撞后两个瓦片共用 slot 会静默画错，所以这里用位编码。
+fn atlas_key(id: TileId) -> u64 {
+    let scheme_bit = match id.scheme {
+        TilingScheme::Geographic => 0u64,
+        TilingScheme::WebMercator => 1u64,
+    };
+    (u64::from(id.level) << 49) | (scheme_bit << 54) | (u64::from(id.x) << 24) | u64::from(id.y)
+}
 
 /// 把接近 0 的浮点边界吸附到精确的 0（UV 接缝）。
 fn snap_zero(v: f64) -> f64 {
@@ -77,9 +92,19 @@ pub fn geographic_rect(id: TileId) -> Result<GeoRect, FormatError> {
 }
 
 /// 瓦片网格缓存。
+///
+/// 图集模式下，缓存里存的是**已重映射到图集 slot 的网格**（UV 不再是
+/// 全局 UV）。`mesh_transforms` 记录每个缓存网格当前使用的变换，
+/// 一旦该瓦片被分配到别的 slot，就重新生成网格并重映射——
+/// `remap_uv` 不是幂等的，不能在已重映射的 UV 上再叠一次。
 #[derive(Debug)]
 pub struct TileMeshCache {
     meshes: HashMap<TileId, Mesh>,
+    atlas: Option<TileAtlas>,
+    /// 本帧可见瓦片的目标 UV 变换。
+    transforms: HashMap<TileId, UvTransform>,
+    /// 缓存网格实际使用的 UV 变换。
+    mesh_transforms: HashMap<TileId, UvTransform>,
     last_ids: Vec<TileId>,
     generation: u64,
     max_entries: usize,
@@ -91,6 +116,9 @@ impl TileMeshCache {
     pub fn new(max_entries: usize) -> Self {
         Self {
             meshes: HashMap::new(),
+            atlas: None,
+            transforms: HashMap::new(),
+            mesh_transforms: HashMap::new(),
             last_ids: Vec::new(),
             generation: 0,
             max_entries: max_entries.max(1),
@@ -103,29 +131,107 @@ impl TileMeshCache {
         Self::new(1024)
     }
 
+    /// 启用按瓦片影像图集。
+    ///
+    /// 会清空已缓存的网格：图集模式下顶点 UV 要重映射到 slot，
+    /// 旧的全局 UV 网格不能继续用。
+    pub fn enable_atlas(&mut self, config: AtlasConfig) -> Result<(), FormatError> {
+        self.atlas = Some(TileAtlas::new(config)?);
+        self.clear();
+        Ok(())
+    }
+
+    /// 当前图集图像（未启用图集时为 `None`）。
+    pub fn atlas_image(&self) -> Option<&RgbaImage> {
+        self.atlas.as_ref().map(TileAtlas::image)
+    }
+
+    /// 图集内容版本号，供渲染器判断是否需要重新上传纹理。
+    pub fn atlas_generation(&self) -> u64 {
+        self.atlas.as_ref().map_or(0, TileAtlas::generation)
+    }
+
+    /// 图集已占用 slot 数（诊断用）。
+    pub fn atlas_used_slots(&self) -> usize {
+        self.atlas.as_ref().map_or(0, TileAtlas::used_slots)
+    }
+
     /// 确保 `ids` 中每个瓦片都有网格，返回本帧新生成的数量。
     ///
     /// 可见集变化时递增 `generation`；同一可见集重复调用不会重复生成，
     /// 也不会重复递增（否则静态画面每帧都会重建 GPU buffer）。
+    /// 不带影像时走旧的全局 UV 路径。
     pub fn ensure(
         &mut self,
         ids: &[TileId],
         ellipsoid: &Ellipsoid,
         segments: TileSegments,
     ) -> Result<u64, FormatError> {
+        self.ensure_impl(ids, ellipsoid, segments, None)
+    }
+
+    /// 图集版：用 `imagery` 为每个可见瓦片裁出子图并写入 slot，
+    /// 同时把瓦片网格的 UV 重映射到对应 slot 的内容区。
+    pub fn ensure_with_imagery(
+        &mut self,
+        ids: &[TileId],
+        ellipsoid: &Ellipsoid,
+        segments: TileSegments,
+        imagery: &RgbaImage,
+    ) -> Result<u64, FormatError> {
+        self.ensure_impl(ids, ellipsoid, segments, Some(imagery))
+    }
+
+    fn ensure_impl(
+        &mut self,
+        ids: &[TileId],
+        ellipsoid: &Ellipsoid,
+        segments: TileSegments,
+        imagery: Option<&RgbaImage>,
+    ) -> Result<u64, FormatError> {
         if self.last_ids != ids {
             self.generation = self.generation.wrapping_add(1);
             self.last_ids = ids.to_vec();
         }
 
+        // 先按可见集分配 slot 并写影像，再决定每个网格的目标 UV 变换。
+        // 顺序不能反：网格生成时就要知道它属于哪个 slot。
+        self.transforms.clear();
+        if let (Some(atlas), Some(src)) = (self.atlas.as_mut(), imagery) {
+            let keys: Vec<u64> = ids.iter().copied().map(atlas_key).collect();
+            let mut rects = Vec::with_capacity(ids.len());
+            for &id in ids {
+                rects.push(UvRect::from_geo(geographic_rect(id)?));
+            }
+            atlas.ensure(&keys, &rects, src)?;
+            for (i, &id) in ids.iter().enumerate() {
+                if let Some(t) = atlas.transform(keys[i]) {
+                    self.transforms.insert(id, t);
+                }
+            }
+        }
+
         let mut created = 0u64;
         for &id in ids {
-            if self.meshes.contains_key(&id) {
+            let target = self.transforms.get(&id).copied();
+            // 缓存命中且 UV 变换没变，直接复用；否则重建并重映射。
+            if self.meshes.contains_key(&id) && self.mesh_transforms.get(&id).copied() == target {
                 continue;
             }
             let rect = geographic_rect(id)?;
-            let mesh = generate_tile_mesh(ellipsoid, rect, segments)?;
+            let mut mesh = generate_tile_mesh(ellipsoid, rect, segments)?;
+            if let Some(t) = target {
+                remap_uv(&mut mesh, UvRect::from_geo(rect), &t)?;
+            }
             self.meshes.insert(id, mesh);
+            match target {
+                Some(t) => {
+                    self.mesh_transforms.insert(id, t);
+                }
+                None => {
+                    self.mesh_transforms.remove(&id);
+                }
+            }
             created += 1;
         }
         self.generated_total = self.generated_total.saturating_add(created);
@@ -133,6 +239,7 @@ impl TileMeshCache {
         if self.meshes.len() > self.max_entries {
             let keep: HashSet<TileId> = ids.iter().copied().collect();
             self.meshes.retain(|k, _| keep.contains(k));
+            self.mesh_transforms.retain(|k, _| keep.contains(k));
         }
         Ok(created)
     }
@@ -168,6 +275,8 @@ impl TileMeshCache {
     /// 清空缓存。
     pub fn clear(&mut self) {
         self.meshes.clear();
+        self.transforms.clear();
+        self.mesh_transforms.clear();
         self.last_ids.clear();
         self.generation = self.generation.wrapping_add(1);
     }

@@ -9,8 +9,9 @@
 //!
 //! 一次可以上传多段几何（每个瓦片一段），绘制时对每段各发一次
 //! `draw_indexed`。所有瓦片共享同一份相机 / 物体 / 影像绑定，
-//! 纹理由整幅等距圆柱影像提供（瓦片顶点带**全局 UV**），
-//! 因此分块对 WGSL 完全透明：着色器一行都不用改。
+//! 纹理是一张图集（瓦片顶点带**图集 UV**）；未启用图集时则是整幅
+//! 等距圆柱影像（全局 UV）。两种情况下分块对 WGSL 都完全透明：
+//! 采样器看到的只是一次普通的 2D 纹理采样，着色器一行都不用改。
 //!
 //! # 深度：Reverse-Z 的完整落实
 //!
@@ -561,6 +562,22 @@ impl GlobeRenderer {
         self.imagery_bind_group = bind_group;
         self.imagery_size = (image.width(), image.height());
         Ok(())
+    }
+
+    /// 更新影像内容，尺寸不变时**原地写纹理**，不重建 texture / bind group。
+    ///
+    /// 图集模式下尺寸固定、内容随相机移动变化，每次都重建一张几十 MB
+    /// 的纹理既浪费显存又拖慢 LOD 切换。尺寸变了才退回
+    /// [`Self::set_imagery`] 重建。
+    pub fn update_imagery(
+        &mut self,
+        ctx: &RenderContext,
+        image: &RgbaImage,
+    ) -> Result<(), RenderError> {
+        if self.imagery_size != (image.width(), image.height()) {
+            return self.set_imagery(ctx, image);
+        }
+        write_rgba_texture(ctx, &self.imagery_texture, image)
     }
 
     /// 清除影像，回到 1×1 白纹理与 UV 网格调试视图。

@@ -110,6 +110,14 @@ impl RgbaImage {
         &self.data
     }
 
+    /// RGBA 字节可变切片，供图集按 slot 就地写入。
+    ///
+    /// 只暴露字节、不暴露长度可变能力，因此 `data.len() == w*h*4`
+    /// 这条不变式不会被破坏，仍是安全接口。
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        &mut self.data
+    }
+
     /// 读取单个像素，越界返回 `None`（公开接口不使用裸索引）。
     pub fn pixel(&self, x: u32, y: u32) -> Option<[u8; 4]> {
         if x >= self.width || y >= self.height {
