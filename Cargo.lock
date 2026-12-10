@@ -212,6 +212,14 @@ dependencies = [
 [[package]]
 name = "earth-scene"
 version = "0.1.0"
+dependencies = [
+ "earth-core",
+ "earth-math",
+ "earth-renderer",
+ "glam",
+ "log",
+ "thiserror",
+]
 
 [[package]]
 name = "earth-streaming"

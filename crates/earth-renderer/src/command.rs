@@ -184,6 +184,14 @@ impl PipelineId {
     pub fn is_valid(self) -> bool {
         self.index != u32::MAX
     }
+
+    /// 槽位索引，可直接用作排序键。
+    ///
+    /// 同一管线的命令得到相同索引，排序后自然聚在一起，
+    /// 这正是渲染阶段减少状态切换的依据。
+    pub fn index(self) -> u32 {
+        self.index
+    }
 }
 
 /// 一帧的命令图。

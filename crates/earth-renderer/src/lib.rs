@@ -43,7 +43,7 @@ pub mod error;
 pub mod pipeline;
 
 pub use capabilities::{CapabilityTier, DeviceCapabilities};
-pub use command::{CommandGraph, DrawCommand, PassKind};
+pub use command::{CommandGraph, DrawCommand, PassKind, PipelineId, ResourceId};
 pub use context::RenderContext;
-pub use error::RenderError;
+pub use error::{InitStage, RenderError};
 pub use pipeline::{PipelineCache, PipelineKey};
