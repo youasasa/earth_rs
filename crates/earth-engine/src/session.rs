@@ -50,10 +50,15 @@ impl RenderSession {
         })
     }
 
-    /// 上传引擎生成的地球网格。装配后调用一次即可。
+    /// 上传引擎生成的地球网格与影像。装配后调用一次即可。
+    ///
+    /// 两样都在这里上传，是为了让「离屏」与「窗口」走完全相同的资源路径：
+    /// 只上传网格不上传影像，画面会退回 UV 网格调试视图，
+    /// 而这类分化恰恰是最难排查的 bug 来源。
     pub fn upload(&mut self, engine: &Engine) -> Result<(), EngineError> {
         self.renderer
             .upload_mesh(&self.ctx, engine.mesh(), self.base_color)?;
+        self.renderer.set_imagery(&self.ctx, engine.imagery())?;
         Ok(())
     }
 
@@ -113,6 +118,11 @@ impl RenderSession {
         self.size
     }
 
+    /// 当前已上传的影像尺寸。`(1, 1)` 表示未绑定真实影像（调试白纹理）。
+    pub fn imagery_size(&self) -> (u32, u32) {
+        self.renderer.imagery_size()
+    }
+
     /// 渲染上下文（供 platform 层创建 Surface 与查询能力）。
     pub fn ctx(&self) -> &RenderContext {
         &self.ctx
@@ -149,6 +159,10 @@ mod tests {
         };
         let mut engine = Engine::with_defaults().unwrap();
         session.upload(&engine).unwrap();
+        assert!(
+            session.imagery_size().0 > 1,
+            "upload 应同时把影像上传到 GPU"
+        );
         let frame = engine.update(320, 240).unwrap();
         assert!(!frame.is_empty());
 

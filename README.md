@@ -4,9 +4,11 @@
 
 对标基线：**CesiumJS 1.146**（commit `b8d3a36`）。
 
-> **项目状态：端到端链路已打通。** 9 个 crate 全部落地，已能离屏渲染出真实地球画面，并能打开原生交互窗口（左键拖拽旋转、滚轮缩放、Esc 退出）。**274 个测试通过**，clippy 零警告，fmt 干净，`wasm32-unknown-unknown` 全 workspace 编译通过。
+> **项目状态：端到端链路已打通，并已贴上真实卫星影像。** 9 个 crate 全部落地，能离屏渲染出带真实地表纹理的地球，并能打开原生交互窗口（左键拖拽旋转、滚轮缩放、Esc 退出）。**292 个测试通过**，clippy 零警告，fmt 干净，`wasm32-unknown-unknown` 全 workspace 编译通过。
 >
-> 尚未实现：影像/地形瓦片的**实际解码与网络加载**、3D Tiles 树遍历、GPU 拾取、Web/Android 运行后端。当前地球本体是程序化经纬网格，不是贴图地球。
+> 影像数据来自在线 GIS 服务（Esri World Imagery），由 `tools/fetch_imagery.py` 一次请求获取；没有数据文件时自动回退到程序化离线底图，CI 与无网环境不受影响。
+>
+> 尚未实现：影像/地形瓦片的**运行时网络流式加载**（当前是一张整幅等距圆柱贴图）、3D Tiles 树遍历、GPU 拾取、Web/Android 运行后端。地球本体仍是程序化经纬网格。
 
 ---
 
@@ -15,11 +17,14 @@
 需要 Rust 1.90+。
 
 ```bash
-cargo test --workspace                        # 274 个测试
+cargo test --workspace                        # 292 个测试
 cargo run -p earth-viewer                     # 自检（无 GPU 也能跑）
 cargo run -p earth-viewer -- render 800 600   # 离屏渲染 → earth_render.ppm
 cargo run -p earth-viewer -- window           # 打开原生交互窗口
 cargo run -p earth-viewer -- help             # 全部命令
+
+# 可选：获取真实卫星影像（需要 Pillow 与网络，一次 HTTP 请求）
+python tools/fetch_imagery.py                 # → assets/earth_equirect.ppm
 ```
 
 自检会打印基线锚点、椭球参数、深度约定、精度预算、北京所在瓦片、引擎装配的一帧统计、平台信息与 GPU 能力：
@@ -44,6 +49,34 @@ python -c "from PIL import Image;Image.open('earth_render.ppm').save('earth.png'
 ```
 
 离屏与窗口**共用同一条渲染链路**（`Engine::update` → `FrameState` → `RenderSession`），区别只是把 Surface 的 `TextureView` 换成离屏纹理。所以 CI 能验证的东西，和用户屏幕上看到的是同一套深度与相机变换。
+
+---
+
+## 影像数据源
+
+`render` / `window` 会自动探测 `assets/earth_equirect.ppm`：
+
+- **有文件** → 加载真实卫星影像并上传为 `Rgba8UnormSrgb` 纹理；
+- **无文件 / 文件损坏** → 自动回退 `earth_formats::imagery::procedural_world_map`（离线程序化底图），引擎照常启动，只是观感降级。
+
+### 数据来源
+
+[Esri World Imagery](https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer) 的 `export` 接口，直接请求 EPSG:4326 等距圆柱整幅影像（默认 2048×1024）。公开服务、无需 API key；脚本一次请求拿全图，不批量抓瓦片，并设置可识别的 User-Agent。OSM 瓦片与 NASA GIBS 在本机网络下超时，因此未采用。
+
+> 影像 © Esri, Maxar, Earthstar Geographics 及贡献者。仅用于本地渲染演示，请遵守服务条款并保留署名；派生的影像文件已在 `.gitignore` 中排除，**不随代码分发**。
+
+### 两步后处理
+
+这不是「下载完直接贴」——有两处必须处理，否则画面看起来也像个地球，但大陆全在错的位置：
+
+1. **半幅平移**：球面网格的 `u = lon / 360°`，`u=0` 是本初子午线；标准等距圆柱地图 `x=0` 是 180° 经线。直接贴会让地球整体转 180°。脚本把左右半幅交换，使 `tex(u)` 落在 `lon = u·360°` 的地物上。
+2. **极区补白**：World_Imagery 是 Web Mercator 服务，只覆盖到 ±85.0511°，导出的 4326 图上下有黑边；球面网格覆盖到 ±90°。脚本把黑边填成冰盖色，否则两极会出现黑环。
+
+输出选 **P6 PPM**（裸 RGB）是为了让 Rust 侧零依赖自写解析——不引入 `image` / `png` / `jpeg` 解码 crate，与 viewer 输出截图的做法一致。
+
+### 渲染侧
+
+WGSL 新增 `@group(2)` 的 `texture_2d<f32>` + `sampler`。默认绑定一张 **1×1 白纹理**，并用 `textureDimensions` 判定是否启用影像：着色器永远有合法 binding，所有旧调用点与旧测试逐字节不变。有影像时 `albedo = texel.rgb`（不再乘 `base_color`），UV 网格调试线自动关闭；`write_texture` 按 256 字节补齐每行，非对齐宽度也正确（有专门的集成测试用 100 宽覆盖）。
 
 ---
 
@@ -82,13 +115,13 @@ python -c "from PIL import Image;Image.open('earth_render.ppm').save('earth.png'
 |---|---|---|
 | `earth-core` | 基线锚点、坐标约定、精度预算、错误基类型 | ✅ 完成 |
 | `earth-math` | WGS84、坐标变换、相机、包围体、相机相对渲染 | ✅ 完成 |
-| `earth-formats` | 顶点/网格契约、程序化椭球网格 | ✅ 部分（GLB / b3dm 待做） |
+| `earth-formats` | 顶点/网格契约、程序化椭球网格、影像数据（PPM 解析 + 离线底图） | ✅ 部分（GLB / b3dm 待做） |
 | `earth-streaming` | 瓦片坐标、SSE 优先级、预算、取消、LRU 缓存、调度器 | ✅ 完成（接线演示） |
-| `earth-renderer` | wgpu 设备协商、管线、命令图、真实绘制与读回 | ✅ 完成（拾取待做） |
+| `earth-renderer` | wgpu 设备协商、管线、命令图、纹理采样、真实绘制与读回 | ✅ 完成（拾取待做） |
 | `earth-scene` | 场景树、Visitor、视锥剔除、LOD、命令录制 | ✅ 完成 |
-| `earth-engine` | 引擎装配、轨道相机、帧状态、GPU 会话 | ✅ 完成 |
+| `earth-engine` | 引擎装配、轨道相机、帧状态、影像配置、GPU 会话 | ✅ 完成 |
 | `earth-platform` | winit 窗口、Surface 配置、任务执行器 | ✅ 原生桌面 / ⬜ Web·Android |
-| `apps/earth-viewer` | 自检 / 离屏出图 / 交互窗口 | ✅ 完成 |
+| `apps/earth-viewer` | 自检 / 离屏出图 / 交互窗口 / 在线影像自动探测 | ✅ 完成 |
 
 ---
 
@@ -146,6 +179,8 @@ q_eye = R·A·p  +  R·(O − C)
 | 矩阵 | **列主序**，`world = parent × local` |
 | GPU 顶点 | f32，**相对资产局部原点** |
 | 瓦片 y | **从南向北**；XYZ 的翻转只在 `TileId::xyz_y` |
+| 球面 UV | `u = lon/360°`（`u=0` 是**本初子午线**），`v=0` 北极 / `v=1` 南极 |
+| 影像纹理 | `Rgba8UnormSrgb`，行按 256 字节对齐上传 |
 
 ### 四个高频错误
 
@@ -187,9 +222,9 @@ q_eye = R·A·p  +  R·(O − C)
 
 ## 测试与 CI
 
-**274 个测试**：core 11 / math 46 / formats 16 / streaming 73 / renderer 28 + 7 集成 / scene 37 / engine 34 + 1 doctest / platform 21。
+**292 个测试**：core 11 / math 46 / formats 28 / streaming 73 / renderer 28 + 3 影像集成 + 7 离屏集成 / scene 37 / engine 37 + 1 doctest / platform 21。
 
-真实 GPU 相关的测试用「有设备才跑」的条件跳过（`try_ctx()` 返回 `None` 时打印跳过而不是失败），所以无显卡的 CI 也能绿。集成测试覆盖真实绘制、Reverse-Z 遮挡、读回字节序、引擎端到端出图（断言非背景像素数）。
+真实 GPU 相关的测试用「有设备才跑」的条件跳过（`try_ctx()` 返回 `None` 时打印跳过而不是失败），所以无显卡的 CI 也能绿。集成测试覆盖真实绘制、Reverse-Z 遮挡、读回字节序、引擎端到端出图（断言非背景像素数），以及影像上传前后的画面差异、非 256 对齐宽度、纯色纹理确实参与着色、清除影像后恢复初始帧。
 
 GitHub Actions 四个 job：fmt + clippy（`-D warnings`）、Win/Linux/macOS 三平台测试、wasm32 全 workspace 检查、依赖审计（允许失败但不静默）。
 
@@ -197,7 +232,7 @@ GitHub Actions 四个 job：fmt + clippy（`-D warnings`）、Win/Linux/macOS �
 
 ## 关于 `.workbuddy/`
 
-仓库里没有 `.workbuddy/` 目录——它是工程内部数据（第三方参考缓存与开发笔记），已在 `.gitignore` 中排除。离屏渲染产物 `earth_render.ppm` / `earth_render.png` 同样不入库。
+仓库里没有 `.workbuddy/` 目录——它是工程内部数据（第三方参考缓存与开发笔记），已在 `.gitignore` 中排除。离屏渲染产物 `earth_render.ppm` / `earth_render.png`、`assets/` 下的第三方影像数据（`.ppm` / `.jpg` / `.png`）同样不入库；后者可用 `python tools/fetch_imagery.py` 随时重新获取。
 
 参考基线缓存在本地 `.workbuddy/reference/`，用 `tools/ref_query.py` 查询：
 

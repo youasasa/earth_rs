@@ -7,6 +7,8 @@
 //! 慢性问题。放在 `EngineConfig::validate` 里一次性拒绝，比在三个
 //! 不同 crate 里各查一半要可靠。
 
+use std::path::PathBuf;
+
 use earth_formats::sphere::SphereSegments;
 use earth_math::ellipsoid::Ellipsoid;
 use earth_renderer::CapabilityTier;
@@ -32,6 +34,11 @@ pub struct EngineConfig {
     pub max_queued: usize,
     /// 最大屏幕空间误差（像素），Cesium 默认 16。
     pub max_screen_space_error: f64,
+    /// 等距圆柱影像 PPM 路径。
+    ///
+    /// `None`、文件不存在或文件损坏时，引擎自动回退到程序化离线底图，
+    /// 而不是启动失败——这样 CI 与无网环境始终能编译、测试、出图。
+    pub imagery_path: Option<PathBuf>,
 }
 
 impl EngineConfig {
@@ -46,6 +53,7 @@ impl EngineConfig {
             max_in_flight: 6,
             max_queued: 512,
             max_screen_space_error: 16.0,
+            imagery_path: None,
         };
         c.validate()?;
         Ok(c)
@@ -119,6 +127,16 @@ impl EngineConfig {
     /// 构造 [`earth_streaming::ResourceBudget`] 所需的三元组。
     pub fn budget_params(&self) -> (u64, usize, usize) {
         (self.cache_bytes, self.max_in_flight, self.max_queued)
+    }
+
+    /// 指定等距圆柱影像 PPM 文件。
+    ///
+    /// 路径本身不做校验：数据可能还没下载，或用户只想先跑起来看看。
+    /// 真正的加载与回退在 [`crate::Engine::new`] 里完成，并把结果写入
+    /// `Engine::diagnostics()`。
+    pub fn with_imagery_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.imagery_path = Some(path.into());
+        self
     }
 }
 
@@ -196,5 +214,17 @@ mod tests {
         assert!(c.validate().is_err());
         c.max_screen_space_error = f64::INFINITY;
         assert!(c.validate().is_err());
+    }
+
+    #[test]
+    fn 影像路径不影响配置合法性() {
+        let c = EngineConfig::desktop();
+        assert!(c.imagery_path.is_none());
+        let c = c.with_imagery_path("assets/earth_equirect.ppm");
+        assert_eq!(
+            c.imagery_path.as_deref(),
+            Some(std::path::Path::new("assets/earth_equirect.ppm"))
+        );
+        c.validate().unwrap();
     }
 }

@@ -34,6 +34,9 @@ use earth_platform::{Platform, WindowConfig};
 use earth_renderer::{CapabilityTier, RenderContext};
 use earth_streaming::{TilingScheme, tile_at};
 
+/// 在线影像资源路径（由 `tools/fetch_imagery.py` 从 Esri World Imagery 获取）。
+const IMAGERY_FILE: &str = "assets/earth_equirect.ppm";
+
 fn main() {
     if let Err(e) = dispatch() {
         eprintln!("earth-viewer: {e}");
@@ -68,6 +71,33 @@ fn print_usage() {
     println!("  cargo run -p earth-viewer -- render [W] [H]     离屏渲染 → earth_render.ppm");
     println!("  cargo run -p earth-viewer -- window              原生窗口（拖拽/滚轮/Esc）");
     println!("  cargo run -p earth-viewer -- help                 本帮助");
+    println!();
+    println!("可选：python tools/fetch_imagery.py 从在线 GIS 获取真实卫星影像，");
+    println!("      生成 {IMAGERY_FILE}；文件不存在时自动回退程序化离线底图。");
+}
+
+/// 探测在线影像资源。文件不存在时返回 `None`，引擎会自动回退。
+fn online_imagery() -> Option<PathBuf> {
+    let path = PathBuf::from(IMAGERY_FILE);
+    path.is_file().then_some(path)
+}
+
+/// 把影像配置挂到引擎配置上，并打印当前使用的数据源。
+fn with_imagery(config: EngineConfig) -> EngineConfig {
+    match online_imagery() {
+        Some(path) => {
+            println!(
+                "  影像：{}（Esri World Imagery / 在线 GIS 数据）",
+                path.display()
+            );
+            config.with_imagery_path(path)
+        }
+        None => {
+            println!("  影像：程序化离线底图");
+            println!("       运行 `python tools/fetch_imagery.py` 可获取真实卫星影像");
+            config
+        }
+    }
 }
 
 /// 自检模式：不需要 GPU，也不需要窗口。
@@ -126,6 +156,13 @@ fn self_check() {
         if let Ok(xyz_y) = t.xyz_y() {
             println!("  XYZ 服务行号（y=0 在北）：{xyz_y}");
         }
+    }
+    println!();
+
+    println!("影像数据源");
+    match online_imagery() {
+        Some(p) => println!("  在线 GIS 影像：{}（已就绪）", p.display()),
+        None => println!("  未找到 {IMAGERY_FILE}，将回退程序化离线底图"),
     }
     println!();
 
@@ -189,10 +226,11 @@ fn self_check() {
 /// 离屏渲染一帧并写出 PPM。走与窗口模式完全相同的 Engine → RenderSession 链路。
 fn render_to_file(width: u32, height: u32) -> Result<(), Box<dyn std::error::Error>> {
     let config = EngineConfig::desktop().with_segments(sphere::SphereSegments::new(96, 48)?)?;
+    println!("离屏渲染 {width}×{height}");
+    let config = with_imagery(config);
     let mut engine = Engine::new(config)?;
     let mut session = RenderSession::new(engine.config(), width, height)?;
 
-    println!("离屏渲染 {width}×{height}");
     for line in session.ctx().capabilities().summary().lines() {
         println!("  {line}");
     }
@@ -227,7 +265,8 @@ fn run_window_mode() -> Result<(), Box<dyn std::error::Error>> {
     }
     println!("启动原生窗口：{}", WindowConfig::desktop().title);
     println!("  左键拖拽 = 旋转地球，滚轮 = 缩放，Esc = 退出");
-    earth_platform::run_window(WindowConfig::desktop(), EngineConfig::desktop())?;
+    let engine_config = with_imagery(EngineConfig::desktop());
+    earth_platform::run_window(WindowConfig::desktop(), engine_config)?;
     Ok(())
 }
 

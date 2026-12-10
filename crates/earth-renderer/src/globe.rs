@@ -25,7 +25,7 @@
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
-use earth_formats::Mesh;
+use earth_formats::{Mesh, imagery::RgbaImage};
 use wgpu::util::DeviceExt;
 
 use crate::context::RenderContext;
@@ -102,6 +102,12 @@ pub struct GlobeRenderer {
     mesh: Option<GpuMesh>,
     depth_view: Option<wgpu::TextureView>,
     size: (u32, u32),
+    // 分组 2：影像。纹理必须自己持有，否则 bind group 里的 view 会悬空。
+    imagery_bgl: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    imagery_texture: wgpu::Texture,
+    imagery_bind_group: wgpu::BindGroup,
+    imagery_size: (u32, u32),
 }
 
 impl GlobeRenderer {
@@ -152,10 +158,56 @@ impl GlobeRenderer {
             }],
         });
 
+        // --- 分组 2：影像纹理 ---
+        //
+        // 永远保持一个合法的绑定：默认 1×1 白色纹理。这样调用方可以完全
+        // 不碰影像 API，渲染结果与加影像之前一致（WGSL 用
+        // `textureDimensions` 判定是否启用影像，无需额外的 uniform 字段）。
+        let imagery_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("imagery bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("imagery sampler"),
+            // u 在接缝处 u=0 与 u=1 是同一条经线，Repeat 让线性过滤
+            // 跨接缝时取到正确的相邻像素，不会出现一条竖直色差线。
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
+
+        let white = RgbaImage::solid(1, 1, [255, 255, 255, 255])
+            .map_err(|e| RenderError::Upload(format!("默认影像构造失败：{e}")))?;
+        let imagery_texture = create_imagery_texture(ctx, 1, 1)?;
+        write_rgba_texture(ctx, &imagery_texture, &white)?;
+        let imagery_bind_group =
+            make_imagery_bind_group(ctx, &imagery_texture, &imagery_bgl, &sampler);
+
         // --- 管线 ---
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("earth pipeline layout"),
-            bind_group_layouts: &[Some(&camera_bgl), Some(&object_bgl)],
+            bind_group_layouts: &[Some(&camera_bgl), Some(&object_bgl), Some(&imagery_bgl)],
             immediate_size: 0,
         });
 
@@ -246,6 +298,11 @@ impl GlobeRenderer {
             mesh: None,
             depth_view: None,
             size: (0, 0),
+            imagery_bgl,
+            sampler,
+            imagery_texture,
+            imagery_bind_group,
+            imagery_size: (1, 1),
         };
         renderer.resize(ctx, width, height);
         Ok(renderer)
@@ -421,6 +478,48 @@ impl GlobeRenderer {
             .write_buffer(&mesh.object_uniform, 0, bytemuck::bytes_of(&data));
     }
 
+    /// 上传地球影像纹理，替换当前影像。
+    ///
+    /// **安全接口**：全程走 wgpu 的 `write_texture`，没有裸指针，也不要求
+    /// 调用方保证任何生命周期——纹理由 `GlobeRenderer` 自己持有，
+    /// 绑定组里的 view 由 wgpu 内部计数。
+    ///
+    /// # 行对齐
+    ///
+    /// WebGPU 要求多行纹理拷贝的 `bytes_per_row` 是 256 的倍数。这里按行
+    /// 补齐后一次上传，避免把「2048 宽 × 4 恰好对齐」当成通用规律
+    /// （换成 1920 宽就会验证失败）。
+    pub fn set_imagery(
+        &mut self,
+        ctx: &RenderContext,
+        image: &RgbaImage,
+    ) -> Result<(), RenderError> {
+        let texture = create_imagery_texture(ctx, image.width(), image.height())?;
+        write_rgba_texture(ctx, &texture, image)?;
+        let bind_group = make_imagery_bind_group(ctx, &texture, &self.imagery_bgl, &self.sampler);
+        self.imagery_texture = texture;
+        self.imagery_bind_group = bind_group;
+        self.imagery_size = (image.width(), image.height());
+        Ok(())
+    }
+
+    /// 清除影像，回到 1×1 白纹理与 UV 网格调试视图。
+    pub fn clear_imagery(&mut self, ctx: &RenderContext) -> Result<(), RenderError> {
+        let white = RgbaImage::solid(1, 1, [255, 255, 255, 255])
+            .map_err(|e| RenderError::Upload(format!("默认影像构造失败：{e}")))?;
+        self.set_imagery(ctx, &white)
+    }
+
+    /// 当前影像尺寸。`(1, 1)` 表示未上传真实影像。
+    pub fn imagery_size(&self) -> (u32, u32) {
+        self.imagery_size
+    }
+
+    /// 是否已上传真实影像。
+    pub fn has_imagery(&self) -> bool {
+        self.imagery_size.0 > 1 || self.imagery_size.1 > 1
+    }
+
     /// 绘制一帧。
     ///
     /// `target` 是 swapchain 或离屏纹理的视图。
@@ -482,6 +581,7 @@ impl GlobeRenderer {
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &self.camera_bind_group, &[]);
             pass.set_bind_group(1, &mesh.object_bind_group, &[]);
+            pass.set_bind_group(2, &self.imagery_bind_group, &[]);
             pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
             pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(0..mesh.index_count, 0, 0..1);
@@ -500,6 +600,106 @@ impl GlobeRenderer {
     pub fn size(&self) -> (u32, u32) {
         self.size
     }
+}
+
+/// 创建一张可作为采样源 + 拷贝目标的 sRGB 纹理。
+fn create_imagery_texture(
+    ctx: &RenderContext,
+    width: u32,
+    height: u32,
+) -> Result<wgpu::Texture, RenderError> {
+    if width == 0 || height == 0 {
+        return Err(RenderError::Upload("影像尺寸不能为零".into()));
+    }
+    let max = ctx.device().limits().max_texture_dimension_2d;
+    if width > max || height > max {
+        return Err(RenderError::Upload(format!(
+            "影像 {width}×{height} 超过设备 2D 纹理上限 {max}"
+        )));
+    }
+    Ok(ctx.device().create_texture(&wgpu::TextureDescriptor {
+        label: Some("earth imagery"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        // sRGB：采样时自动线性化，输出到 sRGB 附件时再编码回来，
+        // 因此卫星影像的观感与源 JPEG 一致，不会整体偏暗。
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+        texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2),
+    }))
+}
+
+/// 把 RGBA 字节写入纹理，自动做 256 字节行对齐。
+fn write_rgba_texture(
+    ctx: &RenderContext,
+    texture: &wgpu::Texture,
+    image: &RgbaImage,
+) -> Result<(), RenderError> {
+    let width = image.width() as usize;
+    let height = image.height() as usize;
+    let row_bytes = width * 4;
+    let padded = row_bytes.div_ceil(256) * 256;
+    let total = padded
+        .checked_mul(height)
+        .ok_or_else(|| RenderError::Upload("影像行缓冲大小溢出".into()))?;
+    let mut data = vec![0u8; total];
+    let src = image.as_slice();
+    for y in 0..height {
+        let from = y * row_bytes;
+        let to = y * padded;
+        data[to..to + row_bytes].copy_from_slice(&src[from..from + row_bytes]);
+    }
+    ctx.queue().write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &data,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(padded as u32),
+            rows_per_image: Some(image.height()),
+        },
+        wgpu::Extent3d {
+            width: image.width(),
+            height: image.height(),
+            depth_or_array_layers: 1,
+        },
+    );
+    Ok(())
+}
+
+/// 用给定纹理重建分组 2 的绑定组。
+fn make_imagery_bind_group(
+    ctx: &RenderContext,
+    texture: &wgpu::Texture,
+    bgl: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+) -> wgpu::BindGroup {
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    ctx.device().create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("imagery bind group"),
+        layout: bgl,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    })
 }
 
 /// 便捷：把 `earth_math` 的 f64 投影矩阵转成 f32 数组。

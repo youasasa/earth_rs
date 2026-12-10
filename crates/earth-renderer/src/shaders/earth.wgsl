@@ -47,6 +47,15 @@ struct Object {
 @group(0) @binding(0) var<uniform> camera: Camera;
 @group(1) @binding(0) var<uniform> object: Object;
 
+// 分组 2：地球影像。
+//
+// 默认绑定一张 1×1 白色纹理表示「没有影像」。这样着色器永远有合法的
+// 纹理可采样（wgpu 不允许着色器声明了 binding 却不绑定），同时旧行为
+// 逐字节不变。是否启用影像由 textureDimensions 判定，无需改 uniform 布局，
+// 也不会破坏已有调用点。
+@group(2) @binding(0) var earth_texture: texture_2d<f32>;
+@group(2) @binding(1) var earth_sampler: sampler;
+
 struct VsIn {
     @location(0) position: vec3<f32>,
     @location(1) normal: vec3<f32>,
@@ -91,15 +100,28 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let diffuse = 0.75 * ndotl;
     let shade = ambient + diffuse;
 
-    // UV 网格线：让肉眼能确认 UV 方向对不对。
+    // 影像采样。
+    //
+    // textureDimensions 判定是否真的上传了影像：1×1 白纹理 → has=0，
+    // 保留下面的 UV 网格线（调试视图）；真实影像宽 > 1 → has=1，
+    // 关掉网格线，否则卫星影像上会浮着一层棋盘格。
+    let has_imagery = select(0.0, 1.0, textureDimensions(earth_texture, 0).x > 1u);
+    let texel = textureSample(earth_texture, earth_sampler, in.uv);
+    // `mix` 而不是相乘：有影像时完全采用卫星影像的颜色，
+    // 否则 base_color（引擎默认蓝色）会把海洋压成深蓝、陆地压成墨绿。
+    // base_color 的语义因此降级为「无影像时的调试底色」。
+    let albedo = mix(object.base_color.rgb, texel.rgb, has_imagery);
+
+    // UV 网格线：只在没有影像时显示，让肉眼能确认 UV 方向对不对。
     // 若网格线扭曲、斜向、或两极挤成一团，说明 UV 生成有问题。
     let grid = 24.0;
     let fu = fract(in.uv.x * grid);
     let fv = fract(in.uv.y * grid * 0.5);
     let line_u = smoothstep(0.0, 0.06, min(fu, 1.0 - fu));
     let line_v = smoothstep(0.0, 0.06, min(fv, 1.0 - fv));
-    let grid_mask = 1.0 - (1.0 - line_u * line_v) * 0.3;
+    let grid_strength = 0.3 * (1.0 - has_imagery);
+    let grid_mask = 1.0 - (1.0 - line_u * line_v) * grid_strength;
 
-    let color = object.base_color.rgb * shade * grid_mask;
+    let color = albedo * shade * grid_mask;
     return vec4<f32>(color, 1.0);
 }

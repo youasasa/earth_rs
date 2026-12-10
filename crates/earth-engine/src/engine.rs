@@ -29,7 +29,11 @@
 use std::collections::HashSet;
 
 use earth_core::Diagnostic;
-use earth_formats::{Mesh, sphere};
+use earth_formats::{
+    Mesh,
+    imagery::{RgbaImage, procedural_world_map},
+    sphere,
+};
 use earth_math::bounds::BoundingSphere;
 use earth_math::relative::RelativeTransform;
 use earth_renderer::{CommandGraph, PipelineId, ResourceId};
@@ -51,12 +55,54 @@ const MATERIAL_SLOT: u32 = 2;
 const OPAQUE_PIPELINE_SLOT: u32 = 0;
 const PICK_PIPELINE_SLOT: u32 = 1;
 
+/// 离线程序化影像尺寸。真实影像由 [`EngineConfig::imagery_path`] 覆盖。
+///
+/// 512 KB 像素、约 2 MB RGBA，生成只需几十毫秒；仅在「没有在线影像」
+/// 时使用，不追求清晰度，只保证地球可辨认。
+const FALLBACK_IMAGERY: (u32, u32) = (1024, 512);
+
+/// 加载影像，失败时回退到程序化底图并留下诊断。
+///
+/// 这里刻意**不把「文件不存在」当成致命错误**：影像是可替换的数据源，
+/// 缺数据只影响观感，不该让整个引擎（以及 CI 的全部测试）启动失败。
+fn load_imagery(config: &EngineConfig) -> Result<(RgbaImage, Vec<Diagnostic>), EngineError> {
+    let Some(path) = &config.imagery_path else {
+        let image = procedural_world_map(FALLBACK_IMAGERY.0, FALLBACK_IMAGERY.1)?;
+        return Ok((
+            image,
+            vec![Diagnostic::info("未指定影像文件，使用程序化离线底图")],
+        ));
+    };
+
+    match RgbaImage::load_ppm(path) {
+        Ok(image) => Ok((
+            image,
+            vec![Diagnostic::info(format!(
+                "影像已加载：{}（在线 GIS 数据）",
+                path.display()
+            ))],
+        )),
+        Err(e) => {
+            log::warn!("影像 {} 加载失败：{e}；回退程序化底图", path.display());
+            let image = procedural_world_map(FALLBACK_IMAGERY.0, FALLBACK_IMAGERY.1)?;
+            Ok((
+                image,
+                vec![Diagnostic::info(format!(
+                    "影像 {} 不可用（{e}），已回退程序化底图",
+                    path.display()
+                ))],
+            ))
+        }
+    }
+}
+
 /// 三维地球引擎（CPU 侧）。
 pub struct Engine {
     config: EngineConfig,
     camera: OrbitCamera,
     scene: Node,
     mesh: Mesh,
+    imagery: RgbaImage,
     scheduler: Scheduler<TileId>,
     record_config: RecordConfig,
     frame: u64,
@@ -88,15 +134,14 @@ impl Engine {
             PipelineId::new(PICK_PIPELINE_SLOT, 0),
         );
 
-        let diagnostics = vec![Diagnostic::info(
-            "当前使用程序化椭球网格；影像与地形瓦片尚未接入渲染",
-        )];
+        let (imagery, diagnostics) = load_imagery(&config)?;
 
         Ok(Self {
             config,
             camera: OrbitCamera::beijing_overview(),
             scene,
             mesh,
+            imagery,
             scheduler: Scheduler::new(budget),
             record_config,
             frame: 0,
@@ -132,6 +177,11 @@ impl Engine {
     /// 程序化地球网格（只读，`RenderSession` 上传时用）。
     pub fn mesh(&self) -> &Mesh {
         &self.mesh
+    }
+
+    /// 当前地球影像（只读）。`RenderSession::upload` 会把它上传到 GPU。
+    pub fn imagery(&self) -> &RgbaImage {
+        &self.imagery
     }
 
     /// 流式调度器（只读）。
@@ -411,5 +461,27 @@ mod tests {
             e.request_visible_tiles(TilingScheme::WebMercator, 99, 800, 600)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn 默认影像为程序化离线底图() {
+        let e = Engine::with_defaults().unwrap();
+        assert_eq!(
+            (e.imagery().width(), e.imagery().height()),
+            FALLBACK_IMAGERY
+        );
+        assert!(!e.diagnostics().is_empty(), "应留下影像来源诊断");
+    }
+
+    #[test]
+    fn 影像文件缺失时回退而不导致引擎启动失败() {
+        let config =
+            EngineConfig::desktop().with_imagery_path("assets/__definitely_missing_imagery__.ppm");
+        let e = Engine::new(config).expect("缺影像不应让引擎启动失败");
+        assert_eq!(
+            (e.imagery().width(), e.imagery().height()),
+            FALLBACK_IMAGERY
+        );
+        assert!(!e.diagnostics().is_empty());
     }
 }

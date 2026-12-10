@@ -20,9 +20,11 @@
 //! | 模块 | 职责 |
 //! |---|---|
 //! | [`sphere`] | 程序化经纬网格（地球本体、天空球、调试用的球） |
+//! | [`imagery`] | 影像数据：`RgbaImage`、P6 PPM 解析、离线程序化世界底图 |
 //!
 //! 后续会加：`glb`（glTF 2.0）、`b3dm` / `pnts` / `i3dm`、`quantized_mesh`。
 
+pub mod imagery;
 pub mod sphere;
 
 use thiserror::Error;

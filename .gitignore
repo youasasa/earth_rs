@@ -15,7 +15,14 @@ Thumbs.db
 # 离屏渲染输出（由 earth-viewer 的 render 模式生成，是产物不是源码）
 earth_render.ppm
 earth_render.png
-*.ppm
+
+# 在线影像资源：由 tools/fetch_imagery.py 从 Esri World Imagery 获取，
+# 属第三方影像数据，不随代码发布。文件不存在时引擎自动回退程序化底图，
+# 因此 CI / 离线环境无需这些数据也能编译、测试、出图。
+assets/*.ppm
+assets/*.jpg
+assets/*.jpeg
+assets/*.png
 
 # 工程内部数据（第三方参考缓存 + 工作笔记），不随代码发布
 .workbuddy/
