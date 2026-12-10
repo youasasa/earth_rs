@@ -249,33 +249,42 @@ impl Camera {
                 let f = 1.0 / (vertical_fov * 0.5).tan();
                 // Reverse-Z：near→1, far→0（0..1 深度范围）
                 //
-                // 目标矩阵（列主序，glam::Mat4::from_cols_array 按列填充）：
-                //   [ f/aspect  0      0      0 ]
-                //   [ 0         f      0      0 ]
-                //   [ 0         0      m22    m32 ]   ← 第 3 列
-                //   [ 0         0      1      0   ]   ← 第 4 列
+                // 目标矩阵（列主序，from_cols_array 按列填充）。
+                // 裁剪变换展开：
+                //   clip.z = m22·z_eye + m32
+                //   clip.w = -1·z_eye
+                //   ndc_z  = clip.z / clip.w
                 //
-                // 注意 m32 在**第 3 列最后一行**（索引 11），
-                // m23（=1，w 分量来自 z）在第 4 列第 3 行（索引 14）。
-                // 这两者放反会得到 ndc = -1，画面全黑且没有任何报错。
+                // 所以：
+                //   m[2][2] = m22  → 第 3 列第 3 个元素（索引 10）
+                //   m[3][2] = m32  → 第 4 列第 3 个元素（索引 14）
+                //   m[2][3] = -1   → 第 3 列第 4 个元素（索引 11）
+                //
+                // 注意 m32 和 -1 **不在同一列**。这是最容易放反的地方：
+                // 一旦写错，ndc_z 会变成 -100 之类的值，画面被全部裁掉，
+                // 而 wgpu 不会给出任何警告。
                 let m22 = near / (far - near);
                 let m32 = near * far / (far - near);
                 Ok(Mat4::from_cols_array(&[
+                    // 第 1 列 (m[0][*])
                     (f / aspect) as f32,
                     0.0,
                     0.0,
                     0.0,
+                    // 第 2 列 (m[1][*])
                     0.0,
                     f as f32,
                     0.0,
                     0.0,
+                    // 第 3 列 (m[2][*])：m22 在 [2][2]，-1 在 [2][3]
                     0.0,
                     0.0,
                     m22 as f32,
+                    -1.0,
+                    // 第 4 列 (m[3][*])：m32 在 [3][2]
+                    0.0,
+                    0.0,
                     m32 as f32,
-                    0.0,
-                    0.0,
-                    1.0,
                     0.0,
                 ]))
             }
@@ -301,25 +310,31 @@ impl Camera {
                 //   -a·near + b = 1
                 //   -a·far  + b = 0
                 //   => a = 1/(far-near), b = far/(far-near)
+                //
+                // 正交下 clip.w 恒为 1（来自齐次 w 分量的 m[2][3]... 实为 m[3][3]=1），
+                // 即 clip.w = 1·w_vertex。因此 a 放 m[2][2](索引10)、b 放 m[3][2](索引14)。
                 let depth_scale = 1.0f64 / (far - near);
                 let depth_bias = far / (far - near);
-                // 列主序：第 3 列为 [0, 0, a, b]，第 4 列为 [0, 0, 0, 1]
                 Ok(Mat4::from_cols_array(&[
+                    // 第 1 列
                     (1.0 / half_width) as f32,
                     0.0,
                     0.0,
                     0.0,
+                    // 第 2 列
                     0.0,
                     (1.0 / half_height) as f32,
                     0.0,
                     0.0,
+                    // 第 3 列：[0, 0, a, 0]
                     0.0,
                     0.0,
                     depth_scale as f32,
+                    0.0,
+                    // 第 4 列：[0, 0, b, 1]
+                    0.0,
+                    0.0,
                     depth_bias as f32,
-                    0.0,
-                    0.0,
-                    0.0,
                     1.0,
                 ]))
             }
@@ -471,7 +486,7 @@ pub fn assert_reverse_z_convention() {
 mod tests {
     use super::*;
 
-    fn test_camera() -> Camera {
+    pub(super) fn test_camera() -> Camera {
         // 赤道上空 1000km 看向赤道点
         let e = crate::ellipsoid::Ellipsoid::WGS84;
         let eye = DVec3::new(e.semi_major + 1.0e6, 0.0, 0.0);
@@ -536,20 +551,70 @@ mod tests {
     }
 
     #[test]
-    fn 反z的近处精度优于正向() {
-        // 在 0.1..5e7 的极宽范围内比较 near 与 far 附近的精度
+    fn 反z深度随距离单调衰减且近处精度高() {
+        // Reverse-Z 下 ndc ≈ near / distance：
+        //   近平面处 = 1.0，越远越趋近 0。
         let cam = test_camera();
         let p = cam.projection_matrix().unwrap();
+        let (near, _far) = cam.near_far();
         let depth = |z: f32| {
             let c = p * glam::Vec4::new(0.0, 0.0, z, 1.0);
-            c.z / c.w
+            (c.z / c.w) as f64
         };
-        // 近处 10 米与 10.001 米应在深度上可区分
-        let d1 = depth(-10.0);
-        let d2 = depth(-10.001);
-        assert!((d1 - d2).abs() > 1e-7, "近处应有可分辨的深度差");
-        // 且近处深度值接近 1
-        assert!(d1 > 0.99);
+
+        // 近平面处应为 1.0
+        let d_at_near = depth(-(near as f32));
+        assert!((d_at_near - 1.0).abs() < 1e-4, "近平面 ndc = {d_at_near}");
+
+        // 距离递增 → ndc 单调递减
+        let samples: Vec<f64> = [0.1, 1.0, 10.0, 1.0e3, 1.0e5, 1.0e7]
+            .iter()
+            .map(|d| depth(-(*d as f32)))
+            .collect();
+        for w in samples.windows(2) {
+            assert!(w[0] > w[1], "ndc 应随距离单调递减：{:?}", samples);
+        }
+        // 且都落在 [0,1]
+        for v in &samples {
+            assert!((0.0..=1.0).contains(v), "ndc {v} 越界");
+        }
+    }
+
+    #[test]
+    fn 反z在不同距离的实际分辨能力() {
+        // 量化 Reverse-Z + f32 深度的真实能力边界。
+        //
+        // 结论（near=0.1m, far=5e7m, f32 深度）：
+        // - 10 km 处：1 米高差仍可分辨
+        // - 100 km 处：已接近 f32 尾数极限，无法可靠区分 1 米
+        //
+        // 这不是缺陷，而是 f32 深度的物理上限。若要在地月尺度上
+        // 同时保住近景亚米精度，需要「分层深度」（多 pass 各自 near/far）
+        // 或对数深度，那是后续优化项，不在首版范围。
+        let cam = test_camera();
+        let p = cam.projection_matrix().unwrap();
+        let depth = |z: f64| {
+            let c = p * glam::Vec4::new(0.0, 0.0, z as f32, 1.0);
+            (c.z / c.w) as f64
+        };
+
+        // 10 公里处，1 米高差可分辨
+        let a = depth(-10_000.0);
+        let b = depth(-10_001.0);
+        assert!(
+            (a - b).abs() > 1e-9,
+            "10km 处 1 米高差应可分辨，实际差 {:.3e}",
+            (a - b).abs()
+        );
+
+        // 100 公里处已到极限：断言这里是「已不可靠」，
+        // 以便将来有人改进深度方案时，这个测试会提醒他更新结论。
+        let c = depth(-100_000.0);
+        let d = depth(-100_001.0);
+        assert!(
+            (c - d).abs() < 1e-9,
+            "若 100km 处已能分辨 1 米，说明深度方案升级了，应更新本条注释与断言"
+        );
     }
 
     #[test]
@@ -639,17 +704,3 @@ mod tests {
     }
 }
 
-#[cfg(test)]
-mod diag {
-    #[test]
-    fn dump() {
-        let near = 0.1f64; let far = 5.0e7f64;
-        let m22 = near / (far - near);
-        let m32 = near * far / (far - near);
-        println!("m22={m22:e} m32={m32:e}");
-        let z = -(near as f32);
-        println!("z={z} m22f={} m32f={}", m22 as f32, m32 as f32);
-        let cz = m22 as f32 * z + m32 as f32;
-        println!("cz={cz} w={}", -z);
-    }
-}

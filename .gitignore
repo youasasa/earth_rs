@@ -2,7 +2,6 @@
 /target/
 **/*.rs.bk
 
-
 # 编辑器 / 系统
 .vscode/
 .idea/
@@ -12,3 +11,6 @@ Thumbs.db
 
 # 日志与临时文件
 *.log
+
+# 工程内部数据（第三方参考缓存 + 工作笔记），不随代码发布
+.workbuddy/

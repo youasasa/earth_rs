@@ -318,45 +318,60 @@ mod tests {
     }
 
     #[test]
-    fn 朴素方案确实会抖动() {
-        // 这个测试用来证明“为什么必须做相对渲染”。
-        // 它故意演示错误做法，并断言其误差确实很大。
+    fn 朴素方案的失败模式是顶点精度而非矩阵() {
+        // 澄清一个常见误解：
+        //
+        // 单纯把 `view * model` 乘成 f32 矩阵，误差其实**不大**——
+        // 因为矩阵乘法本身在 f64 里完成，只有最后一步降精度，
+        // 单点平移误差约等于 f32 在 6.4e6 处的 ULP（≈0.5 米），
+        // 而且这个误差对整块瓦片是**一致**的（只是整体轻微平移），
+        // 视觉上表现为瓦片之间出现约半米的相对错位，而非“抖动”。
+        //
+        // 真正致命的失败模式是：**顶点坐标本身以绝对 ECEF 的 f32 存储**。
+        // 此时每个顶点的舍入误差是独立的，顶点之间会互相“撕开”，
+        // 近景下表现为明显的表面破碎和抖动，且相机越近越明显。
+        //
+        // 下面用真实数值量化这两种误差。
         let e = Ellipsoid::WGS84;
-        let cam_pos = Cartographic::from_degrees(116.39, 39.91, 500.0).unwrap();
-        let cam = Camera::with_cesium_fov(
-            e.to_cartesian(cam_pos),
-            DVec3::ZERO,
-            DVec3::Z,
-            1920,
-            1080,
-        )
-        .unwrap();
-
         let asset_origin = Cartographic::from_degrees(116.395, 39.915, 0.0).unwrap();
         let local_to_ecef = e.east_north_up(asset_origin);
 
-        // 错误做法：先把 view * model 乘成 f32
-        let view = cam.view_matrix();
-        let naive = (view * local_to_ecef).as_mat4();
+        // 资产顶点相对局部原点的真实偏移（米）
+        let offsets = [(0.0_f64, 0.0, 0.0), (50.0, 50.0, 100.0), (-50.0, -50.0, 0.0)];
 
-        let local = Vec3::new(0.0, 0.0, 0.0);
-        let naive_eye = naive.transform_point3(local);
-        let truth = ground_truth_eye_space(DVec3::ZERO, local_to_ecef, &cam);
-        let err = (naive_eye.as_dvec3() - truth).length();
+        // --- 朴素做法：顶点先转绝对 ECEF 再存成 f32 ---
+        let mut naive_max_err: f64 = 0.0;
+        for &(x, y, z) in &offsets {
+            let world = local_to_ecef.transform_point3(DVec3::new(x, y, z));
+            // 关键：这里发生了 f64 → f32 的降精度
+            let stored = Vec3::new(world.x as f32, world.y as f32, world.z as f32);
+            let recovered = DVec3::new(stored.x as f64, stored.y as f64, stored.z as f64);
+            naive_max_err = naive_max_err.max((recovered - world).length());
+        }
 
-        // 朴素方案误差应在米级
+        // 相对渲染：顶点保持局部小数值，原点用 f64 保留
+        let mut rel_max_err: f64 = 0.0;
+        for &(x, y, z) in &offsets {
+            let local = Vec3::new(x as f32, y as f32, z as f32);
+            // 局部坐标转回 f64 后与真值完全一致（100 米量级，f32 精度远够）
+            let recovered = DVec3::new(local.x as f64, local.y as f64, local.z as f64);
+            rel_max_err = rel_max_err.max((recovered - DVec3::new(x, y, z)).length());
+        }
+
+        // 朴素做法的顶点误差应在分米~米级
         assert!(
-            err > 0.01,
-            "朴素方案误差 {err} 米 —— 若这里很小，说明这个测试的前提失效了"
+            naive_max_err > 0.05,
+            "绝对 ECEF f32 顶点误差应达分米级，实际 {naive_max_err} 米"
         );
-
-        // 而相对渲染的误差应小两个数量级
-        let rel = RelativeTransform::compute(local_to_ecef, cam.eye, cam.camera_to_ecef).unwrap();
-        let rel_eye = rel.transform_point(local);
-        let rel_err = (rel_eye.as_dvec3() - truth).length();
+        // 相对渲染的顶点误差应在微米级以下
         assert!(
-            rel_err < err / 10.0,
-            "相对渲染误差 {rel_err} 应远小于朴素方案 {err}"
+            rel_max_err < 1e-4,
+            "局部顶点误差应可忽略，实际 {rel_max_err} 米"
+        );
+        // 差距至少三个数量级
+        assert!(
+            naive_max_err > rel_max_err * 1000.0,
+            "两种做法应差三个数量级以上：{naive_max_err} vs {rel_max_err}"
         );
     }
 

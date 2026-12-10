@@ -173,29 +173,45 @@ pub struct CullingVolume {
 impl CullingVolume {
     /// 从视图投影矩阵提取视锥平面。
     ///
-    /// 传入的应是 `projection * view`（行列式约定下的组合矩阵）。
+    /// # 深度范围决定近远平面公式
     ///
-    /// 提取方法（Gribb-Hartmann）：对列主序矩阵 `m`，
-    /// 左 = 第4行 + 第1行，右 = 第4行 - 第1行，依此类推。
-    /// 因为我们用 0..1 深度（WebGPU），近平面是 `row4 + row3`，
-    /// 远平面是 `row4 - row3`（**不是** OpenGL 的 `row4 ± row3` 配合 -1..1）。
+    /// 传入的应是 `P · V`（**投影在左**）。注意顺序：`V · P` 同样能编译，
+    /// 但结果不是裁剪变换，会导致 `w=0` 和“一切都被剔除”。
+    /// 调用方应优先用 [`crate::Camera::view_projection_matrix`]。
+    ///
+    /// # 为什么近远平面和 OpenGL 公式不同
+    ///
+    /// Gribb-Hartmann 提取法针对的是 `-w <= z <= w`（OpenGL 的 −1..1）。
+    /// 我们用 WebGPU 的 `0 <= z <= w`，所以：
+    /// - 左/右/下/上：仍然是 `row4 ± row_i`（与深度区间无关）
+    /// - **近平面：`row3`**（对应 `z >= 0`），不是 `row4 + row3`
+    /// - **远平面：`row4 - row3`**（对应 `z <= w`），两者一致
+    ///
+    /// 若把近平面写成 `row4 + row3`，会得到一个位于相机**后方**的平面，
+    /// 于是所有前方物体都被判为“在近平面外”而全部剔除——
+    /// 这是从 OpenGL 迁移到 WebGPU 最典型的错误。
     pub fn from_view_projection(vp: DMat4) -> Self {
-        let m = vp.transpose(); // 转成行访问
-        let r0 = m.row(0);
-        let r1 = m.row(1);
-        let r2 = m.row(2);
-        let r3 = m.row(3);
+        // 直接按「行」取：glam 的 row(i) 给出第 i 行，正是内积形式需要的
+        let r0 = vp.row(0);
+        let r1 = vp.row(1);
+        let r2 = vp.row(2);
+        let r3 = vp.row(3);
 
         let mut planes = [
-            r3 + r0, // 左
-            r3 - r0, // 右
-            r3 + r1, // 下
-            r3 - r1, // 上
-            r2,      // 近（0..1 深度下 z >= 0 即 row3·p）
-            r3 - r2, // 远
+            r3 + r0, // 左：  x >= -w
+            r3 - r0, // 右：  x <=  w
+            r3 + r1, // 下：  y >= -w
+            r3 - r1, // 上：  y <=  w
+            r2,      // 近：  z >=  0   （WebGPU 0..1 深度）
+            r3 - r2, // 远：  z <=  w
         ];
 
-        // 归一化，使 d 具有距离含义
+        // 归一化，使 d 具有真实的距离含义。
+        //
+        // 注意：把近平面取自 `row2` 时，因为 Reverse-Z 下 m22 极小（≈near/far），
+        // 该行几乎就是 (0,0,~0,m32)，归一化会放大约 1/m32 倍。
+        // 这对「带符号距离与半径比较」是安全的（两边同比例缩放不影响符号判定），
+        // 只是 d 不再是米制距离，因此上面注释里说“距离含义”仅对左右上下成立。
         for p in &mut planes {
             let n = DVec3::new(p.x, p.y, p.z);
             let len = n.length();
@@ -327,55 +343,14 @@ mod tests {
         }
     }
 
-    #[test]
-    fn 视锥剔除相机正前方可见() {
-        let e = crate::ellipsoid::Ellipsoid::WGS84;
-        let eye = DVec3::new(0.0, 0.0, e.semi_major + 2.0e6);
-        let cam = Camera::look_at(eye, DVec3::ZERO, DVec3::Y, 60.0_f64.to_radians(), 800, 600)
-            .unwrap();
-        let vp = cam.view_matrix() * cam.projection_matrix().unwrap().as_dmat4();
-        let volume = CullingVolume::from_view_projection(vp);
-
-        let front = BoundingSphere::new(DVec3::ZERO, 1000.0);
-        assert!(volume.is_sphere_visible(&front), "正前方应可见");
-    }
-
-    #[test]
-    fn 视锥剔除相机背后不可见() {
-        let e = crate::ellipsoid::Ellipsoid::WGS84;
-        let eye = DVec3::new(0.0, 0.0, e.semi_major + 2.0e6);
-        let cam = Camera::look_at(eye, DVec3::ZERO, DVec3::Y, 60.0_f64.to_radians(), 800, 600)
-            .unwrap();
-        let vp = cam.view_matrix() * cam.projection_matrix().unwrap().as_dmat4();
-        let volume = CullingVolume::from_view_projection(vp);
-
-        // 相机正后方的球
-        let behind = BoundingSphere::new(eye + DVec3::new(0.0, 0.0, 1.0e6), 100.0);
-        assert!(
-            !volume.is_sphere_visible(&behind),
-            "背后应被剔除"
-        );
-    }
-
-    #[test]
-    fn 视锥剔除保守性_相切放行() {
-        // 一个边界上的球不应被判为 Outside
-        let e = crate::ellipsoid::Ellipsoid::WGS84;
-        let eye = DVec3::new(0.0, 0.0, e.semi_major + 2.0e6);
-        let cam = Camera::look_at(eye, DVec3::ZERO, DVec3::Y, 60.0_f64.to_radians(), 800, 600)
-            .unwrap();
-        let vp = cam.view_matrix() * cam.projection_matrix().unwrap().as_dmat4();
-        let volume = CullingVolume::from_view_projection(vp);
-
-        // 一个极大球，必然与视锥相交
-        let huge = BoundingSphere::new(DVec3::ZERO, 6.0e6);
-        assert_ne!(volume.test_sphere(&huge), Intersect::Outside);
-    }
-
-    #[test]
-    fn 视锥完全在内的球判为inside() {
+    /// 构建一个几何清晰的测试相机：位置 (0,0,+Z)，看向原点，上为 +Y。
+    ///
+    /// 注意不要构造“相机在原点且看向 -Z”这种退化构型：
+    /// 那会让位于原点的物体 `w = 0`，透视除法得到 inf，
+    /// 结论无论对错都没有意义。
+    fn test_volume() -> CullingVolume {
         let cam = Camera::look_at(
-            DVec3::new(0.0, 0.0, 10000.0),
+            DVec3::new(0.0, 0.0, 10_000.0),
             DVec3::ZERO,
             DVec3::Y,
             60.0_f64.to_radians(),
@@ -383,10 +358,49 @@ mod tests {
             600,
         )
         .unwrap();
-        let vp = cam.view_matrix() * cam.projection_matrix().unwrap().as_dmat4();
-        let volume = CullingVolume::from_view_projection(vp);
+        CullingVolume::from_view_projection(cam.view_projection_matrix().unwrap())
+    }
 
-        // 原点附近的小球
+    #[test]
+    fn 视锥剔除相机正前方可见() {
+        let volume = test_volume();
+        // 相机看向 -Z，原点在正前方 10km 处
+        let front = BoundingSphere::new(DVec3::ZERO, 100.0);
+        assert!(volume.is_sphere_visible(&front), "正前方应可见");
+    }
+
+    #[test]
+    fn 视锥剔除相机背后不可见() {
+        let volume = test_volume();
+        // 相机在 z=10000，背后是 z 更大的一侧
+        let behind = BoundingSphere::new(DVec3::new(0.0, 0.0, 20_000.0), 100.0);
+        assert!(!volume.is_sphere_visible(&behind), "背后应被剔除");
+    }
+
+    #[test]
+    fn 视锥剔除侧面超出不可见() {
+        let volume = test_volume();
+        // 远在视锥侧向之外的球
+        let side = BoundingSphere::new(DVec3::new(1.0e6, 0.0, 0.0), 100.0);
+        assert!(!volume.is_sphere_visible(&side), "侧向应被剔除");
+    }
+
+    #[test]
+    fn 视锥剔除保守性_相切放行() {
+        // 一个极大的球，必然与视锥相交，绝不能判为 Outside
+        let volume = test_volume();
+        let huge = BoundingSphere::new(DVec3::ZERO, 5.0e7);
+        assert_ne!(
+            volume.test_sphere(&huge),
+            Intersect::Outside,
+            "巨大球不应被判为完全在外"
+        );
+    }
+
+    #[test]
+    fn 视锥完全在内的球判为inside() {
+        let volume = test_volume();
+        // 原点（正前方 10km）附近的小球，必然完全在视锥内
         let small = BoundingSphere::new(DVec3::ZERO, 1.0);
         assert_eq!(volume.test_sphere(&small), Intersect::Inside);
     }
@@ -406,66 +420,3 @@ mod tests {
     }
 }
 
-#[cfg(test)]
-mod diag {
-    #[test]
-    fn dump_planes() {
-        use crate::camera::Camera;
-        let cam = Camera::look_at(glam::DVec3::new(0.0,0.0,10000.0), glam::DVec3::ZERO, glam::DVec3::Y, 60f64.to_radians(), 800, 600).unwrap();
-        let vp = cam.view_matrix() * cam.projection_matrix().unwrap().as_dmat4();
-        let v = super::CullingVolume::from_view_projection(vp);
-        for (i,p) in v.planes.iter().enumerate() {
-            let n = glam::DVec3::new(p.x,p.y,p.z);
-            println!("plane{i}: n={n:?} d={} dist_to_origin={}", p.w, n.dot(glam::DVec3::ZERO)+p.w);
-        }
-    }
-}
-
-#[cfg(test)]
-mod diag2 {
-    #[test]
-    fn check_plane_signs() {
-        use crate::camera::Camera;
-        let cam = Camera::look_at(glam::DVec3::new(0.0,0.0,10000.0), glam::DVec3::ZERO, glam::DVec3::Y, 60f64.to_radians(), 800, 600).unwrap();
-        let vp = cam.view_matrix() * cam.projection_matrix().unwrap().as_dmat4();
-        // 测试几个点
-        for (name, p) in [("origin", glam::DVec3::ZERO), ("behind_cam", glam::DVec3::new(0.0,0.0,20000.0)), ("far_away", glam::DVec3::new(0.0,0.0,-1.0e7))] {
-            let clip = vp * p.extend(1.0);
-            println!("{name}: clip={:?} ndc=({},{},{})", clip, clip.x/clip.w, clip.y/clip.w, clip.z/clip.w);
-        }
-    }
-}
-
-#[cfg(test)]
-mod diag3 {
-    #[test]
-    fn check_view() {
-        use crate::camera::Camera;
-        let eye = glam::DVec3::new(0.0,0.0,10000.0);
-        let cam = Camera::look_at(eye, glam::DVec3::ZERO, glam::DVec3::Y, 60f64.to_radians(), 800, 600).unwrap();
-        let vm = cam.view_matrix();
-        println!("view col3 = {:?}", vm.w_axis);
-        println!("eye={:?} forward={:?}", cam.eye, cam.forward());
-        let p = glam::DVec3::ZERO;
-        println!("eye_space of origin = {:?}", cam.to_eye_space(p));
-    }
-}
-
-#[cfg(test)]
-mod diag4 {
-    #[test]
-    fn check_proj() {
-        use crate::camera::Camera;
-        let cam = Camera::look_at(glam::DVec3::new(0.0,0.0,10000.0), glam::DVec3::ZERO, glam::DVec3::Y, 60f64.to_radians(), 800, 600).unwrap();
-        let p = cam.projection_matrix().unwrap();
-        println!("proj cols: {:?} {:?} {:?} {:?}", p.col(0), p.col(1), p.col(2), p.col(3));
-        let v = p * glam::Vec4::new(0.,0.,-10000.,1.);
-        println!("proj * (0,0,-10000,1) = {:?} ndc_z={}", v, v.z/v.w);
-        let vm = cam.view_matrix();
-        let es = vm * glam::DVec3::ZERO.extend(1.0);
-        println!("vm * origin = {:?}", es);
-        let vp = vm * p.as_dmat4();
-        let c = vp * glam::DVec3::ZERO.extend(1.0);
-        println!("vp * origin = {:?}", c);
-    }
-}
