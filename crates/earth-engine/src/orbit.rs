@@ -18,10 +18,10 @@
 //!
 //! # 正上方视角的坑
 //!
-//! 当 `pitch = 90°`（相机在中心点正上方垂直下视）时，视线方向与局部天顶
-//! **平行**，`look_at` 的 Gram-Schmidt 会退化成零向量 → NaN 矩阵 → 画面全黑
-//! 且不报错。这里在视线与天顶接近平行时把 up 换成局部北向，
-//! 与 Cesium 用 heading 确定 up 的效果一致。
+//! 当 `pitch = 90°`（相机在中心点正上方垂直下视）时，视线方向可能与
+//! 首选的画面 up（ECEF 地轴）**平行**，`look_at` 的 Gram-Schmidt 会退化成
+//! 零向量 → NaN 矩阵 → 画面全黑且不报错。[`Self::to_camera`] 在视线与
+//! 地轴接近平行时依次回退到局部东向、局部北向，保证 up 始终可用。
 
 use earth_math::camera::Camera;
 use earth_math::ellipsoid::{Cartographic, Ellipsoid};
@@ -36,6 +36,12 @@ use crate::EngineError;
 pub const MIN_PITCH: f64 = 0.0;
 /// 最大俯仰（正上方）。
 pub const MAX_PITCH: f64 = std::f64::consts::FRAC_PI_2;
+
+/// 拖拽时视线中心允许的最大纬度（85°）。
+///
+/// ENU 基在极点退化，`east_north_up_rotation` 在 |lat| = 90° 会给出
+/// 不稳定的局部坐标系，继续拖会让画面突然翻转。留 5° 余量。
+pub const MAX_PAN_LATITUDE: f64 = 85.0 * std::f64::consts::PI / 180.0;
 
 /// 轨道相机。
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -68,10 +74,10 @@ impl OrbitCamera {
         let mut out = Self {
             center,
             heading: 0.0,
-            // 75° 而不是 90°：完全垂直下视时 heading 不再影响相机位置
-            // （视线与局部天顶重合），拖拽方位会看起来「没反应」。
-            // 留 15° 倾斜，交互手感与全局构图两者兼顾。
-            pitch: 75_f64.to_radians(),
+            // 60° 而不是 90°：完全垂直下视时视线与地轴接近平行，
+            // 北极会正对画面、看上去像「以极点为中心」，且 heading
+            // 几乎不起作用。留 30° 倾斜，更像从太空斜看地球。
+            pitch: 60_f64.to_radians(),
             range: range_m,
             min_range: 1.0e3,
             max_range: 1.0e8,
@@ -122,6 +128,41 @@ impl OrbitCamera {
             self.pitch += delta_pitch;
         }
         self.clamp();
+    }
+
+    /// 拖拽平移视线中心（弧度）：左右改经度，上下改纬度。
+    ///
+    /// 这是 Cesium / Google Earth 的「**旋转地球**」手感：拖动时看到的是
+    /// 不同的大陆，而不是相机绕一个固定地表点公转。
+    ///
+    /// # 为什么早期版本不对
+    ///
+    /// 早期拖拽只改 `heading` / `pitch`，`center` 永远是北京；又因
+    /// [`Self::to_camera`] 的 `up` 取局部天顶（北向），画面里北极一直
+    /// 钉在上方，地球只是绕地轴自转——用户会觉得「一直以北极为中心，
+    /// 怎么拖都看不到别的地方」。让 `center` 随拖拽移动才是正解。
+    ///
+    /// # 符号
+    ///
+    /// `delta_lon > 0`（右拖）→ 视线中心向西移；`delta_lat > 0`（下拖）
+    /// → 视线中心向北移。换算在 `earth_platform::window::drag_to_pan`。
+    pub fn pan(&mut self, delta_lon: f64, delta_lat: f64) {
+        let lon = if delta_lon.is_finite() {
+            self.center.longitude - delta_lon
+        } else {
+            self.center.longitude
+        };
+        let lat = if delta_lat.is_finite() {
+            self.center.latitude + delta_lat
+        } else {
+            self.center.latitude
+        };
+        let lat = lat.clamp(-MAX_PAN_LATITUDE, MAX_PAN_LATITUDE);
+        // 用构造器完成经度归一化（[-π, π]）与纬度校验；只有 NaN 之类
+        // 才会失败，此时保持原值而不是把非法状态写进相机。
+        if let Ok(c) = Cartographic::from_radians(lon, lat, 0.0) {
+            self.center = c;
+        }
     }
 
     /// 滚轮缩放。`factor < 1.0` 拉近，`> 1.0` 拉远。
@@ -183,21 +224,26 @@ impl OrbitCamera {
         let view = self.view_direction(ellipsoid);
         let eye = center_ecef - view * self.range;
 
-        // up 用局部天顶；接近正上方时视线与天顶平行，改用局部北向。
-        // 阈值 0.999 对应约 2.56°，留出足够余量避免 Gram-Schmidt 退化。
-        let zenith = enu * DVec3::Z;
-        let up = if view.dot(zenith).abs() > 0.999 {
-            enu * DVec3::Y
+        // 全球视图必须看向**地心**，球才会在画面正中。
+        // 若对准地表 center 点，球心会偏出画面中心约 a/range（默认约 15°，
+        // 相当于四分之一屏宽），表现为「球被推到左上角」。
+        let target = DVec3::ZERO;
+
+        // 画面上方取 ECEF 北向（地轴），这是全球视图的惯例。
+        // 但视线接近地轴时 Gram-Schmidt 会退化成零向量 → NaN 矩阵 → 全黑：
+        // 依次回退到局部东向、局部北向，三者必有一个与视线不平行。
+        let backward = (eye - target).normalize();
+        let north = DVec3::Z;
+        let east = enu * DVec3::X;
+        let local_north = enu * DVec3::Y;
+        let up = if backward.dot(north).abs() < 0.99 {
+            north
+        } else if backward.dot(east).abs() < 0.99 {
+            east
         } else {
-            zenith
+            local_north
         };
-        Ok(Camera::with_cesium_fov(
-            eye,
-            center_ecef,
-            up,
-            width,
-            height,
-        )?)
+        Ok(Camera::with_cesium_fov(eye, target, up, width, height)?)
     }
 
     /// 方位角（度）。
@@ -240,16 +286,28 @@ mod tests {
     }
 
     #[test]
-    fn 相机前方指向视线中心() {
+    fn 相机前方指向地心使球居中() {
         let c = OrbitCamera::beijing_overview();
-        let center = e().to_cartesian(c.center);
         let cam = c.to_camera(&e(), 800, 600).unwrap();
-        let to_center = (center - cam.eye).normalize();
+        let to_geocenter = (-cam.eye).normalize();
         assert!(
-            cam.forward().dot(to_center) > 0.999,
-            "forward 必须指向 center，实际 {}",
-            cam.forward().dot(to_center)
+            cam.forward().dot(to_geocenter) > 0.999,
+            "forward 必须指向地心，球体才会居中，实际 {}",
+            cam.forward().dot(to_geocenter)
         );
+    }
+
+    #[test]
+    fn 极区正上方视角仍不退化() {
+        // 视线几乎与地轴重合，必须走 up 回退分支，否则 Gram-Schmidt 得零向量。
+        let mut c = OrbitCamera::beijing_overview();
+        c.set_center_degrees(0.0, 89.0).unwrap();
+        c.pitch = MAX_PITCH;
+        c.clamp();
+        let cam = c.to_camera(&e(), 800, 600).unwrap();
+        assert!(cam.eye.is_finite());
+        assert!(cam.camera_to_ecef.is_finite());
+        assert!(cam.up().is_finite());
     }
 
     #[test]
@@ -319,5 +377,56 @@ mod tests {
         c.set_center_radians(0.0, 0.0).unwrap();
         assert!(c.center.latitude.abs() < 1e-12);
         assert!(c.set_center_degrees(0.0, 100.0).is_err());
+    }
+
+    #[test]
+    fn 拖拽平移改变视线中心与相机位置() {
+        let mut c = OrbitCamera::beijing_overview();
+        let lon0 = c.center.longitude;
+        let lat0 = c.center.latitude;
+        let eye0 = c.eye(&e());
+        c.pan(0.5, -0.2);
+        assert!((c.center.longitude - lon0).abs() > 0.1, "经度应改变");
+        assert!((c.center.latitude - lat0).abs() > 0.1, "纬度应改变");
+        assert!(
+            (c.eye(&e()) - eye0).length() > 1.0e6,
+            "相机应移动到新的地表上空，而不是只绕固定点公转"
+        );
+    }
+
+    #[test]
+    fn 拖拽平移的符号是地球跟手() {
+        let mut c = OrbitCamera::beijing_overview();
+        let lon0 = c.center.longitude;
+        let lat0 = c.center.latitude;
+        c.pan(0.3, 0.2); // 右拖 + 下拖
+        assert!(c.center.longitude < lon0, "右拖 → 视线中心向西");
+        assert!(c.center.latitude > lat0, "下拖 → 视线中心向北");
+    }
+
+    #[test]
+    fn 拖拽纬度被钳制且经度环绕() {
+        let mut c = OrbitCamera::beijing_overview();
+        for _ in 0..100 {
+            c.pan(0.0, 0.1);
+        }
+        assert!(c.center.latitude <= MAX_PAN_LATITUDE + 1e-9);
+        for _ in 0..100 {
+            c.pan(0.5, 0.0);
+        }
+        assert!(
+            c.center.longitude.abs() <= std::f64::consts::PI + 1e-9,
+            "经度应始终归一化到 [-π, π]"
+        );
+    }
+
+    #[test]
+    fn 非有限拖拽量被忽略() {
+        let mut c = OrbitCamera::beijing_overview();
+        let lon0 = c.center.longitude;
+        let lat0 = c.center.latitude;
+        c.pan(f64::NAN, f64::INFINITY);
+        assert_eq!(c.center.longitude, lon0);
+        assert_eq!(c.center.latitude, lat0);
     }
 }

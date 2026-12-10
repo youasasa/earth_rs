@@ -114,6 +114,8 @@ impl AppEvent {
 
 /// 每像素拖拽对应的旋转角（弧度）。
 pub const DRAG_ROTATION_PER_PIXEL: f64 = 0.005;
+/// 每像素拖拽对应的经纬度平移量（弧度）。
+pub const DRAG_PAN_PER_PIXEL: f64 = 0.005;
 /// 每格滚轮对应的缩放倍率底数。
 pub const ZOOM_BASE: f64 = 1.1;
 
@@ -131,6 +133,22 @@ pub fn drag_to_rotation(dx: f64, dy: f64) -> (f64, f64) {
         }
     };
     (-rot(dx), rot(dy))
+}
+
+/// 把鼠标拖拽增量换算成 `(delta_lon, delta_lat)`（弧度）。
+///
+/// 与 [`drag_to_rotation`] 的区别是**语义**：这个用于「旋转地球」——
+/// 右拖让地球跟着鼠标向右转（视线中心向西），下拖让视线中心向北。
+/// 交给 [`earth_engine::OrbitCamera::pan`]，而不是改 heading/pitch。
+pub fn drag_to_pan(dx: f64, dy: f64) -> (f64, f64) {
+    let f = |v: f64| {
+        if v.is_finite() {
+            v * DRAG_PAN_PER_PIXEL
+        } else {
+            0.0
+        }
+    };
+    (f(dx), f(dy))
 }
 
 /// 把滚轮刻度换算成缩放倍率。
@@ -202,5 +220,18 @@ mod tests {
         assert!((a - b * b).abs() < 1e-12);
         assert_eq!(scroll_to_zoom_factor(f64::NAN), 1.0);
         assert_eq!(scroll_to_zoom_factor(f64::INFINITY), 1.0);
+    }
+
+    #[test]
+    fn 拖拽平移让地球跟手() {
+        let (dlon, dlat) = drag_to_pan(100.0, 50.0);
+        assert!(dlon > 0.0 && dlat > 0.0);
+        let mut cam = earth_engine::OrbitCamera::beijing_overview();
+        let lon0 = cam.center.longitude;
+        let lat0 = cam.center.latitude;
+        cam.pan(dlon, dlat);
+        assert!(cam.center.longitude < lon0, "右拖应使视线中心向西");
+        assert!(cam.center.latitude > lat0, "下拖应使视线中心向北");
+        assert_eq!(drag_to_pan(f64::NAN, 1.0).0, 0.0, "NaN 不能传播到相机");
     }
 }

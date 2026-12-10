@@ -4,7 +4,7 @@
 
 对标基线：**CesiumJS 1.146**（commit `b8d3a36`）。
 
-> **项目状态：端到端链路已打通，并已贴上真实卫星影像。** 9 个 crate 全部落地，能离屏渲染出带真实地表纹理的地球，并能打开原生交互窗口（左键拖拽旋转、滚轮缩放、Esc 退出）。**292 个测试通过**，clippy 零警告，fmt 干净，`wasm32-unknown-unknown` 全 workspace 编译通过。
+> **项目状态：端到端链路已打通，并已贴上真实卫星影像。** 9 个 crate 全部落地，能离屏渲染出带真实地表纹理的地球，并能打开原生交互窗口（左键拖拽旋转地球、右键调倾角、滚轮缩放、Esc 退出）。**299 个测试通过**，clippy 零警告，fmt 干净，`wasm32-unknown-unknown` 全 workspace 编译通过。
 >
 > 影像数据来自在线 GIS 服务（Esri World Imagery），由 `tools/fetch_imagery.py` 一次请求获取；没有数据文件时自动回退到程序化离线底图，CI 与无网环境不受影响。
 >
@@ -17,9 +17,10 @@
 需要 Rust 1.90+。
 
 ```bash
-cargo test --workspace                        # 292 个测试
+cargo test --workspace                        # 299 个测试
 cargo run -p earth-viewer                     # 自检（无 GPU 也能跑）
 cargo run -p earth-viewer -- render 800 600   # 离屏渲染 → earth_render.ppm
+cargo run -p earth-viewer -- render 800 600 0 40   # 指定视线中心经纬度（度）
 cargo run -p earth-viewer -- window           # 打开原生交互窗口
 cargo run -p earth-viewer -- help             # 全部命令
 
@@ -49,6 +50,23 @@ python -c "from PIL import Image;Image.open('earth_render.ppm').save('earth.png'
 ```
 
 离屏与窗口**共用同一条渲染链路**（`Engine::update` → `FrameState` → `RenderSession`），区别只是把 Surface 的 `TextureView` 换成离屏纹理。所以 CI 能验证的东西，和用户屏幕上看到的是同一套深度与相机变换。
+
+---
+
+## 交互与视角
+
+| 操作 | 行为 |
+|---|---|
+| 左键拖拽 | **旋转地球**：移动视线中心的经纬度，看到不同大陆 |
+| 右键拖拽 | 调整相机方位 / 俯仰（倾斜视角） |
+| 滚轮 | 按倍率缩放 |
+| Esc | 退出 |
+
+这里有个很容易写错的地方：拖拽若只改 `heading` / `pitch`，`center` 会永远固定在初始点，再加上画面 up 取北向，地球就只是绕地轴自转——用户会觉得「怎么拖都以北极为中心，看不到别的地方」。正确做法是让 `center` 跟着拖拽走（`OrbitCamera::pan`），相机绕地球移动。
+
+全球视图的相机 `look_at` 目标是**地心**而不是地表 center 点：对准地表点会让球心偏出画面中心约 `a / range`（默认约 15°，相当于四分之一屏宽）。画面上方取 ECEF 地轴，并在视线接近地轴时依次回退到局部东向 / 北向，避免 Gram-Schmidt 退化出 NaN 矩阵。默认俯仰 60°（不是 90°），留足倾斜，北极不会正对画面。
+
+用 `render [W] [H] [lon] [lat]` 可以不开窗口就对比不同视线中心：北京 / 大西洋 / 美洲 / 南半球四个视角看到的大陆完全不同，极地冰盖也会随视角移动；四个视角的球体质心都精确落在画面中心（误差 < 1 像素）。
 
 ---
 
@@ -182,7 +200,7 @@ q_eye = R·A·p  +  R·(O − C)
 | 球面 UV | `u = lon/360°`（`u=0` 是**本初子午线**），`v=0` 北极 / `v=1` 南极 |
 | 影像纹理 | `Rgba8UnormSrgb`，行按 256 字节对齐上传 |
 
-### 四个高频错误
+### 六个高频错误
 
 都是本项目实际踩过、且不报错的坑：
 
@@ -190,6 +208,8 @@ q_eye = R·A·p  +  R·(O − C)
 2. **`P·V` 不是 `V·P`。** 写反得到 `w = 0`、`ndc = inf`，表现为「视锥把一切剔除了」。`Camera::view_projection_matrix()` 已封死顺序。
 3. **视锥近平面在 0..1 深度下是 `row2`**，不是 OpenGL 的 `row3 + row2`。
 4. **R 不能被乘两次。** `set_camera` 只传投影矩阵 `P`；视图旋转 `R` 在 `RelativeTransform.linear = R·A` 里，平移是 `R·(O−C)`。若相机传 `P·R` 而 object 又传 `R·(O−C)`，平移被旋转两次，几何直接飞出视野——**画面全空且不报任何错**。这是本项目最难查的一个 bug。
+5. **拖拽只改 `heading`/`pitch` 会让北极钉在画面上方。** `OrbitCamera.center` 不随拖拽移动时，相机只是绕一个固定地表点公转，加上 up 恒取北向，地球看起来只绕地轴自转，用户会觉得「一直以北极为中心」。拖拽必须移动视线中心（`pan`）。
+6. **全球视图 `look_at` 地表点会让球偏出画面中心。** 相机应看向地心；对准地表 center 点时球心偏移约 `a/range`（默认 25% 屏宽），画面像「球被推到左上角」，却完全没有报错。
 
 另外：wgpu 读回的是 **BGRA8 sRGB**，不是 RGBA；`!(x > 0.0)` 形式的判定会放过 NaN，必须正向判定。
 
@@ -222,7 +242,7 @@ q_eye = R·A·p  +  R·(O − C)
 
 ## 测试与 CI
 
-**292 个测试**：core 11 / math 46 / formats 28 / streaming 73 / renderer 28 + 3 影像集成 + 7 离屏集成 / scene 37 / engine 37 + 1 doctest / platform 21。
+**299 个测试**：core 11 / math 46 / formats 28 / streaming 73 / renderer 28 + 3 影像集成 + 7 离屏集成 / scene 37 / engine 42 + 1 doctest / platform 23。
 
 真实 GPU 相关的测试用「有设备才跑」的条件跳过（`try_ctx()` 返回 `None` 时打印跳过而不是失败），所以无显卡的 CI 也能绿。集成测试覆盖真实绘制、Reverse-Z 遮挡、读回字节序、引擎端到端出图（断言非背景像素数），以及影像上传前后的画面差异、非 256 对齐宽度、纯色纹理确实参与着色、清除影像后恢复初始帧。
 

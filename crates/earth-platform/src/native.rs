@@ -37,7 +37,7 @@ use winit::window::{Window, WindowId};
 use crate::{
     PlatformError, WindowConfig,
     surface::{SurfaceInfo, SurfaceOptions, configure_surface},
-    window::{drag_to_rotation, scroll_to_zoom_factor},
+    window::{drag_to_pan, drag_to_rotation, scroll_to_zoom_factor},
 };
 
 /// 启动原生窗口应用，阻塞直到窗口关闭。
@@ -64,7 +64,8 @@ struct WindowApp {
     surface: Option<wgpu::Surface<'static>>,
     surface_info: Option<SurfaceInfo>,
     cursor: Option<(f64, f64)>,
-    dragging: bool,
+    /// 当前按下的拖拽按键：左键旋转地球，右键调整倾角/方位。
+    drag_button: Option<MouseButton>,
     pending_resize: Option<(u32, u32)>,
     frames: u64,
 }
@@ -79,7 +80,7 @@ impl WindowApp {
             surface: None,
             surface_info: None,
             cursor: None,
-            dragging: false,
+            drag_button: None,
             pending_resize: None,
             frames: 0,
         }
@@ -205,22 +206,37 @@ impl ApplicationHandler for WindowApp {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 let current = (position.x, position.y);
-                if self.dragging
+                if let Some(button) = self.drag_button
                     && let Some(prev) = self.cursor
                 {
-                    let (dh, dp) = drag_to_rotation(current.0 - prev.0, current.1 - prev.1);
-                    self.engine.camera_mut().rotate(dh, dp);
+                    let (dx, dy) = (current.0 - prev.0, current.1 - prev.1);
+                    match button {
+                        // 左键：旋转地球——移动视线中心，看到不同大陆。
+                        // 早期只改 heading/pitch 会让北极一直钉在画面上方。
+                        MouseButton::Left => {
+                            let (dlon, dlat) = drag_to_pan(dx, dy);
+                            self.engine.camera_mut().pan(dlon, dlat);
+                        }
+                        // 右键：调整相机的方位与俯仰（倾斜视角）。
+                        MouseButton::Right => {
+                            let (dh, dp) = drag_to_rotation(dx, dy);
+                            self.engine.camera_mut().rotate(dh, dp);
+                        }
+                        _ => {}
+                    }
                     self.request_redraw();
                 }
                 self.cursor = Some(current);
             }
-            WindowEvent::MouseInput {
-                state,
-                button: MouseButton::Left,
-                ..
-            } => {
-                self.dragging = state == ElementState::Pressed;
-                if !self.dragging {
+            WindowEvent::MouseInput { state, button, .. }
+                if matches!(button, MouseButton::Left | MouseButton::Right) =>
+            {
+                self.drag_button = if state == ElementState::Pressed {
+                    Some(button)
+                } else {
+                    None
+                };
+                if self.drag_button.is_none() {
                     self.cursor = None;
                 }
             }
@@ -276,5 +292,17 @@ mod tests {
             PlatformError::SurfaceLost
         ));
         assert!(!PlatformError::SurfaceLost.to_string().is_empty());
+    }
+
+    #[test]
+    fn 左键拖拽换算能旋转地球() {
+        let (dlon, dlat) = drag_to_pan(200.0, 0.0);
+        let mut cam = earth_engine::OrbitCamera::beijing_overview();
+        let lon0 = cam.center.longitude;
+        cam.pan(dlon, dlat);
+        assert!(
+            (cam.center.longitude - lon0).abs() > 0.5,
+            "拖动 200 像素应明显改变视线中心，而不是只改 heading"
+        );
     }
 }

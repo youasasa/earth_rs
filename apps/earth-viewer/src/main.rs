@@ -50,7 +50,16 @@ fn dispatch() -> Result<(), Box<dyn std::error::Error>> {
         Some("render") => {
             let w = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(1280);
             let h = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(720);
-            render_to_file(w, h)?;
+            // 可选的第 3、4 个参数：视线中心经纬度（度）。
+            // 用于验证「旋转地球」是否真的看到不同大陆，而不必开窗口拖拽。
+            let view = match (args.get(3), args.get(4)) {
+                (Some(lon), Some(lat)) => match (lon.parse::<f64>(), lat.parse::<f64>()) {
+                    (Ok(lon), Ok(lat)) => Some((lon, lat)),
+                    _ => None,
+                },
+                _ => None,
+            };
+            render_to_file(w, h, view)?;
         }
         Some("window") => run_window_mode()?,
         Some("help") | Some("--help") | Some("-h") => print_usage(),
@@ -68,7 +77,9 @@ fn print_usage() {
     println!();
     println!("用法：");
     println!("  cargo run -p earth-viewer                       自检（常量、坐标、装配链路）");
-    println!("  cargo run -p earth-viewer -- render [W] [H]     离屏渲染 → earth_render.ppm");
+    println!(
+        "  cargo run -p earth-viewer -- render [W] [H] [lon] [lat]   离屏渲染 → earth_render.ppm"
+    );
     println!("  cargo run -p earth-viewer -- window              原生窗口（拖拽/滚轮/Esc）");
     println!("  cargo run -p earth-viewer -- help                 本帮助");
     println!();
@@ -224,11 +235,19 @@ fn self_check() {
 }
 
 /// 离屏渲染一帧并写出 PPM。走与窗口模式完全相同的 Engine → RenderSession 链路。
-fn render_to_file(width: u32, height: u32) -> Result<(), Box<dyn std::error::Error>> {
+fn render_to_file(
+    width: u32,
+    height: u32,
+    view: Option<(f64, f64)>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let config = EngineConfig::desktop().with_segments(sphere::SphereSegments::new(96, 48)?)?;
     println!("离屏渲染 {width}×{height}");
     let config = with_imagery(config);
     let mut engine = Engine::new(config)?;
+    if let Some((lon, lat)) = view {
+        engine.camera_mut().set_center_degrees(lon, lat)?;
+        println!("  视角中心：{lon:.2}°, {lat:.2}°");
+    }
     let mut session = RenderSession::new(engine.config(), width, height)?;
 
     for line in session.ctx().capabilities().summary().lines() {
@@ -264,7 +283,8 @@ fn run_window_mode() -> Result<(), Box<dyn std::error::Error>> {
         .into());
     }
     println!("启动原生窗口：{}", WindowConfig::desktop().title);
-    println!("  左键拖拽 = 旋转地球，滚轮 = 缩放，Esc = 退出");
+    println!("  左键拖拽 = 旋转地球（改变视线中心，看到不同大陆）");
+    println!("  右键拖拽 = 调整方位 / 俯仰，滚轮 = 缩放，Esc = 退出");
     let engine_config = with_imagery(EngineConfig::desktop());
     earth_platform::run_window(WindowConfig::desktop(), engine_config)?;
     Ok(())

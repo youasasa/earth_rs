@@ -74,7 +74,7 @@ pub mod session;
 pub use config::EngineConfig;
 pub use engine::Engine;
 pub use frame::{FrameState, FrameStats};
-pub use orbit::{MAX_PITCH, MIN_PITCH, OrbitCamera};
+pub use orbit::{MAX_PAN_LATITUDE, MAX_PITCH, MIN_PITCH, OrbitCamera};
 pub use session::RenderSession;
 
 use earth_formats::FormatError;
