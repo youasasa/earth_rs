@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "earth_rs 入口程序：当前为地基自检，后续替换为 wgpu 渲染循环"
+description = "earth_rs 入口程序：自检、离屏出图、原生交互窗口"
 
 [[bin]]
 name = "earth-viewer"
@@ -14,9 +14,10 @@ path = "src/main.rs"
 earth-core.workspace = true
 earth-math.workspace = true
 earth-formats.workspace = true
+earth-streaming.workspace = true
 earth-renderer.workspace = true
-glam.workspace = true
-log.workspace = true
+earth-engine.workspace = true
+earth-platform.workspace = true
 
 [lints]
 workspace = true

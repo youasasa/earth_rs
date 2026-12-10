@@ -1,0 +1,280 @@
+//! 原生桌面窗口后端（Windows / Linux / macOS）。
+//!
+//! # 为什么可以完全不用 unsafe
+//!
+//! wgpu 的 `Instance::create_surface` 接受 `impl Into<SurfaceTarget<'w>>`，
+//! 而 `Arc<winit::window::Window>` 同时实现了
+//! `HasWindowHandle + HasDisplayHandle`。wgpu 会把这个 `Arc` 存进
+//! `Surface::_handle_source`，于是得到 `Surface<'static>` ——
+//! **Surface 自己持有窗口的所有权**，生命周期由所有权关系表达。
+//!
+//! 这就是 `earth-core` 文档里承诺的方案：不用 `create_surface_unsafe`
+//! 造 `Surface<'static>`，代价是 `RenderContext` 不能做成全局单例。
+//! 这里正好满足：`RenderSession` 与 `Arc<Window>` 一起被 `WindowApp` 持有。
+//!
+//! # 已知边界
+//!
+//! `RenderContext` 用 `InstanceDescriptor::new_without_display_handle()` 创建
+//! Instance。在 Windows / macOS / X11 上可以正常创建 Surface；
+//! **Wayland 需要 display handle**，该路径尚未接入，会在
+//! `create_surface` 处返回明确错误而不是崩溃。
+//!
+//! # 重绘策略
+//!
+//! 采用「按需重绘」：只在初始化、resize、拖拽、滚轮后请求一次 redraw，
+//! 其余时间事件循环处于 Wait 状态，静态画面不占 CPU。
+//! 未来接入动画 / 瓦片加载时，需要在数据就绪回调里补一次 `request_redraw`。
+
+use std::sync::Arc;
+
+use earth_engine::{Engine, EngineConfig, RenderSession};
+use winit::application::ApplicationHandler;
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, EventLoop};
+use winit::keyboard::{Key, NamedKey};
+use winit::window::{Window, WindowId};
+
+use crate::{
+    PlatformError, WindowConfig,
+    surface::{SurfaceInfo, SurfaceOptions, configure_surface},
+    window::{drag_to_rotation, scroll_to_zoom_factor},
+};
+
+/// 启动原生窗口应用，阻塞直到窗口关闭。
+pub fn run_window(config: WindowConfig, engine_config: EngineConfig) -> Result<(), PlatformError> {
+    config
+        .validate()
+        .map_err(PlatformError::InvalidWindowConfig)?;
+
+    let event_loop = EventLoop::new().map_err(|e| PlatformError::EventLoop(e.to_string()))?;
+    let engine = Engine::new(engine_config)?;
+    let session = RenderSession::new(engine.config(), config.width, config.height)?;
+    let mut app = WindowApp::new(config, engine, session);
+    event_loop
+        .run_app(&mut app)
+        .map_err(|e| PlatformError::EventLoop(e.to_string()))
+}
+
+/// winit 事件循环适配器。
+struct WindowApp {
+    config: WindowConfig,
+    engine: Engine,
+    session: RenderSession,
+    window: Option<Arc<Window>>,
+    surface: Option<wgpu::Surface<'static>>,
+    surface_info: Option<SurfaceInfo>,
+    cursor: Option<(f64, f64)>,
+    dragging: bool,
+    pending_resize: Option<(u32, u32)>,
+    frames: u64,
+}
+
+impl WindowApp {
+    fn new(config: WindowConfig, engine: Engine, session: RenderSession) -> Self {
+        Self {
+            config,
+            engine,
+            session,
+            window: None,
+            surface: None,
+            surface_info: None,
+            cursor: None,
+            dragging: false,
+            pending_resize: None,
+            frames: 0,
+        }
+    }
+
+    /// 首次 `resumed` 时创建窗口与 Surface。
+    fn initialize(&mut self, event_loop: &ActiveEventLoop) -> Result<(), PlatformError> {
+        let attrs = Window::default_attributes()
+            .with_title(self.config.title.clone())
+            .with_inner_size(winit::dpi::LogicalSize::new(
+                self.config.width,
+                self.config.height,
+            ))
+            .with_resizable(self.config.resizable);
+        let window = Arc::new(
+            event_loop
+                .create_window(attrs)
+                .map_err(|e| PlatformError::WindowCreation(e.to_string()))?,
+        );
+
+        // Arc<Window> → SurfaceTarget<'static>：wgpu 会持有这个 Arc。
+        let surface: wgpu::Surface<'static> =
+            self.session.ctx().create_surface(Arc::clone(&window))?;
+        let info = configure_surface(
+            self.session.ctx(),
+            &surface,
+            self.config.width,
+            self.config.height,
+            SurfaceOptions::from_window(&self.config),
+        )?;
+        self.session.upload(&self.engine)?;
+
+        self.window = Some(window);
+        self.surface = Some(surface);
+        self.surface_info = Some(info);
+        self.request_redraw();
+        Ok(())
+    }
+
+    fn request_redraw(&self) {
+        if let Some(w) = &self.window {
+            w.request_redraw();
+        }
+    }
+
+    /// 绘制一帧。返回 `Ok` 但什么都没画是允许的（窗口最小化、被遮挡）。
+    fn draw(&mut self) -> Result<(), PlatformError> {
+        let options = SurfaceOptions::from_window(&self.config);
+        let (width, height) = self
+            .surface_info
+            .map(|i| (i.width, i.height))
+            .unwrap_or((self.config.width, self.config.height));
+
+        let Some(surface) = self.surface.as_ref() else {
+            return Ok(());
+        };
+
+        if let Some((w, h)) = self.pending_resize.take() {
+            if w == 0 || h == 0 {
+                // 最小化：不重建 Surface，等恢复时再处理
+                return Ok(());
+            }
+            self.session.resize(w, h)?;
+            let info = configure_surface(self.session.ctx(), surface, w, h, options)?;
+            self.surface_info = Some(info);
+        }
+
+        let frame = self.engine.update(width, height)?;
+
+        let texture = match surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(t)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
+            wgpu::CurrentSurfaceTexture::Outdated => {
+                // Surface 配置过期，重新配置后下一帧再画
+                let info = configure_surface(self.session.ctx(), surface, width, height, options)?;
+                self.surface_info = Some(info);
+                self.request_redraw();
+                return Ok(());
+            }
+            wgpu::CurrentSurfaceTexture::Lost => return Err(PlatformError::SurfaceLost),
+            _ => return Ok(()), // Timeout / Occluded / Validation：跳过这一帧
+        };
+
+        let view = texture
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        self.session.render_to_view(&frame, &view)?;
+        self.session.ctx().queue().present(texture);
+        self.frames += 1;
+        log::trace!("已呈现第 {} 帧（{}×{}）", self.frames, width, height);
+        Ok(())
+    }
+}
+
+impl ApplicationHandler for WindowApp {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+        if let Err(e) = self.initialize(event_loop) {
+            log::error!("窗口初始化失败：{e}");
+            event_loop.exit();
+        }
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        _window_id: WindowId,
+        event: WindowEvent,
+    ) {
+        match event {
+            WindowEvent::Resized(size) => {
+                self.pending_resize = Some((size.width, size.height));
+                self.request_redraw();
+            }
+            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::RedrawRequested => {
+                if let Err(e) = self.draw() {
+                    log::error!("绘制失败：{e}");
+                    event_loop.exit();
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                let current = (position.x, position.y);
+                if self.dragging
+                    && let Some(prev) = self.cursor
+                {
+                    let (dh, dp) = drag_to_rotation(current.0 - prev.0, current.1 - prev.1);
+                    self.engine.camera_mut().rotate(dh, dp);
+                    self.request_redraw();
+                }
+                self.cursor = Some(current);
+            }
+            WindowEvent::MouseInput {
+                state,
+                button: MouseButton::Left,
+                ..
+            } => {
+                self.dragging = state == ElementState::Pressed;
+                if !self.dragging {
+                    self.cursor = None;
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let ticks = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => f64::from(y),
+                    MouseScrollDelta::PixelDelta(p) => p.y / 100.0,
+                };
+                self.engine.camera_mut().zoom(scroll_to_zoom_factor(ticks));
+                self.request_redraw();
+            }
+            WindowEvent::KeyboardInput { event, .. }
+                if event.state == ElementState::Pressed
+                    && event.logical_key == Key::Named(NamedKey::Escape) =>
+            {
+                event_loop.exit();
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 窗口配置在启动前被校验() {
+        let bad = WindowConfig {
+            width: 0,
+            ..WindowConfig::desktop()
+        };
+        // 不真正开窗口：只验证配置校验在 EventLoop 创建之前生效
+        assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn 拖拽与滚轮换算可用于相机() {
+        let (dh, dp) = drag_to_rotation(20.0, 10.0);
+        let mut cam = earth_engine::OrbitCamera::beijing_overview();
+        let before = (cam.heading, cam.pitch);
+        cam.rotate(dh, dp);
+        assert_ne!((cam.heading, cam.pitch), before);
+        let r0 = cam.range;
+        cam.zoom(scroll_to_zoom_factor(1.0));
+        assert!(cam.range < r0);
+    }
+
+    #[test]
+    fn 错误类型可区分() {
+        assert!(matches!(
+            PlatformError::SurfaceLost,
+            PlatformError::SurfaceLost
+        ));
+        assert!(!PlatformError::SurfaceLost.to_string().is_empty());
+    }
+}

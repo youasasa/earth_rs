@@ -7,6 +7,18 @@ license.workspace = true
 description = "平台适配：窗口、Surface、网络、任务执行器（原生 / WASM / Android）"
 
 [dependencies]
+log.workspace = true
+thiserror.workspace = true
+wgpu.workspace = true
+
+earth-core.workspace = true
+earth-renderer.workspace = true
+earth-engine.workspace = true
+
+# winit 只在原生目标引入：Web 后端需要 wasm-bindgen 胶水与前端页面，
+# 属于独立交付；这里用 cfg 让 wasm32 的类型检查不新增平台依赖。
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+winit.workspace = true
 
 [lints]
 workspace = true

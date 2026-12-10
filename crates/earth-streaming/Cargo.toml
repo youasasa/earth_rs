@@ -7,6 +7,9 @@ license.workspace = true
 description = "资源调度：请求队列、优先级、预算、取消、缓存"
 
 [dependencies]
+earth-core.workspace = true
+thiserror.workspace = true
+log.workspace = true
 
 [lints]
 workspace = true

@@ -1,0 +1,127 @@
+//! 一帧的不可变输出。
+//!
+//! # 为什么 `FrameState` 是「快照」而不是「可变上下文」
+//!
+//! 引擎每帧产出一个 [`FrameState`]，之后渲染循环只读它。
+//! 这样同一帧可以被离屏渲染、窗口渲染、拾取 pass 同时消费，
+//! 不会出现「谁先改了相机，后一个看到的是新值」这类时序 bug。
+//!
+//! 更重要的是：它让 engine 与窗口解耦。`earth-platform` 只要拿到
+//! `FrameState` 就能画，`engine` 完全不需要知道 Surface 的存在。
+
+use earth_math::camera::Camera;
+use earth_math::relative::RelativeTransform;
+use earth_renderer::CommandGraph;
+
+/// 一帧的统计。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FrameStats {
+    /// 可见模型数。
+    pub visible_models: usize,
+    /// 遍历过的节点数。
+    pub visited_nodes: usize,
+    /// 被剔除的节点数。
+    pub culled_nodes: usize,
+    /// LOD 跳过的节点数。
+    pub lod_skipped: usize,
+    /// 最终绘制命令数。
+    pub draw_commands: usize,
+    /// 本帧派发的流式请求数。
+    pub dispatched_requests: usize,
+}
+
+impl FrameStats {
+    /// 剔除比例 `[0, 1]`。
+    pub fn cull_ratio(&self) -> f64 {
+        if self.visited_nodes == 0 {
+            return 0.0;
+        }
+        self.culled_nodes as f64 / self.visited_nodes as f64
+    }
+}
+
+/// 一帧的完整输出。
+#[derive(Debug)]
+pub struct FrameState {
+    /// 帧号（从 1 开始）。
+    pub frame: u64,
+    /// 视口宽高（像素）。
+    pub viewport: (u32, u32),
+    /// 本帧相机（f64 ECEF）。
+    pub camera: Camera,
+    /// Reverse-Z 投影矩阵（f32，可直接上传 GPU）。**只含 P，不含 V**。
+    pub projection: [[f32; 4]; 4],
+    /// 相机相对变换（世界 → 眼空间），GPU 用它做 `R·A·p + R·(O−C)`。
+    pub relative: RelativeTransform,
+    /// 已排序的命令图。
+    pub commands: CommandGraph,
+    /// 统计。
+    pub stats: FrameStats,
+}
+
+impl FrameState {
+    /// 是否没有任何绘制命令。
+    pub fn is_empty(&self) -> bool {
+        self.commands.is_empty()
+    }
+
+    /// 绘制命令总数。
+    pub fn draw_command_count(&self) -> usize {
+        self.commands.len()
+    }
+
+    /// 可读摘要，用于自检输出与性能面板。
+    pub fn summary(&self) -> String {
+        format!(
+            "帧 {} | {}×{} | 可见 {} / 遍历 {} / 剔除 {} | 命令 {} | 派发请求 {}",
+            self.frame,
+            self.viewport.0,
+            self.viewport.1,
+            self.stats.visible_models,
+            self.stats.visited_nodes,
+            self.stats.culled_nodes,
+            self.draw_command_count(),
+            self.stats.dispatched_requests
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 剔除比例在空帧为零() {
+        assert_eq!(FrameStats::default().cull_ratio(), 0.0);
+        let s = FrameStats {
+            visited_nodes: 10,
+            culled_nodes: 7,
+            ..Default::default()
+        };
+        assert!((s.cull_ratio() - 0.7).abs() < 1e-12);
+    }
+
+    #[test]
+    fn 空帧判定与摘要() {
+        let state = FrameState {
+            frame: 1,
+            viewport: (800, 600),
+            camera: earth_math::camera::Camera::look_at(
+                glam::DVec3::new(0.0, 0.0, 2.0e7),
+                glam::DVec3::ZERO,
+                glam::DVec3::Y,
+                1.0,
+                800,
+                600,
+            )
+            .unwrap(),
+            projection: [[0.0; 4]; 4],
+            relative: RelativeTransform::IDENTITY,
+            commands: CommandGraph::new(),
+            stats: FrameStats::default(),
+        };
+        assert!(state.is_empty());
+        assert_eq!(state.draw_command_count(), 0);
+        assert!(state.summary().contains("800×600"));
+    }
+}

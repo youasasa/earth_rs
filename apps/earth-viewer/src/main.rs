@@ -1,54 +1,76 @@
 //! earth-viewer：earth_rs 的入口程序。
 //!
-//! # 三种模式
+//! # 四种模式
 //!
 //! ```bash
-//! cargo run -p earth-viewer              # 自检：打印常量、坐标往返、GPU 能力
-//! cargo run -p earth-viewer -- render    # 离屏渲染一帧，输出 PPM 图片
-//! cargo run -p earth-viewer -- render 1920 1080   # 指定分辨率
+//! cargo run -p earth-viewer                       # 自检（无 GPU 也能跑）
+//! cargo run -p earth-viewer -- render            # 离屏渲染一帧 → earth_render.ppm
+//! cargo run -p earth-viewer -- render 1920 1080  # 指定分辨率
+//! cargo run -p earth-viewer -- window            # 原生窗口：拖拽 / 滚轮 / Esc
+//! cargo run -p earth-viewer -- help              # 帮助
 //! ```
 //!
-//! # 为什么现在还没有窗口
+//! # 为什么三种渲染入口共用同一条链路
 //!
-//! 窗口需要 `winit` + Surface + 事件循环，那属于 `earth-platform` 的职责，
-//! 尚未实现。但**验证渲染正确性不需要窗口**——离屏渲染同样跑完整条
-//! 管线（着色器编译、顶点上传、深度测试、绘制），只是目标换成纹理。
-//!
-//! 先做离屏的好处是：出问题时能排除「窗口/swapchain」这个变量，
-//! 而且 CI 里也能跑（不需要显示器）。
+//! 离屏渲染与窗口渲染都走 [`Engine::update`] → [`FrameState`] →
+//! [`RenderSession`]。窗口只是把 Surface 的 `TextureView` 传进来，
+//! 深度、相机相对变换、命令图完全一致。
+//! 所以「离屏出图正确」就等价于「窗口出图正确」，
+//! CI 里能验证的东西和用户屏幕上看到的东西不会分化。
 //!
 //! # 为什么输出 PPM 而不是 PNG
 //!
-//! PPM（P6）是一个几十行的无损格式，任何看图软件都能打开，
-//! 且**零依赖**。加 `png` crate 会显著拉长编译时间，
-//! 而这里的目的只是「看一眼对不对」。正式截图功能会放到 platform 层。
+//! PPM（P6）是一个几十行的无损格式，零额外依赖。
+//! 加 `png` / `image` 会拉长编译时间，而这里的目的只是「看一眼对不对」。
 
 use std::path::PathBuf;
 
 use earth_core::compat::{CESIUM_BASELINE, CESIUM_BASELINE_COMMIT};
 use earth_core::conventions::{axes, ellipsoid, precision};
+use earth_engine::{Engine, EngineConfig, RenderSession};
 use earth_formats::sphere;
-use earth_math::camera::Camera;
 use earth_math::ellipsoid::{Cartographic, Ellipsoid};
-use earth_math::relative::RelativeTransform;
-use earth_renderer::globe::OffscreenTarget;
-use earth_renderer::{CapabilityTier, GlobeRenderer, RenderContext};
-use glam::{DMat4, DVec3};
+use earth_platform::{Platform, WindowConfig};
+use earth_renderer::{CapabilityTier, RenderContext};
+use earth_streaming::{TilingScheme, tile_at};
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Err(e) = dispatch() {
+        eprintln!("earth-viewer: {e}");
+        std::process::exit(1);
+    }
+}
 
+fn dispatch() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("render") => {
             let w = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(1280);
             let h = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(720);
-            render_to_file(w, h);
+            render_to_file(w, h)?;
         }
-        _ => self_check(),
+        Some("window") => run_window_mode()?,
+        Some("help") | Some("--help") | Some("-h") => print_usage(),
+        Some(other) => {
+            print_usage();
+            return Err(format!("未知命令：{other}").into());
+        }
+        None => self_check(),
     }
+    Ok(())
 }
 
-/// 自检模式。
+fn print_usage() {
+    println!("earth_rs — Rust + wgpu 三维地球引擎");
+    println!();
+    println!("用法：");
+    println!("  cargo run -p earth-viewer                       自检（常量、坐标、装配链路）");
+    println!("  cargo run -p earth-viewer -- render [W] [H]     离屏渲染 → earth_render.ppm");
+    println!("  cargo run -p earth-viewer -- window              原生窗口（拖拽/滚轮/Esc）");
+    println!("  cargo run -p earth-viewer -- help                 本帮助");
+}
+
+/// 自检模式：不需要 GPU，也不需要窗口。
 fn self_check() {
     println!("earth_rs — Rust + wgpu 三维地球引擎");
     println!("=====================================");
@@ -93,6 +115,20 @@ fn self_check() {
     println!("  往返误差 = {roundtrip:.3e}（应接近 0）");
     println!();
 
+    println!("瓦片坐标自检");
+    if let Ok(t) = tile_at(
+        TilingScheme::WebMercator,
+        origin.longitude,
+        origin.latitude,
+        3,
+    ) {
+        println!("  北京所在瓦片：{}", t.to_path());
+        if let Ok(xyz_y) = t.xyz_y() {
+            println!("  XYZ 服务行号（y=0 在北）：{xyz_y}");
+        }
+    }
+    println!();
+
     println!("网格生成");
     let seg = sphere::SphereSegments::default();
     match sphere::generate_ellipsoid(&e, seg) {
@@ -108,6 +144,29 @@ fn self_check() {
     }
     println!();
 
+    println!("引擎装配自检（纯 CPU，无需 GPU）");
+    match Engine::with_defaults() {
+        Ok(mut engine) => match engine.update(1280, 720) {
+            Ok(frame) => println!("  {}", frame.summary()),
+            Err(err) => println!("  失败：{err}"),
+        },
+        Err(err) => println!("  失败：{err}"),
+    }
+    println!();
+
+    println!("平台");
+    let platform = Platform::current();
+    println!(
+        "  当前：{} / 原生窗口：{}",
+        platform.kind().label(),
+        if platform.supports_native_window() {
+            "支持"
+        } else {
+            "不支持"
+        }
+    );
+    println!();
+
     println!("GPU 设备探测");
     match RenderContext::new_headless(CapabilityTier::Compute) {
         Ok(ctx) => {
@@ -117,144 +176,66 @@ fn self_check() {
         }
         Err(e) => {
             println!("  跳过：{e}");
-            println!("  （无可用 GPU 时这是正常的，数学层自检已通过）");
+            println!("  （无可用 GPU 时这是正常的，以上 CPU 自检已通过）");
         }
     }
     println!();
 
-    println!("状态：core / math / formats / renderer / scene 已就绪");
-    println!("     运行 `cargo run -p earth-viewer -- render` 出图");
+    println!("下一步：");
+    println!("  cargo run -p earth-viewer -- render     离屏出图");
+    println!("  cargo run -p earth-viewer -- window     打开交互窗口");
 }
 
-/// 离屏渲染一帧并写出 PPM。
-fn render_to_file(width: u32, height: u32) {
+/// 离屏渲染一帧并写出 PPM。走与窗口模式完全相同的 Engine → RenderSession 链路。
+fn render_to_file(width: u32, height: u32) -> Result<(), Box<dyn std::error::Error>> {
+    let config = EngineConfig::desktop().with_segments(sphere::SphereSegments::new(96, 48)?)?;
+    let mut engine = Engine::new(config)?;
+    let mut session = RenderSession::new(engine.config(), width, height)?;
+
     println!("离屏渲染 {width}×{height}");
-
-    let ctx = match RenderContext::new_headless(CapabilityTier::Basic) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("无法初始化 GPU：{e}");
-            std::process::exit(1);
-        }
-    };
-    {
-        let caps = ctx.capabilities();
-        println!("  设备：{} / {}", caps.backend, caps.device_name);
+    for line in session.ctx().capabilities().summary().lines() {
+        println!("  {line}");
     }
 
-    let mut renderer = match GlobeRenderer::new(&ctx, width, height) {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("渲染器创建失败：{e}");
-            std::process::exit(1);
-        }
-    };
+    session.upload(&engine)?;
+    let frame = engine.update(width, height)?;
+    println!("  {}", frame.summary());
 
-    // 生成地球网格
-    let e = Ellipsoid::WGS84;
-    let seg = sphere::SphereSegments::new(96, 48).expect("分段合法");
-    let mesh = match sphere::generate_ellipsoid(&e, seg) {
-        Ok(m) => m,
-        Err(err) => {
-            eprintln!("网格生成失败：{err}");
-            std::process::exit(1);
-        }
-    };
-    println!(
-        "  网格：{} 顶点，{} 三角形",
-        mesh.vertex_count(),
-        mesh.triangle_count()
-    );
+    let pixels = session.render_offscreen(&engine, &frame)?;
+    println!("  读回 {} 字节（BGRA8 sRGB）", pixels.len());
 
-    // 地球用略带土黄的颜色，接近真实地球的陆地质感
-    let color = [0.20, 0.45, 0.75, 1.0];
-    if let Err(e) = renderer.upload_mesh(&ctx, &mesh, color) {
-        eprintln!("上传失败：{e}");
-        std::process::exit(1);
-    }
-
-    // 相机：北京上空 15000 公里，看向地心
-    let eye_carto = Cartographic::from_degrees(116.39, 39.91, 1.5e7).expect("坐标合法");
-    let eye = e.to_cartesian(eye_carto);
-    let cam = match Camera::look_at(
-        eye,
-        DVec3::ZERO,
-        DVec3::Z,
-        60.0_f64.to_radians(),
-        width,
-        height,
-    ) {
-        Ok(c) => c,
-        Err(err) => {
-            eprintln!("相机构造失败：{err}");
-            std::process::exit(1);
-        }
-    };
-    println!("  相机：高度 {:.0} km，视场 60°", eye_carto.height / 1000.0);
-
-    renderer.set_camera(
-        &ctx,
-        cam.projection_matrix()
-            .expect("投影应可算")
-            .to_cols_array_2d(),
-    );
-
-    let rel = match RelativeTransform::compute(DMat4::IDENTITY, cam.eye, cam.camera_to_ecef) {
-        Ok(r) => r,
-        Err(err) => {
-            eprintln!("相对变换失败：{err}");
-            std::process::exit(1);
-        }
-    };
-    renderer.set_object(&ctx, &rel, color);
-
-    // 渲染
-    let target = OffscreenTarget::new(&ctx, width, height);
-    if let Err(e) = renderer.render(&ctx, &target.view) {
-        eprintln!("绘制失败：{e}");
-        std::process::exit(1);
-    }
-
-    let pixels = match target.read_back(&ctx) {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("读回失败：{e}");
-            std::process::exit(1);
-        }
-    };
-    println!("  读回 {} 字节", pixels.len());
-
-    // 写 PPM（P6）
     let out = PathBuf::from("earth_render.ppm");
-    if let Err(e) = write_ppm(&out, width, height, &pixels) {
-        eprintln!("写出失败：{e}");
-        std::process::exit(1);
-    }
+    write_ppm(&out, width, height, &pixels)?;
     println!("  已保存：{}", out.display());
     println!();
     println!("用任意看图软件打开即可。若无软件，可用：");
     println!(
         "  python -c \"from PIL import Image;Image.open('earth_render.ppm').save('earth.png')\""
     );
+    Ok(())
+}
+
+/// 打开原生交互窗口。
+fn run_window_mode() -> Result<(), Box<dyn std::error::Error>> {
+    let platform = Platform::current();
+    if !platform.supports_native_window() {
+        return Err(format!(
+            "当前平台 {} 不支持原生窗口（Web/Android 后端尚未接入）",
+            platform.kind().label()
+        )
+        .into());
+    }
+    println!("启动原生窗口：{}", WindowConfig::desktop().title);
+    println!("  左键拖拽 = 旋转地球，滚轮 = 缩放，Esc = 退出");
+    earth_platform::run_window(WindowConfig::desktop(), EngineConfig::desktop())?;
+    Ok(())
 }
 
 /// 写出 PPM（P6 二进制格式）。
 ///
-/// # 为什么自己写而不是用 crate
-///
-/// P6 的文件头只有三行：
-///
-/// ```text
-/// P6
-/// <宽> <高>
-/// 255
-/// <RGB 字节流>
-/// ```
-///
-/// 引入 `png` 或 `image` 会带来几十个传递依赖、显著拉长编译时间，
-/// 而这里只需要「把像素存下来看一眼」。正式截图（PNG）放到 platform 层。
-///
-/// 注意 wgpu 读回的是 **BGRA**，PPM 要 **RGB**，必须换序。
+/// 注意 wgpu 读回的是 **BGRA**（且经过 sRGB 编码），
+/// PPM 要 **RGB**，必须换序；`as_chunks::<4>()` 保证按像素遍历，
+/// 长度不足 4 的尾部会被忽略（正常情况不会出现）。
 fn write_ppm(path: &std::path::Path, width: u32, height: u32, bgra: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
 

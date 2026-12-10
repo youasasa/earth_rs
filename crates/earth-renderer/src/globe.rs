@@ -39,7 +39,13 @@ use crate::error::RenderError;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
 /// 颜色格式。sRGB 保证 Gamma 正确。
-const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8UnormSrgb;
+/// 渲染管线的颜色目标格式。
+///
+/// **公开**是因为 platform 层配置窗口 Surface 时必须用同一个格式：
+/// wgpu 的 `RenderPipeline` 与 color attachment 格式必须一致，
+/// 不一致会在第一次绘制时报错（或静默给出错误颜色）。
+/// 让两处引用同一个常量，而不是各自硬编码。
+pub const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8UnormSrgb;
 
 /// 相机 uniform。必须与 WGSL 的 `Camera` 结构一致。
 ///

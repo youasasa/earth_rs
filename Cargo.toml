@@ -50,7 +50,12 @@ bytemuck = { version = "1.25.2", features = ["derive"] }
 wgpu = "31.0.1"
 
 # --- 窗口与平台 ---
-winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
+# winit 在 Linux 上必须启用 x11 或 wayland，否则 build.rs 会直接
+# `compile_error!("Please select a feature to build for unix")`。
+# 只开 rwh_06 在本机 Windows 能编译，但 CI 的 ubuntu job 会失败。
+# x11 feature 在非 free_unix 目标（Windows / macOS / wasm）上会被
+# winit 的 build.rs 自动忽略，不会引入 X11 依赖或改变原生后端。
+winit = { version = "0.30.13", default-features = false, features = ["rwh_06", "x11"] }
 pollster = "0.4"
 
 # --- 序列化 ---

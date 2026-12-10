@@ -7,6 +7,17 @@ license.workspace = true
 description = "引擎装配：地球、地形、影像、图层，对外稳定 API"
 
 [dependencies]
+glam.workspace = true
+thiserror.workspace = true
+log.workspace = true
+wgpu.workspace = true
+
+earth-core.workspace = true
+earth-math.workspace = true
+earth-formats.workspace = true
+earth-scene.workspace = true
+earth-renderer.workspace = true
+earth-streaming.workspace = true
 
 [lints]
 workspace = true

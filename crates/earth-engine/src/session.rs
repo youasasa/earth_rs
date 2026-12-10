@@ -1,0 +1,187 @@
+//! GPU 会话：把 [`Engine`] 的一帧真正画出来。
+//!
+//! # 与 Engine 的职责分界
+//!
+//! - [`Engine`]：纯 CPU，产出 [`FrameState`]，可无显卡测试。
+//! - [`RenderSession`]：持有 `RenderContext` 与 `GlobeRenderer`，负责设备、
+//!   管线、缓冲与绘制目标。
+//!
+//! 窗口 Surface 由 `earth-platform` 创建，本会话只接受一个
+//! `&wgpu::TextureView`——它不知道窗口、swapchain、事件循环的存在。
+//! 离屏渲染（CI / 截图）与窗口渲染（交互）因此走的是**同一条路径**，
+//! 不会出现「离屏是对的、窗口里是黑的」这类分化。
+//!
+//! # 生命周期与安全性
+//!
+//! 本 crate 继承 `unsafe_code = "deny"`。这里刻意不使用
+//! `create_surface_unsafe`：窗口侧用 `Arc<Window>` 交给
+//! `Instance::create_surface`，wgpu 的 `Surface` 会**持有**这个 `Arc`，
+//! 从而得到 `'static` 生命周期，全程无需 unsafe。
+
+use earth_renderer::{GlobeRenderer, OffscreenTarget, RenderContext};
+
+use crate::{Engine, EngineConfig, EngineError, FrameState};
+
+/// 一个已绑定 GPU 设备的渲染会话。
+pub struct RenderSession {
+    ctx: RenderContext,
+    renderer: GlobeRenderer,
+    size: (u32, u32),
+    base_color: [f32; 4],
+}
+
+impl RenderSession {
+    /// 创建设备与渲染器。
+    ///
+    /// 使用离屏上下文（`new_headless`）：它同样完成 Instance / Adapter /
+    /// Device / Queue 的完整初始化，只是没有 Surface。窗口模式下仍由
+    /// platform 层把 Surface 的 `TextureView` 传给 [`RenderSession::render_to_view`]。
+    pub fn new(config: &EngineConfig, width: u32, height: u32) -> Result<Self, EngineError> {
+        if width == 0 || height == 0 {
+            return Err(EngineError::ZeroViewport(width, height));
+        }
+        let ctx = RenderContext::new_headless(config.capability_tier)?;
+        let renderer = GlobeRenderer::new(&ctx, width, height)?;
+        Ok(Self {
+            ctx,
+            renderer,
+            size: (width, height),
+            base_color: config.base_color,
+        })
+    }
+
+    /// 上传引擎生成的地球网格。装配后调用一次即可。
+    pub fn upload(&mut self, engine: &Engine) -> Result<(), EngineError> {
+        self.renderer
+            .upload_mesh(&self.ctx, engine.mesh(), self.base_color)?;
+        Ok(())
+    }
+
+    /// 把一帧的相机与相对变换上传到 uniform。
+    ///
+    /// 注意 `set_camera` **只传投影矩阵 P**；视图旋转在
+    /// `FrameState.relative.linear` 里。把 `P·V` 传进来会让平移被旋转两次，
+    /// 几何直接飞出视野而没有任何报错。
+    pub fn prepare(&self, frame: &FrameState) {
+        self.renderer.set_camera(&self.ctx, frame.projection);
+        self.renderer
+            .set_object(&self.ctx, &frame.relative, self.base_color);
+    }
+
+    /// 绘制到任意目标（窗口 Surface 或离屏纹理）。
+    pub fn render_to_view(
+        &self,
+        frame: &FrameState,
+        view: &wgpu::TextureView,
+    ) -> Result<(), EngineError> {
+        self.prepare(frame);
+        self.renderer.render(&self.ctx, view)?;
+        Ok(())
+    }
+
+    /// 离屏渲染一帧并读回 BGRA8 像素。
+    ///
+    /// 读回格式是 **BGRA**（不是 RGBA）；写 PNG / PPM 时必须换序。
+    /// 这个坑在 `earth-viewer` 里踩过一次，测试用「与清屏色距离」判定，
+    /// 不依赖通道顺序假设。
+    pub fn render_offscreen(
+        &self,
+        engine: &Engine,
+        frame: &FrameState,
+    ) -> Result<Vec<u8>, EngineError> {
+        debug_assert!(engine.mesh().triangle_count() > 0, "上传的网格不能为空");
+        let (w, h) = frame.viewport;
+        let target = OffscreenTarget::new(&self.ctx, w, h);
+        self.prepare(frame);
+        self.renderer.render(&self.ctx, &target.view)?;
+        let pixels = target.read_back(&self.ctx)?;
+        Ok(pixels)
+    }
+
+    /// 视口尺寸变化（窗口 resize 时调用）。
+    pub fn resize(&mut self, width: u32, height: u32) -> Result<(), EngineError> {
+        if width == 0 || height == 0 {
+            return Err(EngineError::ZeroViewport(width, height));
+        }
+        self.renderer.resize(&self.ctx, width, height);
+        self.size = (width, height);
+        Ok(())
+    }
+
+    /// 当前尺寸。
+    pub fn size(&self) -> (u32, u32) {
+        self.size
+    }
+
+    /// 渲染上下文（供 platform 层创建 Surface 与查询能力）。
+    pub fn ctx(&self) -> &RenderContext {
+        &self.ctx
+    }
+
+    /// 渲染器（只读）。
+    pub fn renderer(&self) -> &GlobeRenderer {
+        &self.renderer
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 无 GPU 的环境（CI）返回 None，测试跳过而不是失败。
+    fn try_session() -> Option<RenderSession> {
+        RenderSession::new(&EngineConfig::desktop(), 320, 240).ok()
+    }
+
+    #[test]
+    fn 零尺寸被拒绝() {
+        assert!(matches!(
+            RenderSession::new(&EngineConfig::desktop(), 0, 100),
+            Err(EngineError::ZeroViewport(0, 100))
+        ));
+    }
+
+    #[test]
+    fn 端到端装配能出图() {
+        let Some(mut session) = try_session() else {
+            println!("跳过：无可用 GPU");
+            return;
+        };
+        let mut engine = Engine::with_defaults().unwrap();
+        session.upload(&engine).unwrap();
+        let frame = engine.update(320, 240).unwrap();
+        assert!(!frame.is_empty());
+
+        let pixels = session.render_offscreen(&engine, &frame).unwrap();
+        assert_eq!(pixels.len(), 320 * 240 * 4);
+        // 读回是 BGRA8 + sRGB 编码：清屏色 (0.02, 0.03, 0.06) 对应
+        // 约 (B=69, G=48, R=39)。判据用「与清屏色的距离」，
+        // 不依赖通道顺序假设，也不会被 sRGB 转换干扰。
+        let mut non_bg = 0usize;
+        for px in pixels.as_chunks::<4>().0 {
+            let dist = ((f64::from(px[0]) - 69.0).powi(2)
+                + (f64::from(px[1]) - 48.0).powi(2)
+                + (f64::from(px[2]) - 39.0).powi(2))
+            .sqrt();
+            if dist > 6.0 {
+                non_bg += 1;
+            }
+        }
+        assert!(non_bg > 1000, "画面几乎全是背景色，实际非背景像素 {non_bg}");
+    }
+
+    #[test]
+    fn resize后可继续出图() {
+        let Some(mut session) = try_session() else {
+            println!("跳过：无可用 GPU");
+            return;
+        };
+        let mut engine = Engine::with_defaults().unwrap();
+        session.upload(&engine).unwrap();
+        session.resize(400, 300).unwrap();
+        assert_eq!(session.size(), (400, 300));
+        let frame = engine.update(400, 300).unwrap();
+        let pixels = session.render_offscreen(&engine, &frame).unwrap();
+        assert_eq!(pixels.len(), 400 * 300 * 4);
+    }
+}
