@@ -27,11 +27,11 @@
 
 use glam::{DMat3, DVec3, Mat4};
 
-use earth_core::conventions::{axes, ellipsoid as wgs84};
+use earth_core::conventions::ellipsoid as wgs84;
 
+use crate::MathError;
 use crate::bounds::BoundingSphere;
 use crate::ellipsoid::Cartographic;
-use crate::MathError;
 
 /// 投影方式。
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -234,13 +234,17 @@ impl Camera {
                 near,
                 far,
             } => {
-                if !(vertical_fov > 0.0 && vertical_fov < std::f64::consts::PI) {
+                // 显式正向判定，NaN 会自然被拒（理由同正交分支）
+                if vertical_fov.is_nan()
+                    || vertical_fov <= 0.0
+                    || vertical_fov >= std::f64::consts::PI
+                {
                     return Err(MathError::OutOfDomain {
                         what: "vertical_fov",
                         value: vertical_fov,
                     });
                 }
-                if !(near > 0.0 && far > near) {
+                if near.is_nan() || far.is_nan() || near <= 0.0 || far <= near {
                     return Err(MathError::OutOfDomain {
                         what: "near/far",
                         value: near,
@@ -293,13 +297,17 @@ impl Camera {
                 near,
                 far,
             } => {
-                if !(half_height > 0.0) {
+                // 注意：不能写 `!(half_height > 0.0)` —— 当 half_height 为 NaN 时，
+                // `NaN > 0.0` 是 false，取反后变成 true，于是 NaN 被当成合法值放行，
+                // 最终整个投影矩阵变成 NaN，画面全黑且无从排查。
+                // 这里用显式的正向比较，NaN 会自然落到 else 分支被拒绝。
+                if half_height.is_nan() || half_height <= 0.0 || !half_height.is_finite() {
                     return Err(MathError::OutOfDomain {
                         what: "half_height",
                         value: half_height,
                     });
                 }
-                if !(far > near) {
+                if far.is_nan() || near.is_nan() || far.is_infinite() || near < 0.0 || far <= near {
                     return Err(MathError::OutOfDomain {
                         what: "near/far",
                         value: near,
@@ -412,11 +420,7 @@ impl Camera {
                 let tan_half = (vertical_fov * 0.5).tan();
                 let aspect = w / h;
                 // 眼空间方向（前方为 -Z）
-                let dir_eye = DVec3::new(
-                    ndc_x * tan_half * aspect,
-                    ndc_y * tan_half,
-                    -1.0,
-                );
+                let dir_eye = DVec3::new(ndc_x * tan_half * aspect, ndc_y * tan_half, -1.0);
                 let dir = (self.camera_to_ecef * dir_eye).normalize();
                 Some((self.eye, dir))
             }
@@ -424,8 +428,8 @@ impl Camera {
                 let aspect = w / h;
                 let half_width = half_height * aspect;
                 // 正交：原点在近平面上偏移
-                let offset = self.camera_to_ecef
-                    * DVec3::new(ndc_x * half_width, ndc_y * half_height, 0.0);
+                let offset =
+                    self.camera_to_ecef * DVec3::new(ndc_x * half_width, ndc_y * half_height, 0.0);
                 let origin = self.eye + offset;
                 Some((origin, self.forward()))
             }
@@ -433,7 +437,10 @@ impl Camera {
     }
 
     /// 相机当前位置对应的地理坐标（若在地心附近则 `None`）。
-    pub fn position_cartographic(&self, ellipsoid: &crate::ellipsoid::Ellipsoid) -> Option<Cartographic> {
+    pub fn position_cartographic(
+        &self,
+        ellipsoid: &crate::ellipsoid::Ellipsoid,
+    ) -> Option<Cartographic> {
         ellipsoid.from_cartesian(self.eye)
     }
 
@@ -476,11 +483,8 @@ pub fn camera_inside_ellipsoid(eye: DVec3) -> bool {
     v.length_squared() < 1.0
 }
 
-/// 断言 Reverse-Z 的约定与实际矩阵一致（调试用）。
-pub fn assert_reverse_z_convention() {
-    debug_assert!(axes::DEPTH_REVERSE_Z);
-    debug_assert_eq!(axes::DEPTH_CLEAR_VALUE, 0.0);
-}
+// Reverse-Z 的三项约定（深度方向、清屏值、比较函数）必须是成对的。
+// 校验放在 earth-core 的 const 断言里，编译期就会失败，无需运行时函数。
 
 #[cfg(test)]
 mod tests {
@@ -544,10 +548,7 @@ mod tests {
         // 远平面点 → 应 ≈ 0.0
         let clip_far = p * glam::Vec4::new(0.0, 0.0, -far as f32, 1.0);
         let ndc_far = clip_far.z / clip_far.w;
-        assert!(
-            ndc_far.abs() < 1e-3,
-            "远平面应映射到 0.0，实际 {ndc_far}"
-        );
+        assert!(ndc_far.abs() < 1e-3, "远平面应映射到 0.0，实际 {ndc_far}");
     }
 
     #[test]
@@ -621,7 +622,10 @@ mod tests {
     fn 零视口返回错误() {
         let mut cam = test_camera();
         cam.viewport_width = 0;
-        assert!(matches!(cam.projection_matrix(), Err(MathError::ZeroViewport)));
+        assert!(matches!(
+            cam.projection_matrix(),
+            Err(MathError::ZeroViewport)
+        ));
     }
 
     #[test]
@@ -637,14 +641,18 @@ mod tests {
     fn 射线与椭球相交于地表() {
         let e = crate::ellipsoid::Ellipsoid::WGS84;
         let eye = DVec3::new(0.0, 0.0, e.semi_major + 5.0e5);
-        let cam = Camera::look_at(eye, DVec3::ZERO, DVec3::Y, 60.0_f64.to_radians(), 800, 600)
-            .unwrap();
+        let cam =
+            Camera::look_at(eye, DVec3::ZERO, DVec3::Y, 60.0_f64.to_radians(), 800, 600).unwrap();
         // 屏幕中心应打向地球
         let (o, d) = cam.pick_ray(400.0, 300.0).unwrap();
         let t = e.ray_intersection(o, d).expect("中心射线应命中地球");
         let hit = o + d * t;
         // 交点应在椭球面上（缩放到单位球后长度为 1）
-        let v = DVec3::new(hit.x / e.semi_major, hit.y / e.semi_major, hit.z / e.semi_minor);
+        let v = DVec3::new(
+            hit.x / e.semi_major,
+            hit.y / e.semi_major,
+            hit.z / e.semi_minor,
+        );
         assert!((v.length() - 1.0).abs() < 1e-6);
     }
 
@@ -700,7 +708,10 @@ mod tests {
     fn 相机穿地检测() {
         let e = crate::ellipsoid::Ellipsoid::WGS84;
         assert!(camera_inside_ellipsoid(DVec3::ZERO));
-        assert!(!camera_inside_ellipsoid(DVec3::new(e.semi_major * 2.0, 0.0, 0.0)));
+        assert!(!camera_inside_ellipsoid(DVec3::new(
+            e.semi_major * 2.0,
+            0.0,
+            0.0
+        )));
     }
 }
-

@@ -216,7 +216,7 @@ impl CullingVolume {
             let n = DVec3::new(p.x, p.y, p.z);
             let len = n.length();
             if len > 1e-12 {
-                *p = *p / len;
+                *p /= len;
             }
         }
 
@@ -279,7 +279,11 @@ impl CullingVolume {
 /// 结论：用**最大列长**作为主估计，并对检测到的剪切情形加 `√3` 修正。
 /// 这样均匀缩放下精确，极端剪切下仍是上界。
 pub fn scale_bound(m: DMat4) -> f64 {
-    let cols = [m.x_axis.truncate(), m.y_axis.truncate(), m.z_axis.truncate()];
+    let cols = [
+        m.x_axis.truncate(),
+        m.y_axis.truncate(),
+        m.z_axis.truncate(),
+    ];
     let len = |v: DVec3| v.length();
 
     let l1 = len(cols[0]);
@@ -293,7 +297,9 @@ pub fn scale_bound(m: DMat4) -> f64 {
 
     // 列两两之间的余弦绝对值；非零说明存在剪切
     let cos = |a: DVec3, b: DVec3| (a.dot(b) / (len(a) * len(b)).max(1e-12)).abs();
-    let shear = cos(cols[0], cols[1]).max(cos(cols[0], cols[2])).max(cos(cols[1], cols[2]));
+    let shear = cos(cols[0], cols[1])
+        .max(cos(cols[0], cols[2]))
+        .max(cos(cols[1], cols[2]));
 
     // 正交（仅旋转+缩放）时 lmax 精确；有剪切时逐步放松到 √3·lmax
     lmax * (1.0 + (3.0_f64.sqrt() - 1.0) * shear.min(1.0))
@@ -419,4 +425,3 @@ mod tests {
         assert!(bound <= 5.0 * 3.0_f64.sqrt() + 1e-9);
     }
 }
-

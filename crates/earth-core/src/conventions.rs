@@ -178,8 +178,8 @@ mod tests {
     fn 与cesium常量一致() {
         // 这些数字直接取自 CesiumJS 1.146 Ellipsoid.WGS84
         assert_eq!(ellipsoid::SEMI_MAJOR_AXIS, 6_378_137.0);
-        // CesiumJS: 6356752.3142451793
-        assert!((ellipsoid::SEMI_MINOR_AXIS - 6_356_752.314_245_179_3).abs() < 1e-9);
+        // CesiumJS 的 b = 6356752.3142451793；f64 无法表示全部末位，截到可表示精度
+        assert!((ellipsoid::SEMI_MINOR_AXIS - 6_356_752.314_245_179).abs() < 1e-9);
     }
 
     #[test]
@@ -189,14 +189,22 @@ mod tests {
         let next = f32::from_bits(v.to_bits() + 1);
         let ulp = next - v;
         assert!(ulp > 0.25 && ulp < 1.0, "实际 ULP = {ulp}");
-        assert!(precision::F32_ULP_AT_EARTH_RADIUS_METERS <= 1.0);
+
+        // 常量预算必须与实际测得的 ULP 同量级，不能虚报
+        const {
+            assert!(precision::F32_ULP_AT_EARTH_RADIUS_METERS <= 1.0);
+            assert!(precision::F32_ULP_AT_EARTH_RADIUS_METERS > 0.25);
+        }
     }
 
     #[test]
     fn 反z约定必须成对() {
-        // 开了 Reverse-Z 就必须用 0.0 清屏 + Greater 比较，三者不能拆
-        assert!(axes::DEPTH_REVERSE_Z);
-        assert_eq!(axes::DEPTH_CLEAR_VALUE, 0.0);
+        // 开了 Reverse-Z 就必须用 0.0 清屏 + Greater 比较，三者不能拆。
+        // 用 const 断言：如果将来有人改了其中一个而没改其余，编译就失败。
+        const {
+            assert!(axes::DEPTH_REVERSE_Z);
+            assert!(axes::DEPTH_CLEAR_VALUE == 0.0);
+        }
         assert_eq!(axes::DEPTH_COMPARE, "Greater");
     }
 }

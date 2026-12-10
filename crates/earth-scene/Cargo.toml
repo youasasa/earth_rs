@@ -7,9 +7,6 @@ license.workspace = true
 description = "场景树与 Visitor 体系：Cull / Update / Record，连接数据与渲染"
 
 [dependencies]
-bytemuck.workspace = true
-glam.workspace = true
-thiserror.workspace = true
-earth-core.workspace = true
-earth-math.workspace = true
-earth-renderer.workspace = true
+
+[lints]
+workspace = true

@@ -87,7 +87,9 @@ impl RelativeTransform {
         camera_to_ecef: DMat3,
     ) -> Result<Self, MathError> {
         if !crate::vec_is_finite(camera_ecef) {
-            return Err(MathError::NotFinite { what: "camera_ecef" });
+            return Err(MathError::NotFinite {
+                what: "camera_ecef",
+            });
         }
         for i in 0..4 {
             let c = local_to_ecef.col(i);
@@ -118,9 +120,21 @@ impl RelativeTransform {
 
         Ok(Self {
             linear: [
-                [linear.x_axis.x as f32, linear.x_axis.y as f32, linear.x_axis.z as f32],
-                [linear.y_axis.x as f32, linear.y_axis.y as f32, linear.y_axis.z as f32],
-                [linear.z_axis.x as f32, linear.z_axis.y as f32, linear.z_axis.z as f32],
+                [
+                    linear.x_axis.x as f32,
+                    linear.x_axis.y as f32,
+                    linear.x_axis.z as f32,
+                ],
+                [
+                    linear.y_axis.x as f32,
+                    linear.y_axis.y as f32,
+                    linear.y_axis.z as f32,
+                ],
+                [
+                    linear.z_axis.x as f32,
+                    linear.z_axis.y as f32,
+                    linear.z_axis.z as f32,
+                ],
             ],
             translation: [
                 translation.x as f32,
@@ -135,10 +149,8 @@ impl RelativeTransform {
         let [x, y, z] = self.linear;
         let t = self.translation;
         Mat4::from_cols_array(&[
-            x[0], x[1], x[2], 0.0,
-            y[0], y[1], y[2], 0.0,
-            z[0], z[1], z[2], 0.0,
-            t[0], t[1], t[2], 1.0,
+            x[0], x[1], x[2], 0.0, y[0], y[1], y[2], 0.0, z[0], z[1], z[2], 0.0, t[0], t[1], t[2],
+            1.0,
         ])
     }
 
@@ -219,11 +231,7 @@ mod tests {
 
     /// 对照基准：用**纯 f64** 走完整条链路得到的眼空间坐标。
     /// 这是“真值”，任何优化都不能偏离它。
-    fn ground_truth_eye_space(
-        local_point: DVec3,
-        local_to_ecef: DMat4,
-        cam: &Camera,
-    ) -> DVec3 {
+    fn ground_truth_eye_space(local_point: DVec3, local_to_ecef: DMat4, cam: &Camera) -> DVec3 {
         let world = local_to_ecef.transform_point3(local_point);
         cam.to_eye_space(world)
     }
@@ -266,11 +274,7 @@ mod tests {
             let local_f32 = Vec3::new(x as f32, y as f32, z as f32);
             let rel_eye = rel.transform_point(local_f32);
 
-            let truth = ground_truth_eye_space(
-                DVec3::new(x, y, z),
-                local_to_ecef,
-                &cam,
-            );
+            let truth = ground_truth_eye_space(DVec3::new(x, y, z), local_to_ecef, &cam);
 
             let err = (rel_eye.as_dvec3() - truth).length();
             max_err = max_err.max(err as f32);
@@ -288,14 +292,9 @@ mod tests {
         // 相机在北京，资产在 1000 公里外
         let e = Ellipsoid::WGS84;
         let cam_pos = Cartographic::from_degrees(116.39, 39.91, 2000.0).unwrap();
-        let cam = Camera::with_cesium_fov(
-            e.to_cartesian(cam_pos),
-            DVec3::ZERO,
-            DVec3::Z,
-            1280,
-            720,
-        )
-        .unwrap();
+        let cam =
+            Camera::with_cesium_fov(e.to_cartesian(cam_pos), DVec3::ZERO, DVec3::Z, 1280, 720)
+                .unwrap();
 
         let asset_origin = Cartographic::from_degrees(125.0, 45.0, 0.0).unwrap();
         let local_to_ecef = e.east_north_up(asset_origin);
@@ -303,7 +302,11 @@ mod tests {
         let rel = RelativeTransform::compute(local_to_ecef, cam.eye, cam.camera_to_ecef).unwrap();
 
         let mut max_err: f64 = 0.0;
-        for &(x, y, z) in &[(0.0, 0.0, 0.0), (500.0, 500.0, 0.0), (-500.0, -500.0, 300.0)] {
+        for &(x, y, z) in &[
+            (0.0, 0.0, 0.0),
+            (500.0, 500.0, 0.0),
+            (-500.0, -500.0, 300.0),
+        ] {
             let rel_eye = rel.transform_point(Vec3::new(x as f32, y as f32, z as f32));
             let truth = ground_truth_eye_space(DVec3::new(x, y, z), local_to_ecef, &cam);
             max_err = max_err.max((rel_eye.as_dvec3() - truth).length());
@@ -311,10 +314,7 @@ mod tests {
 
         // 距离 ~1e6 米时 f32 ULP ≈ 0.06 米，1000 公里外的资产
         // 这个误差在屏幕上远小于一个像素（屏幕像素对应几十米）
-        assert!(
-            max_err < 0.5,
-            "远距离资产误差 {max_err} 米，超过 0.5 米"
-        );
+        assert!(max_err < 0.5, "远距离资产误差 {max_err} 米，超过 0.5 米");
     }
 
     #[test]
@@ -337,7 +337,11 @@ mod tests {
         let local_to_ecef = e.east_north_up(asset_origin);
 
         // 资产顶点相对局部原点的真实偏移（米）
-        let offsets = [(0.0_f64, 0.0, 0.0), (50.0, 50.0, 100.0), (-50.0, -50.0, 0.0)];
+        let offsets = [
+            (0.0_f64, 0.0, 0.0),
+            (50.0, 50.0, 100.0),
+            (-50.0, -50.0, 0.0),
+        ];
 
         // --- 朴素做法：顶点先转绝对 ECEF 再存成 f32 ---
         let mut naive_max_err: f64 = 0.0;
@@ -377,12 +381,8 @@ mod tests {
 
     #[test]
     fn 单位变换且相机在原点时无偏移() {
-        let rel = RelativeTransform::compute(
-            DMat4::IDENTITY,
-            DVec3::ZERO,
-            DMat3::IDENTITY,
-        )
-        .unwrap();
+        let rel =
+            RelativeTransform::compute(DMat4::IDENTITY, DVec3::ZERO, DMat3::IDENTITY).unwrap();
         let p = rel.transform_point(Vec3::new(1.0, 2.0, 3.0));
         assert!((p - Vec3::new(1.0, 2.0, 3.0)).length() < 1e-6);
     }
@@ -399,7 +399,8 @@ mod tests {
 
     #[test]
     fn 矩阵可直接上传() {
-        let rel = RelativeTransform::compute(DMat4::IDENTITY, DVec3::ZERO, DMat3::IDENTITY).unwrap();
+        let rel =
+            RelativeTransform::compute(DMat4::IDENTITY, DVec3::ZERO, DMat3::IDENTITY).unwrap();
         let m = rel.to_matrix();
         for v in m.to_cols_array() {
             assert!(v.is_finite());

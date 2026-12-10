@@ -12,6 +12,29 @@ members = [
     "apps/earth-viewer",
 ]
 
+# 部分 workspace.dependencies 是给尚未实现的 crate 预置的（wgpu、winit 等），
+# 在对应模块落地前不会被引用，因此关闭「未使用 workspace 依赖」提示。
+[workspace.lints.cargo]
+unused_workspace_dependencies = "allow"
+
+# 全项目统一 lint 规则。各 crate 用 `[lints] workspace = true` 继承。
+#
+# `unsafe_code = "deny"` 是本项目的硬约束：所有 GPU/平台交互都通过 wgpu 与
+# winit 的安全封装完成。若将来某个平台确实需要 unsafe，应在该 crate 内
+# 用 `#[allow(unsafe_code)]` 单点豁免并写明理由，而不是全局放开。
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+# 这些规则能抓住地球引擎里最常见的错误：隐式精度损失、NaN 传播、浮点比较
+cast_possible_truncation = "allow"   # f64→f32 是设计选择，有测试保障
+cast_precision_loss = "allow"
+cast_sign_loss = "allow"
+missing_errors_doc = "allow"
+must_use_candidate = "allow"
+module_name_repetitions = "allow"
+doc_markdown = "allow"
+
 [workspace.package]
 version = "0.1.0"
 edition = "2024"

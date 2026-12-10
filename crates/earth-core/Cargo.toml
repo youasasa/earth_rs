@@ -9,5 +9,5 @@ description = "earth_rs 的基础协议层：版本常量、能力清单、坐�
 [dependencies]
 thiserror.workspace = true
 
-[lints.rust]
-unsafe_code = "deny"
+[lints]
+workspace = true

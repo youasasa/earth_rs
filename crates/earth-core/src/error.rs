@@ -197,10 +197,7 @@ mod tests {
             extension: "EXT_meshopt_compression".into(),
             context: "model.glb".into(),
         };
-        assert!(matches!(
-            e,
-            EarthError::UnsupportedRequiredExtension { .. }
-        ));
+        assert!(matches!(e, EarthError::UnsupportedRequiredExtension { .. }));
         // Display 里必须出现扩展名，否则日志无法排查
         assert!(e.to_string().contains("EXT_meshopt_compression"));
     }

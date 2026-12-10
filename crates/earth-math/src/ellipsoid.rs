@@ -46,7 +46,11 @@ impl Cartographic {
     ///
     /// 经度会被规范到 `[-π, π]`，纬度超出 `[-90, 90]` 会返回错误
     /// （而不是默默 clamp，因为静默修正会掩盖上游数据错误）。
-    pub fn from_degrees(longitude_deg: f64, latitude_deg: f64, height: f64) -> Result<Self, MathError> {
+    pub fn from_degrees(
+        longitude_deg: f64,
+        latitude_deg: f64,
+        height: f64,
+    ) -> Result<Self, MathError> {
         for (what, v) in [
             ("longitude", longitude_deg),
             ("latitude", latitude_deg),
@@ -245,8 +249,7 @@ impl Ellipsoid {
         let u = (a * z).atan2(b * r);
         let (sin_u, cos_u) = u.sin_cos();
 
-        let lat = (z + ep2 * b * sin_u * sin_u * sin_u)
-            .atan2(r - e2 * a * cos_u * cos_u * cos_u);
+        let lat = (z + ep2 * b * sin_u * sin_u * sin_u).atan2(r - e2 * a * cos_u * cos_u * cos_u);
 
         // 由纬度回算高程：沿法线方向投影
         let (sin_lat, cos_lat) = lat.sin_cos();
@@ -363,11 +366,7 @@ impl Ellipsoid {
     /// 射线与椭球求交，返回进入/离开区间的两个 t。
     ///
     /// 相机在地球内部时（地下视角）需要这个：近根为负。
-    pub fn ray_intersection_interval(
-        &self,
-        origin: DVec3,
-        direction: DVec3,
-    ) -> Option<(f64, f64)> {
+    pub fn ray_intersection_interval(&self, origin: DVec3, direction: DVec3) -> Option<(f64, f64)> {
         let a = self.semi_major;
         let b = self.semi_minor;
         let inv = DVec3::new(1.0 / a, 1.0 / a, 1.0 / b);
@@ -529,7 +528,10 @@ mod tests {
     fn 射线背离地球无交点() {
         let e = Ellipsoid::WGS84;
         let origin = DVec3::new(0.0, 0.0, 1e7);
-        assert!(e.ray_intersection(origin, DVec3::new(0.0, 0.0, 1.0)).is_none());
+        assert!(
+            e.ray_intersection(origin, DVec3::new(0.0, 0.0, 1.0))
+                .is_none()
+        );
     }
 
     #[test]

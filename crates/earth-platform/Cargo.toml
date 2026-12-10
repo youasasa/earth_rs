@@ -7,6 +7,6 @@ license.workspace = true
 description = "平台适配：窗口、Surface、网络、任务执行器（原生 / WASM / Android）"
 
 [dependencies]
-thiserror.workspace = true
-log.workspace = true
-earth-core.workspace = true
+
+[lints]
+workspace = true

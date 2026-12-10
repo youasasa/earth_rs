@@ -7,8 +7,6 @@ license.workspace = true
 description = "wgpu 渲染层：设备协商、命令图、管线缓存、上传队列、拾取"
 
 [dependencies]
-bytemuck.workspace = true
-glam.workspace = true
-thiserror.workspace = true
-log.workspace = true
-earth-core.workspace = true
+
+[lints]
+workspace = true
