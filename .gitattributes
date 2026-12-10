@@ -1,0 +1,32 @@
+# 统一换行符为 LF（仓库内），检出时由 git 按平台决定
+#
+# 背景：Windows 上 core.autocrlf=true 会让工作区是 CRLF、仓库是 LF，
+# 每次 add 都刷一堆 "LF will be replaced by CRLF" 警告。
+# 显式声明 text=auto 后，git 会自己归一化，警告消失，
+# 且 Windows/macOS/Linux 三个平台的 diff 不再被换行符污染。
+* text=auto eol=lf
+
+# Rust 源码
+*.rs      text eol=lf
+*.toml    text eol=lf
+*.md      text eol=lf
+*.yml     text eol=lf
+*.yaml    text eol=lf
+
+# WGSL 着色器：必须 LF，否则某些解析器会因 \r 报错
+*.wgsl    text eol=lf
+
+# 二进制资源不做换行符转换
+*.png     binary
+*.jpg     binary
+*.jpeg    binary
+*.webp    binary
+*.ktx2    binary
+*.glb     binary
+*.b3dm    binary
+*.pnts    binary
+*.i3dm    binary
+*.cmpt    binary
+
+# Git 自动生成的文件
+Cargo.lock linguist-generated=true

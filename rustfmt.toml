@@ -1,0 +1,14 @@
+# rustfmt 配置
+#
+# 只调必要的几项。默认值在这类工程里已经足够合理，
+# 过度定制会让外部贡献者的 IDE 每次格式化都产生无关 diff。
+#
+# 注意：wrap_comments / imports_granularity / group_imports / fn_single_line
+# 等都是 nightly-only，在 stable 渠道会被忽略并刷警告，因此不写在这里。
+# 项目走 stable 工具链，CI 也用 stable。
+
+edition = "2024"
+
+# 行宽放宽到 100：这个项目的函数签名和泛型约束偏长，
+# 80 列会导致大量被迫换行，可读性反而下降。
+max_width = 100

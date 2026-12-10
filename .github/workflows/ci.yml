@@ -1,0 +1,98 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  # 减小 CI 产物体积
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  # 格式与静态检查只在 Linux 跑一次：这两项与平台无关，
+  # 在三个系统上重复执行只会浪费 CI 时间。
+  lint:
+    name: 格式与静态检查
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Rust 工具链
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: 缓存依赖
+        uses: Swatinem/rust-cache@v2
+
+      - name: 检查格式
+        run: cargo fmt --all -- --check
+
+      - name: Clippy（警告即错误）
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+  # 测试必须跑全平台：本项目目标就是跨平台，
+  # 浮点行为、字节序、文件路径在三个系统上并不完全一致。
+  test:
+    name: 测试 (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Rust 工具链
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: 缓存依赖
+        uses: Swatinem/rust-cache@v2
+
+      - name: 运行测试
+        run: cargo test --workspace --all-targets
+
+  # 检查 Web 目标能否编译。Web 是本项目的第二优先级平台，
+  # 尽早暴露「某个依赖不支持 wasm32」比等到渲染管线完成后再发现代价小得多。
+  #
+  # 当前全 workspace 都能在 wasm32 下编译（已本地验证）。
+  # 随着 wgpu/winit 引入，这里会开始发现平台代码的边界问题，正是它的价值所在。
+  #
+  # 注意：只做 check（类型检查），不产出 wasm 包。
+  # 真正的 wasm 构建（wasm-bindgen + 前端胶水）在 earth-platform 落地后加入。
+  wasm-check:
+    name: Wasm 编译检查
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Rust 工具链
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: 缓存依赖
+        uses: Swatinem/rust-cache@v2
+
+      - name: 检查全 workspace 在 wasm32 下可编译
+        run: cargo check --workspace --target wasm32-unknown-unknown
+
+  # 依赖安全审计。允许失败（continue-on-error），
+  # 因为上游依赖的 advisory 不应该阻塞正常开发，
+  # 但需要在日志里保持可见。
+  audit:
+    name: 依赖安全审计
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 cargo-audit
+        uses: taiki-e/install-action@cargo-audit
+
+      - name: 审计
+        run: cargo audit
