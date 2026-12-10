@@ -1,0 +1,14 @@
+[package]
+name = "earth-viewer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "earth-viewer"
+path = "src/main.rs"
+
+[dependencies]
+earth-core.workspace = true
+earth-math.workspace = true
+earth-engine.workspace = true

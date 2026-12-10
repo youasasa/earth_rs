@@ -1,0 +1,67 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/earth-core",
+    "crates/earth-math",
+    "crates/earth-formats",
+    "crates/earth-streaming",
+    "crates/earth-renderer",
+    "crates/earth-scene",
+    "crates/earth-engine",
+    "crates/earth-platform",
+    "apps/earth-viewer",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+# --- 数学与数据结构 ---
+glam = { version = "0.34.3", features = ["bytemuck"] }
+bytemuck = { version = "1.25.2", features = ["derive"] }
+
+# --- 图形 ---
+wgpu = "31.0.1"
+
+# --- 窗口与平台 ---
+winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
+pollster = "0.4"
+
+# --- 序列化 ---
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["float_roundtrip"] }
+
+# --- 错误与日志 ---
+thiserror = "2.0.21"
+log = "0.4"
+
+# --- Web（由 earth-platform 按 target 条件启用）---
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+web-sys = "0.3"
+console_error_panic_hook = "0.1"
+
+# --- 内部 crate ---
+earth-core = { path = "crates/earth-core" }
+earth-math = { path = "crates/earth-math" }
+earth-formats = { path = "crates/earth-formats" }
+earth-streaming = { path = "crates/earth-streaming" }
+earth-renderer = { path = "crates/earth-renderer" }
+earth-scene = { path = "crates/earth-scene" }
+earth-engine = { path = "crates/earth-engine" }
+earth-platform = { path = "crates/earth-platform" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+[profile.dev]
+debug = 1
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3

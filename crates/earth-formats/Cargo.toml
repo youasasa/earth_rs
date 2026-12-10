@@ -1,0 +1,15 @@
+[package]
+name = "earth-formats"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "格式解码：glTF 2.0 / GLB、b3dm / pnts / i3dm、Quantized-Mesh；纯 CPU 无 GPU 依赖"
+
+[dependencies]
+bytemuck.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+earth-core.workspace = true
+earth-math.workspace = true

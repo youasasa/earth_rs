@@ -1,0 +1,13 @@
+[package]
+name = "earth-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "earth_rs 的基础协议层：版本常量、能力清单、坐标系约定、错误基类型"
+
+[dependencies]
+thiserror.workspace = true
+
+[lints.rust]
+unsafe_code = "deny"

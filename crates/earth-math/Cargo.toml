@@ -1,0 +1,13 @@
+[package]
+name = "earth-math"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "WGS84 椭球、坐标变换、相机与包围体、Reverse-Z 投影、相机相对渲染"
+
+[dependencies]
+glam.workspace = true
+bytemuck.workspace = true
+thiserror.workspace = true
+earth-core.workspace = true

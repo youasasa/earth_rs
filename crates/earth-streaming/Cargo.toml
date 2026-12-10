@@ -1,0 +1,12 @@
+[package]
+name = "earth-streaming"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "资源调度：请求队列、优先级、预算、取消、缓存"
+
+[dependencies]
+thiserror.workspace = true
+log.workspace = true
+earth-core.workspace = true

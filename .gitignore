@@ -1,0 +1,14 @@
+# Rust 构建产物
+/target/
+**/*.rs.bk
+
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+
+# 日志与临时文件
+*.log
