@@ -12,5 +12,10 @@ Thumbs.db
 # 日志与临时文件
 *.log
 
+# 离屏渲染输出（由 earth-viewer 的 render 模式生成，是产物不是源码）
+earth_render.ppm
+earth_render.png
+*.ppm
+
 # 工程内部数据（第三方参考缓存 + 工作笔记），不随代码发布
 .workbuddy/

@@ -180,6 +180,13 @@ version = "0.1.0"
 [[package]]
 name = "earth-formats"
 version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "earth-core",
+ "earth-math",
+ "glam",
+ "thiserror",
+]
 
 [[package]]
 name = "earth-math"
@@ -201,6 +208,7 @@ version = "0.1.0"
 dependencies = [
  "bytemuck",
  "earth-core",
+ "earth-formats",
  "earth-math",
  "glam",
  "log",
@@ -230,8 +238,10 @@ name = "earth-viewer"
 version = "0.1.0"
 dependencies = [
  "earth-core",
+ "earth-formats",
  "earth-math",
  "earth-renderer",
+ "glam",
  "log",
 ]
 

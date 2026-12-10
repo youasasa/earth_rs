@@ -1,0 +1,105 @@
+// 地球表面着色器。
+//
+// # 变换链（必须与 CPU 侧严格一致）
+//
+// CPU 传进来两样东西：
+//
+// 1. `camera.projection`  —— **只有投影矩阵 P**，不含任何视图旋转
+// 2. `object.linear`      —— 世界→相机的旋转 R（3×3 扩成 4×4），已含资产的局部旋转 A
+// 3. `object.translation` —— 眼空间平移 R·(O−C)，**已经乘过 R**
+//
+// 顶点变换必须按这个顺序：
+//
+// ```
+// eye_pos = R·A·p + R·(O−C)     ← linear 乘 p 得到 R·A·p，再加已旋转的平移
+// clip    = P · eye_pos
+// ```
+//
+// # 最容易犯的错误
+//
+// 把 `translation` 也乘一遍 `linear`（或在 linear 里带上 R 之后再乘）。
+// 结果是平移被旋转两次，地球会出现在完全错误的位置——
+// 通常表现为「画面全空，只剩背景色」，而且不报任何错。
+//
+// 这正是首版踩过的坑：一开始把 `P·R` 当 view_proj 传，同时 translation
+// 又是 `R·(O−C)`，于是 R 作用了两次。NDC 计算在 CPU 侧是对的，
+// 但 GPU 侧错了，两边对不上。
+//
+// # 深度
+//
+// Reverse-Z：`@builtin(position).z` 由投影矩阵产生，近处为 1.0。
+
+struct Camera {
+    // 投影矩阵 P（f64 精度算完再降 f32）。
+    // **不含**视图旋转——旋转在 Object.linear 里。
+    projection: mat4x4<f32>,
+};
+
+struct Object {
+    // 世界→眼空间旋转 R 乘资产局部旋转 A（3×3 扩为 4×4）。
+    linear: mat4x4<f32>,
+    // 眼空间平移，**已乘过 R**。
+    translation: vec4<f32>,
+    // 基础颜色。
+    base_color: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> camera: Camera;
+@group(1) @binding(0) var<uniform> object: Object;
+
+struct VsIn {
+    @location(0) position: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+};
+
+struct VsOut {
+    @builtin(position) clip_position: vec4<f32>,
+    @location(0) normal: vec3<f32>,
+    @location(1) uv: vec2<f32>,
+    @location(2) eye_position: vec3<f32>,
+};
+
+@vertex
+fn vs_main(in: VsIn) -> VsOut {
+    // 先做线性部分（含旋转），再加已旋转的平移。
+    // 顺序不能颠倒，否则 translation 会被多旋转一次。
+    let rotated = object.linear * vec4<f32>(in.position, 1.0);
+    let eye_pos = rotated.xyz + object.translation.xyz;
+
+    var out: VsOut;
+    out.clip_position = camera.projection * vec4<f32>(eye_pos, 1.0);
+    // 法线只受旋转影响，用 linear 的 3×3 部分变换。
+    // 当前资产无缩放，故不需要逆转置；有非均匀缩放时必须改为逆转置。
+    out.normal = (object.linear * vec4<f32>(in.normal, 0.0)).xyz;
+    out.uv = in.uv;
+    out.eye_position = eye_pos;
+    return out;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    // 方向光：从左上前方照来。目的是让球体看起来是立体的，
+    // 能一眼判断法线是否正确。
+    let light_dir = normalize(vec3<f32>(-0.4, 0.6, 0.7));
+    let n = normalize(in.normal);
+    let ndotl = max(dot(n, light_dir), 0.0);
+
+    // 环境光 + 漫反射。环境光保证背光面不是纯黑——
+    // 真实地球有大气散射，纯黑会很假。
+    let ambient = 0.25;
+    let diffuse = 0.75 * ndotl;
+    let shade = ambient + diffuse;
+
+    // UV 网格线：让肉眼能确认 UV 方向对不对。
+    // 若网格线扭曲、斜向、或两极挤成一团，说明 UV 生成有问题。
+    let grid = 24.0;
+    let fu = fract(in.uv.x * grid);
+    let fv = fract(in.uv.y * grid * 0.5);
+    let line_u = smoothstep(0.0, 0.06, min(fu, 1.0 - fu));
+    let line_v = smoothstep(0.0, 0.06, min(fv, 1.0 - fv));
+    let grid_mask = 1.0 - (1.0 - line_u * line_v) * 0.3;
+
+    let color = object.base_color.rgb * shade * grid_mask;
+    return vec4<f32>(color, 1.0);
+}

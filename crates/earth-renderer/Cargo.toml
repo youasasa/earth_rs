@@ -19,6 +19,7 @@ wgpu.workspace = true
 
 earth-core.workspace = true
 earth-math.workspace = true
+earth-formats.workspace = true
 
 # 原生平台上把 wgpu 的异步初始化同步化。
 # Web 上没有阻塞原语（阻塞会死锁浏览器主线程），

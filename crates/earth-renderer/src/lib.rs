@@ -40,10 +40,12 @@ pub mod capabilities;
 pub mod command;
 pub mod context;
 pub mod error;
+pub mod globe;
 pub mod pipeline;
 
 pub use capabilities::{CapabilityTier, DeviceCapabilities};
 pub use command::{CommandGraph, DrawCommand, PassKind, PipelineId, ResourceId};
 pub use context::RenderContext;
 pub use error::{InitStage, RenderError};
+pub use globe::{GlobeRenderer, OffscreenTarget};
 pub use pipeline::{PipelineCache, PipelineKey};

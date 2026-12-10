@@ -1,0 +1,607 @@
+//! 地球表面渲染器。
+//!
+//! # 这一层做什么
+//!
+//! 接收 [`earth_formats::Mesh`] 与相机，把画面画出来。
+//! 它是 renderer crate 里**唯一**真正调用 wgpu 绘制 API 的地方。
+//!
+//! # 深度：Reverse-Z 的完整落实
+//!
+//! 三处必须一致，任何一处错了都是「画面全黑」或「深度完全错乱」：
+//!
+//! | 位置 | 取值 |
+//! |---|---|
+//! | 投影矩阵 | 近平面 → 1.0，远平面 → 0.0 |
+//! | 深度附件清屏值 | `0.0` |
+//! | 深度比较函数 | `Greater` |
+//! | 深度附件格式 | `Depth32Float`（不能用 `Depth24Plus`，精度不够） |
+//!
+//! # 关于 uniform 的可见性
+//!
+//! struct 字段顺序必须与 WGSL 一致，且遵守 std140 对齐规则：
+//! 每个 `vec4` 占 16 字节，`mat4x4` 占 64 字节。
+//! 少一个 padding 字段，值会整体错位——表现为「画面扭曲成一片」。
+
+use std::sync::Arc;
+
+use bytemuck::{Pod, Zeroable};
+use earth_formats::Mesh;
+use wgpu::util::DeviceExt;
+
+use crate::context::RenderContext;
+use crate::error::RenderError;
+
+/// 深度格式。
+///
+/// 必须是 32 位浮点：Reverse-Z 的近平面精度优势依赖浮点的
+/// 非均匀分布。`Depth24Plus` 是定点格式，Reverse-Z 在它上面
+/// 几乎不带来改善。
+const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+
+/// 颜色格式。sRGB 保证 Gamma 正确。
+const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8UnormSrgb;
+
+/// 相机 uniform。必须与 WGSL 的 `Camera` 结构一致。
+///
+/// **只含投影矩阵**，不含视图旋转。旋转属于每个物体自己的
+/// [`ObjectUniform::linear`]，这样同一帧里所有物体可以复用一份相机 uniform。
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct CameraUniform {
+    /// 投影矩阵 P。
+    projection: [[f32; 4]; 4],
+}
+
+impl CameraUniform {
+    fn new(projection: [[f32; 4]; 4]) -> Self {
+        Self { projection }
+    }
+}
+
+/// 物体 uniform。必须与 WGSL 的 `Object` 结构一致。
+///
+/// # 对齐说明
+///
+/// `vec4` 在 std140 下占 16 字节。两个 `vec4` 共 32 字节。
+/// 用 `vec4` 而非 `vec3` 是因为 `vec3` 在 std140 下也会占 16 字节，
+/// 显式写 `vec4` 更不容易搞错。
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct ObjectUniform {
+    /// 世界→眼空间旋转 R 乘资产局部旋转 A。
+    linear: [[f32; 4]; 4],
+    /// 眼空间平移 R·(O−C)，**已乘过 R**。
+    translation: [f32; 4],
+    /// 基础颜色。
+    base_color: [f32; 4],
+}
+
+/// 上传到 GPU 的网格。
+struct GpuMesh {
+    vertex_buffer: wgpu::Buffer,
+    index_buffer: wgpu::Buffer,
+    index_count: u32,
+    object_uniform: wgpu::Buffer,
+    object_bind_group: wgpu::BindGroup,
+}
+
+/// 地球表面渲染器。
+///
+/// 持有管线与屏幕尺寸相关的资源。屏幕尺寸变化时需要重建深度纹理，
+/// 通过 [`Self::resize`] 更新。
+pub struct GlobeRenderer {
+    pipeline: wgpu::RenderPipeline,
+    camera_uniform: wgpu::Buffer,
+    camera_bind_group: wgpu::BindGroup,
+    mesh: Option<GpuMesh>,
+    depth_view: Option<wgpu::TextureView>,
+    size: (u32, u32),
+}
+
+impl GlobeRenderer {
+    /// 创建渲染器。
+    ///
+    /// 会立即编译着色器并创建管线。着色器有语法错误会在这里暴露，
+    /// 而不是等到第一次绘制。
+    pub fn new(ctx: &RenderContext, width: u32, height: u32) -> Result<Self, RenderError> {
+        let device = ctx.device();
+
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("earth shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/earth.wgsl").into()),
+        });
+
+        // --- 绑定组布局 ---
+        //
+        // 分组 0：相机（全局，每帧一次）
+        // 分组 1：物体（每物体一次）
+        //
+        // 分开的好处是相机 uniform 每帧只写一次，
+        // 而物体 uniform 可以按需更新，减少带宽。
+        let camera_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("camera bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+
+        let object_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("object bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+
+        // --- 管线 ---
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("earth pipeline layout"),
+            bind_group_layouts: &[Some(&camera_bgl), Some(&object_bgl)],
+            immediate_size: 0,
+        });
+
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("earth pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: earth_formats::Vertex::STRIDE,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    // 必须与 earth_formats::Vertex 的字段顺序一致：
+                    // position(3) + normal(3) + uv(2)
+                    attributes: &[
+                        wgpu::VertexAttribute {
+                            offset: 0,
+                            shader_location: 0,
+                            format: wgpu::VertexFormat::Float32x3,
+                        },
+                        wgpu::VertexAttribute {
+                            offset: 12,
+                            shader_location: 1,
+                            format: wgpu::VertexFormat::Float32x3,
+                        },
+                        wgpu::VertexAttribute {
+                            offset: 24,
+                            shader_location: 2,
+                            format: wgpu::VertexFormat::Float32x2,
+                        },
+                    ],
+                })],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: COLOR_FORMAT,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                // 逆时针为正面（与 sphere.rs 生成的绕序一致）
+                front_face: wgpu::FrontFace::Ccw,
+                // 地球从外部看才需要渲染。关掉背面剔除会多画一半三角形，
+                // 但也避免了绕序写错导致地球消失——首版选择关掉更稳妥。
+                cull_mode: None,
+                ..Default::default()
+            },
+            // Reverse-Z：近处深度值更大，所以用 Greater
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Greater),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        // --- 相机 uniform ---
+        let camera_uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("camera uniform"),
+            size: std::mem::size_of::<CameraUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let camera_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("camera bind group"),
+            layout: &camera_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: camera_uniform.as_entire_binding(),
+            }],
+        });
+
+        let mut renderer = Self {
+            pipeline,
+            camera_uniform,
+            camera_bind_group,
+            mesh: None,
+            depth_view: None,
+            size: (0, 0),
+        };
+        renderer.resize(ctx, width, height);
+        Ok(renderer)
+    }
+
+    /// 上传网格到 GPU。
+    ///
+    /// 会替换之前的网格。首版只支持单个网格——
+    /// 正式版会改成资源池，按句柄索引。
+    pub fn upload_mesh(
+        &mut self,
+        ctx: &RenderContext,
+        mesh: &Mesh,
+        color: [f32; 4],
+    ) -> Result<(), RenderError> {
+        mesh.validate()
+            .map_err(|e| RenderError::Upload(format!("网格非法：{e}")))?;
+
+        let device = ctx.device();
+
+        let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("earth vertices"),
+            contents: mesh.vertex_bytes(),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+
+        let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("earth indices"),
+            contents: mesh.index_bytes(),
+            usage: wgpu::BufferUsages::INDEX,
+        });
+
+        let identity4 = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let object_data = ObjectUniform {
+            linear: identity4,
+            translation: [0.0, 0.0, 0.0, 0.0],
+            base_color: color,
+        };
+        let object_uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("object uniform"),
+            contents: bytemuck::bytes_of(&object_data),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+
+        // 物体绑定组：需要一个与管线布局兼容的 layout。
+        // 这里用管线的 BGL 重新取——首版简化处理。
+        let object_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("object bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+
+        let object_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("object bind group"),
+            layout: &object_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: object_uniform.as_entire_binding(),
+            }],
+        });
+
+        self.mesh = Some(GpuMesh {
+            vertex_buffer,
+            index_buffer,
+            index_count: mesh.indices.len() as u32,
+            object_uniform,
+            object_bind_group,
+        });
+
+        Ok(())
+    }
+
+    /// 更新相机投影矩阵。
+    ///
+    /// **只传投影矩阵 P**，不要传 `P·V` 或 `P·(R·A)`。
+    /// 视图旋转属于每个物体自己的 `linear`（见 [`Self::set_object`]），
+    /// 这样同一帧里所有物体共用一份相机 uniform。
+    ///
+    /// 传错的后果：几何位置完全错乱，通常表现为「什么都看不到」。
+    pub fn set_camera(&self, ctx: &RenderContext, projection: [[f32; 4]; 4]) {
+        let data = CameraUniform::new(projection);
+        ctx.queue()
+            .write_buffer(&self.camera_uniform, 0, bytemuck::bytes_of(&data));
+    }
+
+    /// 调整尺寸。会重建深度纹理。
+    ///
+    /// 尺寸为 0 时（窗口最小化）不创建纹理——创建 0 尺寸纹理
+    /// 在多数后端会直接报错。
+    pub fn resize(&mut self, ctx: &RenderContext, width: u32, height: u32) {
+        if width == 0 || height == 0 {
+            self.depth_view = None;
+            self.size = (width, height);
+            return;
+        }
+        if self.size == (width, height) && self.depth_view.is_some() {
+            return;
+        }
+
+        let texture = ctx.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some("depth texture"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+            texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2),
+        });
+
+        self.depth_view = Some(texture.create_view(&wgpu::TextureViewDescriptor::default()));
+        self.size = (width, height);
+    }
+
+    /// 更新物体的完整相对变换与颜色。
+    ///
+    /// # 参数
+    ///
+    /// - `rel`：由 [`earth_math::relative::RelativeTransform::compute`] 产出的
+    ///   相对变换。其 `linear` 已含世界→相机的旋转 R，
+    ///   `translation` 已乘过 R。
+    /// - `color`：基础颜色。
+    ///
+    /// # 为什么必须整体传进来
+    ///
+    /// `linear` 和 `translation` 必须**成对**使用：`translation` 是
+    /// `R·(O−C)`，其 R 与 `linear` 里的 R 是同一个。只改其中一个
+    /// 会让两者不自洽，几何跑到错误位置。
+    pub fn set_object(
+        &self,
+        ctx: &RenderContext,
+        rel: &earth_math::relative::RelativeTransform,
+        color: [f32; 4],
+    ) {
+        let Some(mesh) = &self.mesh else {
+            return;
+        };
+        let l = rel.linear;
+        let data = ObjectUniform {
+            linear: [
+                [l[0][0], l[0][1], l[0][2], 0.0],
+                [l[1][0], l[1][1], l[1][2], 0.0],
+                [l[2][0], l[2][1], l[2][2], 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+            translation: [
+                rel.translation[0],
+                rel.translation[1],
+                rel.translation[2],
+                0.0,
+            ],
+            base_color: color,
+        };
+        ctx.queue()
+            .write_buffer(&mesh.object_uniform, 0, bytemuck::bytes_of(&data));
+    }
+
+    /// 绘制一帧。
+    ///
+    /// `target` 是 swapchain 或离屏纹理的视图。
+    ///
+    /// # 清屏值
+    ///
+    /// 颜色用深蓝黑（不是纯黑，便于区分「没画」和「画黑了」）。
+    /// **深度清 `0.0`**——这是 Reverse-Z 的要求，写成 1.0 会让
+    /// 所有几何被深度测试拒掉，画面只剩背景色。
+    pub fn render(
+        &self,
+        ctx: &RenderContext,
+        target: &wgpu::TextureView,
+    ) -> Result<(), RenderError> {
+        if self.depth_view.is_none() {
+            return Err(RenderError::SurfaceUnavailable("尺寸为零，跳过绘制".into()));
+        }
+        let Some(mesh) = &self.mesh else {
+            return Err(RenderError::InvalidHandle("尚未上传网格".into()));
+        };
+
+        let mut encoder = ctx
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("earth encoder"),
+            });
+
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("earth pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 0.02,
+                            g: 0.03,
+                            b: 0.06,
+                            a: 1.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: self.depth_view.as_ref().expect("已检查非空"),
+                    depth_ops: Some(wgpu::Operations {
+                        // Reverse-Z：清 0.0 = 无穷远
+                        load: wgpu::LoadOp::Clear(0.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &self.camera_bind_group, &[]);
+            pass.set_bind_group(1, &mesh.object_bind_group, &[]);
+            pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+            pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+        }
+
+        ctx.queue().submit(Some(encoder.finish()));
+        Ok(())
+    }
+
+    /// 当前是否可绘制。
+    pub fn is_ready(&self) -> bool {
+        self.mesh.is_some() && self.depth_view.is_some()
+    }
+
+    /// 当前尺寸。
+    pub fn size(&self) -> (u32, u32) {
+        self.size
+    }
+}
+
+/// 便捷：把 `earth_math` 的 f64 投影矩阵转成 f32 数组。
+///
+/// 注意传进来的应该是**相对空间**的 `P · (R·A)`。
+pub fn to_f32_matrix(m: glam::Mat4) -> [[f32; 4]; 4] {
+    m.to_cols_array_2d()
+}
+
+/// 供离屏渲染使用的纹理包。
+pub struct OffscreenTarget {
+    /// 颜色纹理。
+    pub texture: wgpu::Texture,
+    /// 颜色视图（作为渲染目标）。
+    pub view: wgpu::TextureView,
+    /// 尺寸。
+    pub size: (u32, u32),
+}
+
+impl OffscreenTarget {
+    /// 创建离屏颜色目标。用于测试与截图。
+    pub fn new(ctx: &RenderContext, width: u32, height: u32) -> Self {
+        let texture = ctx.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some("offscreen color"),
+            size: wgpu::Extent3d {
+                width: width.max(1),
+                height: height.max(1),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: COLOR_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+            texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2),
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        Self {
+            texture,
+            view,
+            size: (width, height),
+        }
+    }
+
+    /// 把渲染结果读回 CPU（BGRA8 sRGB 字节）。
+    ///
+    /// 同步等待 GPU，仅用于测试与截图。
+    pub fn read_back(&self, ctx: &RenderContext) -> Result<Vec<u8>, RenderError> {
+        let (w, h) = self.size;
+        // 每行字节数必须 256 对齐（WebGPU 规范要求）
+        let unpadded = w as usize * 4;
+        let align = 256usize;
+        let padded = unpadded.div_ceil(align) * align;
+
+        let buffer = ctx.device().create_buffer(&wgpu::BufferDescriptor {
+            label: Some("readback"),
+            size: (padded * h as usize) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        let mut encoder = ctx
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("readback encoder"),
+            });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded as u32),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        ctx.queue().submit(Some(encoder.finish()));
+
+        let slice = buffer.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        ctx.wait_idle();
+
+        let data = slice
+            .get_mapped_range()
+            .map_err(|e| RenderError::Upload(format!("读回失败：{e}")))?;
+        // 去掉行尾 padding
+        let mut out = Vec::with_capacity(unpadded * h as usize);
+        for row in 0..h as usize {
+            let start = row * padded;
+            out.extend_from_slice(&data[start..start + unpadded]);
+        }
+        drop(data);
+        buffer.unmap();
+        Ok(out)
+    }
+}
+
+/// 共享的渲染器句柄。
+pub type SharedRenderer = Arc<GlobeRenderer>;
