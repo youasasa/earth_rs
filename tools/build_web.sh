@@ -49,9 +49,46 @@ if [[ ! -f web/pkg/earth_viewer_wasm.js ]]; then
     exit 1
 fi
 
+# --- Web 端影像 -----------------------------------------------------------
+#
+# 引擎只认 PPM（原生路径从磁盘读），而浏览器端更希望是压缩过的 PNG：
+# 2048×1024 的 PPM 有 6 MB，PNG 约 2 MB。这里做一次转换。
+#
+# 源文件不存在时**不报错**：影像是可选数据，缺了页面回退程序化底图，
+# 依然是可运行的蓝色地球（与原生路径的行为一致）。
+WEB_IMG=web/earth_equirect.png
+if [[ -f "$WEB_IMG" && "$WEB_IMG" -nt assets/earth_equirect.ppm ]]; then
+    echo "Web 影像已是新的，跳过转换。"
+elif [[ -f assets/earth_equirect.ppm ]]; then
+    echo "转换影像：assets/earth_equirect.ppm → $WEB_IMG"
+    if python -c "import PIL" 2>/dev/null; then
+        python - "$WEB_IMG" <<'PY'
+import sys
+src = "assets/earth_equirect.ppm"
+data = open(src, "rb").read()
+# P6\n<w> <h>\n<max>\n
+end = data.index(b"255\n") + 4
+head = data[:end].split()
+w, h = int(head[1]), int(head[2])
+from PIL import Image
+Image.frombytes("RGB", (w, h), data[end:]).save(sys.argv[1], optimize=True)
+PY
+    else
+        echo "  缺少 Pillow，跳过 PNG 转换；页面将回退程序化底图。" >&2
+        echo "  安装： pip install pillow" >&2
+    fi
+else
+    echo "未找到 assets/earth_equirect.ppm，页面将使用程序化底图。"
+    echo "（可运行 python tools/fetch_imagery.py 获取真实卫星影像）"
+fi
+
 echo
-echo "完成。产物："
+echo "完成。wasm 产物："
 ls -lh web/pkg/ | sed 's/^/  /'
+if [[ -f "$WEB_IMG" ]]; then
+    echo "Web 影像："
+    ls -lh "$WEB_IMG" | sed 's/^/  /'
+fi
 echo
 # 不要提示 `python -m http.server`：在 Content-Type 注册表被改坏的系统上，
 # 它会把 .js 发成 text/plain，浏览器严格 MIME 检查直接拒绝加载 ES module，

@@ -61,6 +61,37 @@ impl RenderSession {
         })
     }
 
+    /// 用一个**已有的**上下文创建会话，并指定颜色目标格式。
+    ///
+    /// # 谁会用到
+    ///
+    /// Web 后端：`wgpu::Surface` 必须在页面给的 `Instance` 上创建，
+    /// 而且 Surface 的颜色格式由浏览器决定（可能是非 sRGB 的
+    /// `Bgra8Unorm`）。此时不能走 [`Self::new`] —— 它会新建一个
+    /// Instance，还会把管线绑在首选格式上。
+    ///
+    /// 原生窗口路径若将来要接管 Surface，也可以走这里。
+    pub fn with_context(
+        ctx: RenderContext,
+        config: &EngineConfig,
+        width: u32,
+        height: u32,
+        color_format: wgpu::TextureFormat,
+    ) -> Result<Self, EngineError> {
+        if width == 0 || height == 0 {
+            return Err(EngineError::ZeroViewport(width, height));
+        }
+        let renderer = GlobeRenderer::new_with_format(&ctx, width, height, color_format)?;
+        Ok(Self {
+            ctx,
+            renderer,
+            size: (width, height),
+            base_color: config.base_color,
+            tile_generation: u64::MAX,
+            imagery_generation: u64::MAX,
+        })
+    }
+
     /// 上传引擎生成的地球网格与影像。装配后调用一次即可。
     ///
     /// 两样都在这里上传，是为了让「离屏」与「窗口」走完全相同的资源路径：

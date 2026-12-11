@@ -33,5 +33,10 @@ assets/tileset_demo/
 # wasm-pack 产物（由 tools/build_web.sh 生成）
 web/pkg/
 
+# Web 端影像（由 tools/build_web.sh 从 assets/earth_equirect.* 转换而来）
+# 与上面的 assets 规则同理：第三方影像数据不随代码发布。
+# 缺失时页面回退程序化底图，仍是可运行的蓝色地球。
+web/earth_equirect.png
+
 # 工程内部数据（第三方参考缓存 + 工作笔记），不随代码发布
 .workbuddy/

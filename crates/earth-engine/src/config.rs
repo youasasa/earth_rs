@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use earth_formats::atlas::AtlasConfig;
+use earth_formats::imagery::RgbaImage;
 use earth_formats::sphere::SphereSegments;
 use earth_formats::terrain::Heightmap;
 use earth_formats::tile_mesh::TileSegments;
@@ -150,6 +151,17 @@ pub struct EngineConfig {
     /// `None`、文件不存在或文件损坏时，引擎自动回退到程序化离线底图，
     /// 而不是启动失败——这样 CI 与无网环境始终能编译、测试、出图。
     pub imagery_path: Option<PathBuf>,
+    /// 内存里的等距圆柱影像，优先于 [`Self::imagery_path`]。
+    ///
+    /// # 为什么需要它
+    ///
+    /// wasm 上没有文件系统，Web 端只能 `fetch` 拿字节再自己解码，没法
+    /// 传一个 `PathBuf` 进来。有这条通道，Web 与原生就共用同一份加载
+    /// 逻辑，只是「字节从哪来」不同。
+    ///
+    /// 用 `Option<Arc<RgbaImage>>`（而不是裸图）是因为配置会被多处克隆，
+    /// 而一张 4096×2048 的图是 32 MB，复制代价不可接受。
+    pub imagery: Option<Arc<RgbaImage>>,
     /// 分块 LOD 配置。
     pub tile_lod: TileLodConfig,
     /// 可选的全局高程图（对标 Cesium `HeightmapTerrainData` 的行为起点）。
@@ -173,6 +185,17 @@ fn provider_fingerprint(p: &Option<Arc<dyn TerrainProvider>>) -> Option<u64> {
     p.as_ref().map(|p| p.fingerprint())
 }
 
+/// 内存影像的相等性标识。
+///
+/// 不逐像素比较：一张 4096×2048 的图有 800 万像素，每次比较都遍历一遍
+/// 会把「配置是否变化」这个高频判断变成性能热点。改用**指针身份 + 尺寸**：
+/// 同一份 `Arc` 就是同一张图，不同 `Arc` 视为不同内容——这与实际使用方式
+/// 一致（影像只在启动时构造一次，不会原地改内容）。
+fn imagery_identity(img: &Option<Arc<RgbaImage>>) -> Option<(usize, u32, u32)> {
+    img.as_ref()
+        .map(|a| (Arc::as_ptr(a) as usize, a.width(), a.height()))
+}
+
 impl PartialEq for EngineConfig {
     fn eq(&self, other: &Self) -> bool {
         self.ellipsoid == other.ellipsoid
@@ -184,6 +207,7 @@ impl PartialEq for EngineConfig {
             && self.max_queued == other.max_queued
             && self.max_screen_space_error == other.max_screen_space_error
             && self.imagery_path == other.imagery_path
+            && imagery_identity(&self.imagery) == imagery_identity(&other.imagery)
             && self.tile_lod == other.tile_lod
             && self.terrain == other.terrain
             && provider_fingerprint(&self.terrain_provider)
@@ -204,6 +228,7 @@ impl EngineConfig {
             max_queued: 512,
             max_screen_space_error: 16.0,
             imagery_path: None,
+            imagery: None,
             tile_lod: TileLodConfig::desktop(),
             terrain: None,
             terrain_provider: None,
@@ -304,6 +329,14 @@ impl EngineConfig {
     /// `Engine::diagnostics()`。
     pub fn with_imagery_path(mut self, path: impl Into<PathBuf>) -> Self {
         self.imagery_path = Some(path.into());
+        self
+    }
+
+    /// 直接挂一张内存影像（优先于 [`Self::imagery_path`]）。
+    ///
+    /// Web 端用这个：wasm 没有文件系统，只能 `fetch` 拿字节后自己解码。
+    pub fn with_imagery(mut self, image: Arc<RgbaImage>) -> Self {
+        self.imagery = Some(image);
         self
     }
 

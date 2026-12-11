@@ -53,7 +53,10 @@
 
 <script type="module">
 // wasm-bindgen 生成的胶水：`wasm-pack build --target web` 产出 pkg/。
-import init, { start, render_frame, selftest, shutdown } from './pkg/earth_viewer_wasm.js';
+import init, {
+  start_with_imagery, render_frame, selftest, shutdown,
+  pointer_down, pointer_move, pointer_up, wheel, resize,
+} from './pkg/earth_viewer_wasm.js';
 
 const msg = document.getElementById('msg');
 const fps = document.getElementById('fps');
@@ -138,7 +141,13 @@ async function boot() {
     // 目标 CSS 尺寸：留出上下状态栏的空间。
     const w = Math.max(320, window.innerWidth - 48);
     const h = Math.max(240, window.innerHeight - 140);
-    const text = await start('earth', w, h);
+    // 影像 URL 可被查询参数覆盖，方便换数据源时不用改代码：
+    //   ?imagery=/path/to/other.png   或   ?imagery=  （空 = 用程序化底图）
+    const qs = new URLSearchParams(location.search);
+    const imagery = qs.has('imagery')
+      ? qs.get('imagery')
+      : './earth_equirect.png';
+    const text = await start_with_imagery('earth', w, h, imagery);
     fps.textContent = text;
     msg.style.display = 'none';
     running = true;
@@ -166,6 +175,56 @@ document.getElementById('reset').onclick = () => {
   shutdown();
   setTimeout(boot, 50);
 };
+
+// --- 画布交互 -------------------------------------------------------------
+//
+// 事件全部转发给 Rust 侧：相机状态只有一份（在 Engine 里），JS 不持有
+// 任何相机参数。这样 Web 与原生窗口用的是同一套交互换算
+// （DRAG_ROTATION_PER_PIXEL / ZOOM_BASE），手感不会分化。
+const canvas = document.getElementById('earth');
+
+canvas.style.cursor = 'grab';
+
+canvas.addEventListener('pointerdown', (e) => {
+  // `setPointerCapture` 让指针移出 canvas 后仍能收到事件——否则快速拖拽
+  // 一旦划出画布就"卡住"，必须重新按下，体验很差。
+  canvas.setPointerCapture(e.pointerId);
+  canvas.style.cursor = 'grabbing';
+  pointer_down(e.clientX, e.clientY);
+});
+
+canvas.addEventListener('pointermove', (e) => {
+  pointer_move(e.clientX, e.clientY);
+});
+
+const endDrag = (e) => {
+  canvas.style.cursor = 'grab';
+  pointer_up();
+  if (e && e.pointerId !== undefined && canvas.hasPointerCapture(e.pointerId)) {
+    canvas.releasePointerCapture(e.pointerId);
+  }
+};
+canvas.addEventListener('pointerup', endDrag);
+canvas.addEventListener('pointercancel', endDrag);
+
+canvas.addEventListener('wheel', (e) => {
+  // 阻止页面整体滚动，否则滚轮会同时缩地球和滚页面。
+  e.preventDefault();
+  wheel(-e.deltaY);
+}, { passive: false });
+
+// 窗口尺寸变化：画布像素尺寸要跟着 devicePixelRatio 重算，
+// 否则拉伸窗口后画面会被拉糊或裁掉。
+let resizeTimer = 0;
+window.addEventListener('resize', () => {
+  clearTimeout(resizeTimer);
+  // 防抖：拖动窗口边缘会连续触发几十次，每次都重建 depth 纹理很浪费。
+  resizeTimer = setTimeout(() => {
+    const w = Math.max(320, window.innerWidth - 48);
+    const h = Math.max(240, window.innerHeight - 140);
+    resize(w, h);
+  }, 120);
+});
 
 // 页面隐藏时停掉循环，省电也避免后台节流造成的假象。
 document.addEventListener('visibilitychange', () => {

@@ -78,6 +78,19 @@ const FALLBACK_IMAGERY: (u32, u32) = (1024, 512);
 /// 这里刻意**不把「文件不存在」当成致命错误**：影像是可替换的数据源，
 /// 缺数据只影响观感，不该让整个引擎（以及 CI 的全部测试）启动失败。
 fn load_imagery(config: &EngineConfig) -> Result<(RgbaImage, Vec<Diagnostic>), EngineError> {
+    // 内存影像优先：Web 端 fetch 回字节自己解码后走这条，没有文件系统
+    // 也能显示真实地表。
+    if let Some(img) = &config.imagery {
+        return Ok((
+            img.as_ref().clone(),
+            vec![Diagnostic::info(format!(
+                "影像已加载（内存）：{}×{}",
+                img.width(),
+                img.height()
+            ))],
+        ));
+    }
+
     let Some(path) = &config.imagery_path else {
         let image = procedural_world_map(FALLBACK_IMAGERY.0, FALLBACK_IMAGERY.1)?;
         return Ok((
