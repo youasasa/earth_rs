@@ -10,6 +10,13 @@ description = "earth_rs 入口程序：自检、离屏出图、原生交互窗�
 name = "earth-viewer"
 path = "src/main.rs"
 
+# Web 入口：`wasm32-unknown-unknown` 下产出 cdylib，
+# 由 wasm-bindgen 生成 JS 胶水（见 web/index.html）。
+[lib]
+name = "earth_viewer_wasm"
+path = "src/wasm.rs"
+crate-type = ["cdylib", "rlib"]
+
 [dependencies]
 glam.workspace = true
 earth-core.workspace = true
@@ -19,6 +26,13 @@ earth-streaming.workspace = true
 earth-renderer.workspace = true
 earth-engine.workspace = true
 earth-platform.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen.workspace = true
+wasm-bindgen-futures.workspace = true
+js-sys.workspace = true
+web-sys.workspace = true
+wgpu.workspace = true
 
 [lints]
 workspace = true

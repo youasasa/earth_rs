@@ -373,8 +373,12 @@ dependencies = [
  "earth-formats",
  "earth-renderer",
  "earth-streaming",
+ "js-sys",
  "log",
  "thiserror 2.0.21",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
  "wgpu",
  "winit",
 ]
@@ -427,6 +431,11 @@ dependencies = [
  "earth-renderer",
  "earth-streaming",
  "glam",
+ "js-sys",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+ "wgpu",
 ]
 
 [[package]]

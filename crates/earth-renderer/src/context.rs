@@ -95,6 +95,81 @@ impl RenderContext {
         })
     }
 
+    /// **异步**无窗口初始化：Web 与任何不能阻塞的调用方用这个。
+    ///
+    /// 与 [`Self::new_headless`] 的唯一差别是它返回 `Future` 而不是内部
+    /// `block_on`。浏览器主线程不能阻塞，`block_on` 会把页面卡死
+    /// （不是报错，是**假死**——最难查的失败模式）。
+    ///
+    /// # 为什么不直接给 `new_headless` 加 `#[cfg]`
+    ///
+    /// 那样会让原生调用点变成 `async`，winit 的同步初始化流程要全部
+    /// 重写。保持两个入口、共用同一个内部实现，是代价最小的做法。
+    pub async fn new_headless_async(desired: CapabilityTier) -> Result<Self, RenderError> {
+        Self::build(create_instance(), desired).await
+    }
+
+    /// 用调用方给定的 `Instance` 异步初始化（Web 上需要与 surface 共用一个实例）。
+    ///
+    /// 为什么必须共用：`Surface` 由 `Instance` 创建，而 `Surface` 的
+    /// 适配器兼容性检查只能在**同一个实例**的 adapter 上做。两个实例
+    /// 各拿各的 adapter 会得到「surface 不支持该适配器」的运行时错误。
+    pub async fn from_instance_async(
+        instance: wgpu::Instance,
+        desired: CapabilityTier,
+    ) -> Result<Self, RenderError> {
+        Self::build(instance, desired).await
+    }
+
+    /// `new_headless` 与 `new_headless_async` 的公共实现。
+    async fn build(instance: wgpu::Instance, desired: CapabilityTier) -> Result<Self, RenderError> {
+        let adapter = instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: None,
+                force_fallback_adapter: false,
+                apply_limit_buckets: false,
+            })
+            .await
+            .map_err(|e| RenderError::init(InitStage::Adapter, format!("{e}")))?;
+        Self::from_adapter(instance, adapter, desired).await
+    }
+
+    /// 用已拿到的适配器完成 Device 创建。
+    ///
+    /// Web 上适配器必须带 `compatible_surface` 请求（否则可能选到
+    /// 不能呈现到 canvas 的 GPU），所以那条路径由调用方自己请求 adapter
+    /// 再调这里。
+    pub async fn from_adapter(
+        instance: wgpu::Instance,
+        adapter: wgpu::Adapter,
+        desired: CapabilityTier,
+    ) -> Result<Self, RenderError> {
+        let capabilities = DeviceCapabilities::probe(&adapter, desired);
+        log_capabilities(&capabilities);
+        let (features, limits) = device_requirements(&adapter, capabilities.tier);
+        // **必须**用 `.await`：`pollster_block` 在 wasm 上是 panic 桩，
+        // 而这条路径正是 Web 走的。原生调用方自己包 `block_on` 即可。
+        let (device, queue) = adapter
+            .request_device(&wgpu::DeviceDescriptor {
+                label: Some("earth_rs device"),
+                required_features: features,
+                required_limits: limits,
+                memory_hints: wgpu::MemoryHints::Performance,
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| RenderError::init(InitStage::Device, format!("{e}")))?;
+        install_error_handler(&device, "context");
+        Ok(Self {
+            instance,
+            adapter,
+            device,
+            queue,
+            capabilities,
+        })
+    }
+
     /// 创建 Surface。原生与 Web 目标不同，因此用 trait 抽象。
     pub fn create_surface<'w>(
         &self,

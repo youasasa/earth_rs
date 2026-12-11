@@ -12,7 +12,7 @@
 >
 > 可选地形位移由全局量化高程图驱动，对标 Cesium `HeightmapTerrainData` 的 `heightScale` / `heightOffset` 语义，默认关闭。
 >
-> 尚未实现：真实地形数据源（当前 `TerrainProvider` 用程序化高程，与 Esri 影像不是同一套真实 DEM）、3D Tiles 的 `pnts`（点云）与 `i3dm`（实例化）解码；glTF 材质/贴图链路、Web/Android 运行后端。地球本体仍是程序化经纬网格；在线瓦片既可由平台层 Python 脚本预取到磁盘（`EARTH_ONLINE=1`），也可由 Rust 原生异步下载（`EARTH_HTTP_FETCH=1`，见下文）；后者不支持 HTTPS。
+> 尚未实现：真实地形数据源（当前 `TerrainProvider` 用程序化高程，与 Esri 影像不是同一套真实 DEM）、3D Tiles 的 `pnts`（点云）与 `i3dm`（实例化）解码；glTF 材质/贴图链路、Android 运行后端。地球本体仍是程序化经纬网格；在线瓦片既可由平台层 Python 脚本预取到磁盘（`EARTH_ONLINE=1`），也可由 Rust 原生异步下载（`EARTH_HTTP_FETCH=1`，见下文）；后者不支持 HTTPS。
 
 ---
 
@@ -430,6 +430,51 @@ P_pick = S · T · P
 
 ---
 
+## Web 运行后端（WASM + WebGPU）
+
+Web 目标之前只过 `cargo check`，没有运行入口——因为缺三样东西：canvas 获取、
+**异步** GPU 初始化、前端胶水。现在补齐了：
+
+| 文件 | 职责 |
+|---|---|
+| `crates/earth-platform/src/web.rs` | canvas 获取、`devicePixelRatio` 尺寸、异步 GPU 初始化、`fetch_bytes` |
+| `crates/earth-renderer/src/context.rs` | 新增 `new_headless_async` / `from_instance_async` / `from_adapter`（真 async，不再走 `pollster`） |
+| `apps/earth-viewer/src/wasm.rs` | `start()` / `render_frame()` / `selftest()` 三个导出，`cdylib` 目标 |
+| `web/index.html` | 页面 + `requestAnimationFrame` 循环 + 自检按钮 |
+
+```bash
+cargo install wasm-pack            # 一次性
+wasm-pack build apps/earth-viewer --target web --out-dir web/pkg
+python -m http.server -d web 8080  # 打开 http://localhost:8080
+```
+
+需要支持 WebGPU 的浏览器（Chrome/Edge 113+）。
+
+### 三个必须异步的地方
+
+1. **GPU 初始化**。原生用 `pollster::block_on`，在浏览器里会把主线程卡死——不是报错，是页面**假死**。所以加了 `new_headless_async` 与 `from_adapter`（真 `.await`）。
+2. **适配器必须带 `compatible_surface` 请求**，否则可能选到无法呈现到 canvas 的 GPU，报「surface 不支持该适配器」。
+3. **帧循环由 `requestAnimationFrame` 驱动**，不是 `setTimeout`（会被节流到 1 fps），也不是 Rust 侧的 `spawn_local`（浏览器只允许在 rAF 里提交帧）。
+
+### 一个值得记住的教训
+
+最初我判断「不能用 `wasm-bindgen-futures`，因为 0.4.80 要求 `js-sys =0.3.97`」，于是手写了几百行 Promise 桥 + 执行器。**这个判断是错的**：打开 crate 的 `Cargo.toml` 一看，0.4.80 要求的恰好是 `js-sys =0.3.107` + `wasm-bindgen =0.2.130`，与 `web-sys 0.3.107` 完全一致。
+
+核对版本约束要读 manifest，不要凭印象。手写执行器最后全删了，只留下 `web-sys` + `wasm-bindgen-futures` 的标准组合。
+
+### 与原生后端的差异
+
+| 项 | 原生 | Web |
+|---|---|---|
+| GPU 初始化 | `pollster::block_on` | `.await`（必须） |
+| 帧驱动 | winit 事件循环 | `requestAnimationFrame` |
+| HTTPS | 不支持（自写 HTTP） | 浏览器代管，天然支持 |
+| 瓦片下载 | 线程池 + 阻塞 socket | `fetch`（单线程，不能忙等） |
+
+`WebFetchTransport` 的同步 `get()` 会返回明确错误，提示改用 `fetch_bytes()`——在单线程 wasm 里忙等 = 死锁，这条差异必须显式暴露而不是假装成功。
+
+---
+
 ## 在线瓦片的原生异步下载（`EARTH_HTTP_FETCH=1`）
 
 旧路径是「Python 预取到磁盘 → Rust 查缓存」，问题在于**必须事先知道要看哪里**。
@@ -675,7 +720,7 @@ EARTH_TILES3D=1 cargo run -q -p earth-viewer -- render 640 480 116.4 39.9
 |---|---|
 | Windows / macOS / X11 | ✅ 原生窗口（winit + wgpu） |
 | Wayland | ⚠️ 需要 display handle，尚未接入 |
-| Web (WASM + WebGPU) | ⬜ 类型检查通过，运行入口待接入（需 wasm-bindgen 与异步 GPU 初始化） |
+| Web (WASM + WebGPU) | ✅ 运行入口已接入（`src/wasm.rs` + `web/index.html`），需 `wasm-pack build --target web` |
 | Android | ⬜ 待接入 |
 
 `cargo check --workspace --target wasm32-unknown-unknown` 是 CI 的一个 job，保证引擎 / 场景 / 流式 / 渲染的 API 不会意外引入只能原生编译的代码。

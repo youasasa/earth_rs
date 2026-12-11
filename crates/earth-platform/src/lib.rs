@@ -179,14 +179,23 @@ pub fn run_window(
     native::run_window(config, engine_config, source)
 }
 
-/// Web 目标上的窗口入口（占位）。
+/// Web 目标上的窗口入口。
+///
+/// 与原生不同，Web 没有「同步启动窗口」这回事：GPU 初始化是异步的，
+/// 帧循环由 `requestAnimationFrame` 驱动，两者都不能塞进一个同步函数。
+/// 所以这里返回 [`PlatformError::WebBackendNotReady`] 并带上指引，
+/// 真正的启动在 `earth-viewer` 的 wasm 入口（`start()`）。
+///
+/// `web` 模块本身是**完整可用**的（canvas / 异步 GPU / fetch），
+/// 只是入口签名不同——这是 WebGPU 编程模型的要求，不是功能缺口。
 #[cfg(target_arch = "wasm32")]
 pub fn run_window(
     _config: WindowConfig,
     _engine_config: EngineConfig,
     _source: Option<std::sync::Arc<dyn earth_engine::TileDataSource>>,
 ) -> Result<(), PlatformError> {
-    web::run_web()
+    let _ = &web::status;
+    Err(PlatformError::WebBackendNotReady)
 }
 
 /// 平台层错误。
@@ -299,8 +308,11 @@ mod tests {
 
     #[cfg(target_arch = "wasm32")]
     #[test]
-    fn web上启动窗口明确报错() {
-        let r = run_window(WindowConfig::desktop(), EngineConfig::desktop());
+    fn web上没有同步窗口入口() {
+        // Web 的启动是异步的（GPU 初始化 + rAF 循环），同步入口只能报错。
+        // 但 `web` 模块自身必须可用——用 `status()` 是否有内容来验证。
+        let r = run_window(WindowConfig::desktop(), EngineConfig::desktop(), None);
         assert!(matches!(r, Err(PlatformError::WebBackendNotReady)));
+        assert!(crate::web::status().contains("canvas"));
     }
 }

@@ -67,11 +67,30 @@ thiserror = "2.0.21"
 log = "0.4"
 
 # --- Web（由 earth-platform 按 target 条件启用）---
-wasm-bindgen = "0.2"
-wasm-bindgen-futures = "0.4"
-js-sys = "0.3"
-web-sys = "0.3"
-console_error_panic_hook = "0.1"
+#
+# 版本必须严格钉住：web-sys 0.3.107 与 wasm-bindgen-futures 0.4.80
+# 都要求 `wasm-bindgen =0.2.130` + `js-sys =0.3.107`，三者必须同步，
+# 任意一个浮动都会解析失败。
+wasm-bindgen = "=0.2.130"
+wasm-bindgen-futures = "=0.4.80"
+js-sys = "=0.3.107"
+web-sys = { version = "=0.3.107", features = [
+    "Window",
+    "Document",
+    "HtmlCanvasElement",
+    "HtmlCollection",
+    "Element",
+    "CssStyleDeclaration",
+    "DomTokenList",
+    "Node",
+    "NodeList",
+    "Navigator",
+    "Response",
+    "Request",
+    "RequestInit",
+    "Headers",
+    "console",
+] }
 
 # --- 内部 crate ---
 earth-core = { path = "crates/earth-core" }

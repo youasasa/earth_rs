@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>earth_rs — WebGPU 三维地球</title>
+<style>
+  :root { color-scheme: dark; }
+  html, body { margin: 0; height: 100%; background: #0a0e14; }
+  body {
+    display: flex; flex-direction: column;
+    font: 13px/1.6 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    color: #c8d3e0;
+  }
+  #bar {
+    display: flex; gap: 16px; align-items: center;
+    padding: 8px 14px; background: #11161f; border-bottom: 1px solid #1e2733;
+  }
+  #bar b { color: #6fb3ff; font-weight: 600; }
+  #fps { color: #7ee787; }
+  #stage { flex: 1; position: relative; display: flex; }
+  canvas {
+    margin: auto; display: block; max-width: 100%; max-height: 100%;
+    background: #05070a; border-radius: 6px;
+    box-shadow: 0 8px 40px rgba(0, 0, 0, .6);
+  }
+  #msg {
+    position: absolute; inset: auto 0 0 0; padding: 10px 14px;
+    background: rgba(10, 14, 20, .88); border-top: 1px solid #1e2733;
+    white-space: pre-wrap; max-height: 42%; overflow: auto; display: none;
+  }
+  #msg.err { color: #ff8a80; }
+  button {
+    background: #1b2534; color: #c8d3e0; border: 1px solid #2a3a52;
+    border-radius: 4px; padding: 3px 10px; cursor: pointer; font: inherit;
+  }
+  button:hover { background: #223044; }
+</style>
+</head>
+<body>
+  <div id="bar">
+    <b>earth_rs</b>
+    <span id="fps">初始化中…</span>
+    <button id="selftest">自检</button>
+    <button id="reset">重置</button>
+  </div>
+
+  <div id="stage">
+    <!-- canvas 的宽高由 Rust 侧按 devicePixelRatio 设置，
+         CSS 只负责布局，避免高分屏被拉伸糊掉。 -->
+    <canvas id="earth"></canvas>
+    <pre id="msg"></pre>
+  </div>
+
+<script type="module">
+// wasm-bindgen 生成的胶水：`wasm-pack build --target web` 产出 pkg/。
+import init, { start, render_frame, selftest, shutdown } from './pkg/earth_viewer_wasm.js';
+
+const msg = document.getElementById('msg');
+const fps = document.getElementById('fps');
+
+function show(text, isErr = false) {
+  msg.style.display = 'block';
+  msg.textContent = text;
+  msg.classList.toggle('err', isErr);
+}
+
+// 帧循环的驱动器只能是 requestAnimationFrame：
+// 浏览器只在这里允许提交帧，用 setTimeout 会被节流到 1 fps。
+let running = false;
+function loop() {
+  if (!running) return;
+  // `render_frame` 返回 false 表示已停止（surface 丢失等）。
+  if (!render_frame()) {
+    running = false;
+    fps.textContent = '已停止';
+    return;
+  }
+  requestAnimationFrame(loop);
+}
+
+async function boot() {
+  try {
+    // `init()` 加载并实例化 wasm 模块（wasm-bindgen 生成）。
+    await init();
+    // 目标 CSS 尺寸：留出上下状态栏的空间。
+    const w = Math.max(320, window.innerWidth - 48);
+    const h = Math.max(240, window.innerHeight - 140);
+    const text = await start('earth', w, h);
+    fps.textContent = text;
+    msg.style.display = 'none';
+    running = true;
+    requestAnimationFrame(loop);
+  } catch (e) {
+    // Rust 侧返回的 Err 会变成 JS Error；这比 wasm trap 可读得多。
+    show('启动失败：' + (e && e.message ? e.message : e) +
+         '\n\n浏览器需要 WebGPU（Chrome 113+ / Edge 113+）。', true);
+    running = false;
+  }
+}
+
+document.getElementById('selftest').onclick = () => {
+  try {
+    show('自检结果（JSON）：\n' + JSON.stringify(JSON.parse(selftest()), null, 2));
+  } catch (e) {
+    show('自检失败：' + e, true);
+  }
+};
+
+document.getElementById('reset').onclick = () => {
+  running = false;
+  shutdown();
+  setTimeout(boot, 50);
+};
+
+// 页面隐藏时停掉循环，省电也避免后台节流造成的假象。
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    running = false;
+  } else if (!running) {
+    running = true;
+    requestAnimationFrame(loop);
+  }
+});
+
+window.addEventListener('beforeunload', () => shutdown());
+
+boot();
+</script>
+</body>
+</html>
