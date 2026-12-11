@@ -332,10 +332,29 @@ async function boot() {
     const imagery = qs.has('imagery')
       ? qs.get('imagery')
       : './earth_equirect.png';
-    // 在线瓦片模板（可选）：给了就按需下载高清瓦片替换全局贴图。
-    //   ?tiles=http://localhost:8099/tiles/{z}/{x}/{y}.ppm
-    // 留空则只用单张全局影像。
-    tileTemplate = qs.get('tiles') || null;
+    // 在线影像瓦片模板。
+    //
+    // **默认接高德的卫星影像**（style=6 是卫星图，style=7 是路网标注）。
+    // 这让页面开箱即用：不用带任何查询参数就能看到真实卫星地图。
+    //
+    // 可被 `?tiles=` 覆盖：
+    //   ?tiles=https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{reverseY}/{x}
+    //   ?tiles=./local/{z}/{x}/{y}.png        （本地数据）
+    //   ?tiles=                              （空值 = 只用本地单张全局影像）
+    //
+    // 选高德而不是 Esri/OSM 的原因：
+    // - **OSM 在本机网络不可达**（`tile.openstreetmap.org` 三平台都连不上）；
+    // - Esri 也可用，但 URL 的行号是 TMS 顺序（从南往北），需要
+    //   `{reverseY}` 换算，默认值越简单越不容易踩错；
+    // - 高德瓦片用标准 XYZ（从北往南），且国内访问稳定。
+    //
+    // 注意：高德瓦片是 **JPEG**。Rust 侧原先只解 PNG，接在线地图时
+    // 每张瓦片都被判成「格式无法识别」丢掉——这次一并补上了 JPEG。
+    const DEFAULT_TILES =
+      'https://webst01.is.autonavi.com/appmaptile?style=6&x={x}&y={y}&z={z}';
+    // `tiles` 显式给了空值（`?tiles=`）表示「不要在线瓦片」，
+    // 与「没给这个参数」必须区分开。
+    tileTemplate = qs.has('tiles') ? qs.get('tiles') || null : DEFAULT_TILES;
     // 地形瓦片模板（可选），例如：
     //   ?dem=http://localhost:8099/dem/{z}/{x}/{y}.png   （Terrarium 编码 PNG）
     const demUrl = qs.get('dem') || null;

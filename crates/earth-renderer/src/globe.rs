@@ -300,10 +300,18 @@ pub struct ModelDraw<'a> {
 /// 纹理与绑定组必须一起持有：`BindGroup` 只保存视图引用，纹理 drop 后
 /// 采样结果未定义。
 struct FxaaTarget {
-    texture: wgpu::Texture,
+    /// 中间颜色纹理。
+    ///
+    /// **必须持有**：`BindGroup` 只保存视图引用，纹理一旦 drop，
+    /// 采样结果未定义（部分后端直接校验失败）。
+    _texture: wgpu::Texture,
     view: wgpu::TextureView,
     bind_group: wgpu::BindGroup,
-    params: wgpu::Buffer,
+    /// 参数缓冲（`inv_size` / 阈值 / `blend_max`）。
+    ///
+    /// 只在创建时写入一次，尺寸变化时随目标一起重建——所以不需要
+    /// 每次渲染再写，但**必须持有**：绑定组引用它。
+    _params: wgpu::Buffer,
     size: (u32, u32),
 }
 
@@ -1730,7 +1738,13 @@ impl GlobeRenderer {
         self.size = (width, height);
 
         // FXAA 的中间纹理必须与深度纹理同尺寸。
-        self.fxaa_target = Some(create_fxaa_target(ctx, width, height, self.color_format, &self.fxaa_bgl));
+        self.fxaa_target = Some(create_fxaa_target(
+            ctx,
+            width,
+            height,
+            self.color_format,
+            &self.fxaa_bgl,
+        ));
     }
 
     /// 开关 FXAA（测试与诊断用）。
@@ -2350,10 +2364,10 @@ fn create_fxaa_target(
     });
 
     FxaaTarget {
-        texture,
+        _texture: texture,
         view,
         bind_group,
-        params,
+        _params: params,
         size: (width, height),
     }
 }

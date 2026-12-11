@@ -39,6 +39,7 @@ pub mod glb;
 pub mod heightmap_terrain;
 pub mod i3dm;
 pub mod imagery;
+pub mod jpeg;
 pub mod png;
 pub mod pnts;
 pub mod sphere;

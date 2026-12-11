@@ -16,6 +16,17 @@ miniz_oxide.workspace = true
 earth-core.workspace = true
 earth-math.workspace = true
 earth-streaming.workspace = true
+# JPEG 解码：在线影像瓦片（高德/Esri）都是 JPEG。
+#
+# 选 zune-jpeg 而不是 `image` crate：后者会把 PNG/WebP/GIF 等一并拉进来，
+# 而本项目已有手写的 PNG 解码器，只需要补 JPEG 这一块。zune-jpeg 是纯
+# Rust、无 C 依赖，wasm32 与 Android 都能编。
+#
+# - `std`：不给就是 no_std，我们需要标准库的错误类型；
+# - `x86`：SSE2 加速的 IDCT，x86 平台上解码快 2~3 倍；其它架构
+#   自动退回纯 Rust 实现，不影响可移植性。
+zune-core = { version = "0.5", default-features = false, features = ["std"] }
+zune-jpeg = { version = "0.5.15", default-features = false, features = ["std", "x86"] }
 
 [lints]
 workspace = true

@@ -83,6 +83,33 @@ fn dispatch() -> Result<(), Box<dyn std::error::Error>> {
             };
             render_to_file(w, h, view)?;
         }
+        Some("decode-image") => {
+            // 实测图片解码：给定文件路径，打印尺寸与像素统计。
+            //
+            // 存在的理由：在线影像瓦片是 JPEG，而单元测试只能用手写的小
+            // JPEG（几百字节、系数全零）。真实瓦片的色度子采样、渐进式
+            // 扫描、EXIF 段都是单元测试覆盖不到的，必须在命令行用真数据
+            // 验一遍。
+            let path = args.get(1).ok_or("用法：decode-image <文件>")?;
+            let bytes = std::fs::read(path)?;
+            let img = earth_formats::jpeg::decode_image(&bytes)?;
+            let mut sum = [0u64; 3];
+            let n = u64::from(img.width()) * u64::from(img.height());
+            for px in img.as_slice().as_chunks::<4>().0 {
+                sum[0] += u64::from(px[0]);
+                sum[1] += u64::from(px[1]);
+                sum[2] += u64::from(px[2]);
+            }
+            println!(
+                "{}: {}×{}，均值 RGB = ({:.1}, {:.1}, {:.1})",
+                path,
+                img.width(),
+                img.height(),
+                sum[0] as f64 / n as f64,
+                sum[1] as f64 / n as f64,
+                sum[2] as f64 / n as f64
+            );
+        }
         Some("window") => run_window_mode()?,
         Some("pick") => {
             let w = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(1280);

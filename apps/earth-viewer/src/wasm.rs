@@ -1057,10 +1057,20 @@ pub fn deliver_tile(z: u32, x: u32, y: u32, bytes: &[u8]) -> bool {
         return false;
     };
 
-    // 与全局影像一致：按魔数判格式。在线瓦片常见 PNG，
-    // 部分服务（含本项目的 tools/tile_http_server.py）给 PPM。
+    // 按**魔数**判格式，不看扩展名——在线瓦片服务的路径经常名不副实。
+    //
+    // 三种格式各自出现的原因：
+    // - **JPEG**：公开影像服务（高德、Esri World Imagery）的主流格式。
+    //   早先这里只认 PNG，于是接真实在线地图时每张瓦片都被判成
+    //   「格式无法识别」丢弃，画面永远停在本地底图，而日志里只有
+    //   一行 warn——最容易被忽略的那种失败。
+    // - **PNG**：部分服务与本地预取数据。
+    // - **PPM**：`tools/tile_http_server.py` 生成的测试瓦片
+    //   （Rust 侧不想为测试引入 JPEG/PNG 编码器）。
     let decoded = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         earth_formats::png::decode_png(bytes)
+    } else if bytes.starts_with(&[0xFF, 0xD8]) {
+        earth_formats::jpeg::decode_jpeg(bytes)
     } else if bytes.starts_with(b"P6") {
         earth_formats::imagery::parse_ppm(bytes)
     } else {
