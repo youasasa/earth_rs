@@ -12,7 +12,7 @@
 >
 > 可选地形位移由全局量化高程图驱动，对标 Cesium `HeightmapTerrainData` 的 `heightScale` / `heightOffset` 语义，默认关闭。
 >
-> 尚未实现：点云渲染（`pnts` 已能解析，但渲染层只走三角形管线）、glTF 贴图采样（`baseColorTexture` 已能解码，尚未接进着色器）、Android 运行后端。地球本体仍是程序化经纬网格；在线瓦片既可由平台层 Python 脚本预取到磁盘（`EARTH_ONLINE=1`），也可由 Rust 原生异步下载（`EARTH_HTTP_FETCH=1`，见下文，**含 HTTPS**）。
+> 尚未实现：点云渲染（`pnts` 已能解析，但渲染层只走三角形管线）、glTF 贴图采样（`baseColorTexture` 已能解码，尚未接进着色器）。**Android 后端已跑通**（Vulkan Surface + 60 fps，见下文「Android」一节）。地球本体仍是程序化经纬网格；在线瓦片既可由平台层 Python 脚本预取到磁盘（`EARTH_ONLINE=1`），也可由 Rust 原生异步下载（`EARTH_HTTP_FETCH=1`，见下文，**含 HTTPS**）。
 
 ---
 
@@ -184,7 +184,7 @@ GeoExtent（Geographic 瓦片 bbox）
 | `earth-renderer` | wgpu 设备协商、管线、命令图、纹理采样与局部上传、真实绘制、1×1 ID 拾取与读回 | ✅ 完成 |
 | `earth-scene` | 场景树、Visitor、视锥剔除、LOD、命令录制 | ✅ 完成 |
 | `earth-engine` | 引擎装配、轨道相机、帧状态、影像配置、在线瓦片重投影、逐瓦片 `TerrainProvider`、地形射线拾取、GPU 会话 | ✅ 完成 |
-| `earth-platform` | winit 窗口、Surface 配置、任务执行器、瓦片磁盘缓存 | ✅ 原生桌面 / ⬜ Web·Android |
+| `earth-platform` | winit 窗口、Surface 配置、任务执行器、瓦片磁盘缓存 | ✅ 原生桌面 / ✅ Web / ✅ Android |
 | `apps/earth-viewer` | 自检 / 离屏出图 / 交互窗口 / 在线影像探测与预取 / 性能基准 / 像素拾取 | ✅ 完成 |
 
 ---
@@ -792,9 +792,43 @@ EARTH_TILES3D=1 cargo run -q -p earth-viewer -- render 640 480 116.4 39.9
 | Windows / macOS / X11 | ✅ 原生窗口（winit + wgpu） |
 | Wayland | ⚠️ 需要 display handle，尚未接入 |
 | Web (WASM + WebGPU) | ✅ 运行入口已接入（`src/wasm.rs` + `web/index.html`），需 `wasm-pack build --target web` |
-| Android | ⬜ 待接入 |
+| Android | ✅ 已跑通（NativeActivity + Vulkan） |
 
 `cargo check --workspace --target wasm32-unknown-unknown` 是 CI 的一个 job，保证引擎 / 场景 / 流式 / 渲染的 API 不会意外引入只能原生编译的代码。
+
+### Android
+
+Android 入口是 `android_main`（NativeActivity），不是 `main`，所以单独一个
+cdylib crate `apps/earth-android`。除「EventLoop 怎么构造」外，事件处理与
+渲染链路与桌面**完全共享**（`earth-platform::native::run_window_with_event_loop`）。
+
+```bash
+# 需要 Android SDK + NDK + rustup target
+rustup target add x86_64-linux-android      # 模拟器；真机用 aarch64-linux-android
+
+python tools/build_android.py                    # 构建 APK
+python tools/build_android.py --install --launch # 构建 + 装 + 启动
+python tools/build_android.py --abi arm64-v8a    # 真机
+```
+
+环境变量 `ANDROID_SDK_ROOT` / `ANDROID_NDK` 有默认值（指向本机
+`E:/Android_environment/SDK`），其它机器需要显式设置。
+
+`tools/build_android.py` 做四件事：`aapt2 link` → 以 **STORED** 方式写入
+`lib/<abi>/*.so` → `zipalign -p 4` → `apksigner sign`。顺序不能换，
+`zipalign` 必须在签名之前（否则破坏对齐），`-p 4` 不可省（Android 12+
+要求 `resources.arsc` 不压缩且 4 字节对齐）。
+
+三个 Android 特有的注意点：
+
+| 坑 | 现象 | 原因 |
+|---|---|---|
+| 不主动续帧 | 画完首帧就静止，像卡死 | 桌面靠鼠标事件驱动重绘，Android 没有鼠标 → 永远没有事件 |
+| 用 `clang.exe` 而不是 `.cmd` | `unknown target triple 'x86_64_linux_android24'` | `.cmd` 包装才会把 API 级别拼进 triple |
+| `.so` 被压缩 | 旧 Android 装不上 | 需 STORED，或 `extractNativeLibs=true` |
+
+实测（Android 14 / x86_64 模拟器 / Vulkan 1.1）：初始化日志全部走完、
+首帧呈现、稳定 **60 fps**，`.so` 8.0 MB / APK 8.1 MB。
 
 ---
 
