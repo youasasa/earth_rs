@@ -171,6 +171,14 @@ impl HeightmapTerrainData {
         self.structure
     }
 
+    /// 原始量化样本（行优先，北 → 南）。
+    ///
+    /// 给需要自己做反量化/统计的调用方（例如把真实 DEM 与程序化高程
+    /// 逐点比较）。返回切片而不是复制：样本可能有 65×65×瓦片数那么多。
+    pub fn samples(&self) -> &[u16] {
+        &self.samples
+    }
+
     /// 子瓦片位掩码。
     pub fn child_tile_mask(&self) -> u8 {
         self.child_tile_mask

@@ -30,5 +30,8 @@ assets/*.png
 assets/tiles/
 assets/tileset_demo/
 
+# wasm-pack 产物（由 tools/build_web.sh 生成）
+web/pkg/
+
 # 工程内部数据（第三方参考缓存 + 工作笔记），不随代码发布
 .workbuddy/

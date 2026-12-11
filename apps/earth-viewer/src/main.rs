@@ -289,7 +289,222 @@ fn build_engine(
     if let Some(src) = http_tile_source()? {
         engine = engine.with_tile_source(src);
     }
+    // 真实 DEM **最后**挂：它在 `apply_env_overrides` 装好程序化 provider
+    // 之后才执行，所以能正确顶替掉演示用的程序化高程。
+    attach_dem(&mut engine)?;
     Ok(engine)
+}
+
+/// 从磁盘目录加载真实 DEM 瓦片（`EARTH_DEM_DIR`）。
+///
+/// 目录约定与 `tools/fetch_tiles.py` 一致：`<dir>/terrarium/{z}/{x}/{y}.png`。
+/// 每张瓦片是 Terrarium 编码（AWS Terrain Tiles / Mapzen 的默认编码）。
+///
+/// # 为什么先读磁盘而不是直接下网络
+///
+/// 原生后端的自写 HTTP 客户端不支持 TLS，而公开 DEM 服务几乎都是 HTTPS。
+/// 磁盘路径把「下载」与「解码/渲染」解耦：下载可以用 curl / 浏览器 /
+/// Web 端 fetch，解码与渲染这段是纯 CPU、可离线验证的。
+fn attach_dem(engine: &mut Engine) -> Result<(), Box<dyn std::error::Error>> {
+    let Some(dir) = std::env::var_os("EARTH_DEM_DIR") else {
+        return Ok(());
+    };
+    let root = PathBuf::from(dir);
+    println!("  DEM：从 {} 读取 Terrarium 瓦片", root.display());
+
+    // Terrarium 的垂直分辨率是 1/256 m，用 0.25 m 量化足以保住地形细节，
+    // 同时 u16 量程覆盖 0…16383 m（足够珠峰）。
+    let structure = earth_formats::terrain::HeightmapStructure::new(0.25, 0.0)?;
+    let raster = earth_formats::terrain_rgb::TerrainRgbProvider::new(
+        "file/{z}/{x}/{y}.png",
+        14,
+        256,
+        structure,
+    )?
+    .with_name("terrarium-local");
+    let provider = std::sync::Arc::new(earth_engine::dem_terrain::DemTerrainProvider::new(
+        raster, 14, 1000.0, 1.0,
+    ));
+
+    let mut loaded = 0usize;
+    let mut h_min = f64::INFINITY;
+    let mut h_max = f64::NEG_INFINITY;
+    for entry in walk_png(&root) {
+        // 路径形如 .../<z>/<x>/<y>.png
+        let Some(y) = entry
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let Some(x) = entry
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let Some(z) = entry
+            .parent()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.parse::<u32>().ok())
+        else {
+            continue;
+        };
+
+        let Ok(bytes) = std::fs::read(&entry) else {
+            continue;
+        };
+        let Ok(img) = earth_formats::png::decode_png(&bytes) else {
+            continue;
+        };
+        // 磁盘上是 Terrarium 编码：必须用 `decode_terrarium`，
+        // 不能用 Terrain-RGB 的公式（两者差一个数量级）。
+        let heights = earth_formats::terrain_rgb::decode_terrarium(&img);
+        for &h in &heights {
+            h_min = h_min.min(h);
+            h_max = h_max.max(h);
+        }
+        // 磁盘上是 Web Mercator 的 z/x/y，本项目的四叉树是 Geographic。
+        // 两者的 level 不能直接等同：Mercator 在纬度方向只有一半瓦片，
+        // 且极区被截断。演示里取一个近似映射：
+        //
+        //   Geographic level = z，但 x 需要按经度重算、y 按纬度重算。
+        //
+        // 这里用「Mercator tile → 经纬度矩形 → Geographic tile」做精确映射，
+        // 避免出现「数据摄入了但渲染时一块都对不上」这种看起来像 bug
+        // 的现象（第一版就是直接把 z/x/y 当 Geographic 用，
+        // 结果 A/B 差异为 0——数据在缓存里但没有任何一个可见瓦片命中）。
+        let Ok(mercator_rect) =
+            earth_streaming::TileId::new(TilingScheme::WebMercator, z, x, y).and_then(|t| t.rect())
+        else {
+            continue;
+        };
+        // Mercator → 经纬度（radians），再取该矩形中心所在的 Geographic 瓦片。
+        let (lon, lat) = match mercator_to_lonlat(
+            (x as f64 + 0.5) / 2f64.powi(z as i32),
+            (y as f64 + 0.5) / 2f64.powi(z as i32),
+        ) {
+            Some(v) => v,
+            None => continue,
+        };
+        let _ = mercator_rect;
+        let geo = match geographic_tile_of(lon, lat, z) {
+            Some((gx, gy)) => (z, gx, gy),
+            None => continue,
+        };
+        let Ok(tile) = earth_streaming::TileId::new(TilingScheme::Geographic, geo.0, geo.1, geo.2)
+        else {
+            continue;
+        };
+        if provider
+            .ingest_heights(&heights, img.width(), img.height(), tile)
+            .is_ok()
+        {
+            loaded += 1;
+        }
+    }
+
+    if loaded == 0 {
+        println!("        未找到可解码的瓦片，地形保持程序化生成");
+        return Ok(());
+    }
+    println!(
+        "        已摄入 {loaded} 张瓦片，高程 [{h_min:.0}, {h_max:.0}] m（provider = {}）",
+        provider_name(&provider)
+    );
+    // 直接替换 provider：`with_terrain_provider` 会清掉全局高程图与
+    // 程序化 provider，这正是想要的——真实 DEM 优先级最高。
+    // 注意必须在 `apply_env_overrides` 之后调用，否则会被
+    // `EARTH_TERRAIN_PROVIDER` 装的程序化 provider 覆盖回去。
+    engine.set_terrain_provider(provider);
+
+    // 关键：把保底层级抬到与磁盘数据同层。
+    //
+    // LOD 默认 `min_level = 2`，全球视图只查询 L0/L2 的瓦片；
+    // 而磁盘上的 Terrarium 是 z=6。层级不匹配时 provider 会被查询、
+    // 但**一次都不会命中缓存**，画面与无地形完全一致
+    // （第一版 A/B 差异 0.00 就是这个原因）。
+    //
+    // 抬到 6 之后全球视图就是 2^6×2^5 = 4096 个瓦片——远超 `max_tiles`，
+    // 会被截断，但至少命中的那部分能真正显示出地形。真实部署应当
+    // 按「相机距离 → 目标层级」动态调 min_level，这里只做演示。
+    let mut lod = engine.config().tile_lod;
+    lod.min_level = lod.min_level.max(6);
+    lod.max_tiles = lod.max_tiles.max(512);
+    engine.set_tile_lod(lod)?;
+    Ok(())
+}
+
+/// Web Mercator 归一化坐标 `(u, v)` → 经纬度（弧度）。
+///
+/// Mercator 的 `v` 以 `[WEB_MERCATOR_MAX_LATITUDE, -WEB_MERCATOR_MAX_LATITUDE]`
+/// 为范围，纬度用反双曲正切还原。超出范围返回 `None`（极区）。
+fn mercator_to_lonlat(u: f64, v: f64) -> Option<(f64, f64)> {
+    use std::f64::consts::PI;
+    if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
+        return None;
+    }
+    let lon = (u * 2.0 - 1.0) * PI;
+    // y 从北到南：v=0 → 北。
+    let n = PI * (1.0 - 2.0 * v);
+    let lat = n.sinh().atan();
+    if !lat.is_finite() {
+        return None;
+    }
+    Some((lon, lat))
+}
+
+/// 经纬度（弧度）与层级 → Geographic 剖分的 `(x, y)`。
+///
+/// Geographic level L 是 `2L × L` 个瓦片（经度 2L 列、纬度 L 行），
+/// `y` 从南向北。
+fn geographic_tile_of(lon: f64, lat: f64, level: u32) -> Option<(u32, u32)> {
+    use std::f64::consts::PI;
+    if level > 24 {
+        return None;
+    }
+    let cols = 2u32 << level; // 2^(level+1)
+    let rows = 1u32 << level; // 2^level
+    let u = (lon + PI) / (2.0 * PI);
+    let v = (lat + PI / 2.0) / PI; // 0 = 南
+    if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
+        return None;
+    }
+    let x = (u * f64::from(cols)).floor() as u32;
+    let y = (v * f64::from(rows)).floor() as u32;
+    Some((x.min(cols - 1), y.min(rows - 1)))
+}
+
+/// 取 provider 名称（`TerrainProvider::name` 需要 trait 在作用域里）。
+fn provider_name(p: &std::sync::Arc<earth_engine::dem_terrain::DemTerrainProvider>) -> String {
+    use earth_engine::terrain::TerrainProvider as _;
+    p.name().to_owned()
+}
+
+/// 递归列出目录下所有 `.png`。
+fn walk_png(root: &std::path::Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.extension().is_some_and(|e| e == "png") {
+                out.push(p);
+            }
+        }
+    }
+    out.sort();
+    out
 }
 
 /// 给引擎挂一个内置的 3D Tiles 演示：北京上空的一栋「楼」，由 b3dm 提供。

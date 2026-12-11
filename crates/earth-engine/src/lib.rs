@@ -69,6 +69,7 @@
 //! 相机退化（正上方视角）用 up 回退处理，避免 NaN 矩阵静默污染画面。
 
 pub mod config;
+pub mod dem_terrain;
 pub mod engine;
 pub mod frame;
 pub mod online_tiles;

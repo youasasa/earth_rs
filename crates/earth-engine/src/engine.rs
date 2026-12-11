@@ -493,6 +493,37 @@ impl Engine {
         self
     }
 
+    /// 运行时调整分块 LOD 参数（真实 DEM 需要抬 `min_level`）。
+    ///
+    /// 会清空网格缓存与图集：`min_level` 变了意味着可见集彻底不同，
+    /// 旧网格与旧 slot 全部作废，留着只会浪费内存。
+    pub fn set_tile_lod(&mut self, lod: crate::config::TileLodConfig) -> Result<(), EngineError> {
+        // 校验成套自洽性（例如 min_level 不能超过 max_level）。
+        lod.validate()?;
+        self.config.tile_lod = lod;
+        self.tile_meshes.clear();
+        self.tile_delivery.clear();
+        Ok(())
+    }
+
+    /// 运行时替换逐瓦片地形 provider（真实 DEM 用）。
+    ///
+    /// 与构造期的 `EngineConfig::with_terrain_provider` 作用相同，
+    /// 但可以在引擎建好之后调用——演示入口需要「先建引擎（读环境变量
+    /// 装上程序化 provider），再加载磁盘 DEM 并顶替它」这个顺序。
+    ///
+    /// 会清空网格缓存：旧的网格是按旧高程生成的，留着会与新地形混在一起
+    /// （表现为一半山一半平地）。
+    pub fn set_terrain_provider(&mut self, provider: Arc<dyn crate::terrain::TerrainProvider>) {
+        self.config = self.config.clone().with_terrain_provider(provider);
+        self.tile_meshes.enable_terrain_provider(
+            self.config
+                .terrain_provider
+                .clone()
+                .expect("刚设置过 provider"),
+        );
+    }
+
     /// 当前是否启用逐瓦片 provider。
     pub fn terrain_provider_enabled(&self) -> bool {
         self.tile_meshes.terrain_provider_enabled()

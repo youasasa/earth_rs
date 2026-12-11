@@ -4,7 +4,7 @@
 
 对标基线：**CesiumJS 1.146**（commit `b8d3a36`）。
 
-> **项目状态：端到端链路已打通，贴上真实卫星影像，实现分块 LOD 四叉树渲染、按瓦片影像图集、按瓦片的在线影像加载与脏 slot 增量上传、完整逐瓦片 `TerrainProvider`（`childTileMask` 上采样 / **水印驱动的水面着色** / 裙边 / 地形夸张）、Cesium 式 GPU ID 拾取 + 椭球射线拾取 + 地形高程拾取，以及 **3D Tiles 树遍历**（包围体 / `ADD`·`REPLACE` 细化 / `skipLevelOfDetail` / 缓存预算与 `tileset.json` 解析）。** 9 个 crate 全部落地，能离屏渲染出带真实地表纹理的地球，并能打开原生交互窗口（左键拖拽旋转地球、右键调倾角、滚轮缩放、Esc 退出）。**564 个测试通过**，clippy 零警告，fmt 干净，`wasm32-unknown-unknown` 全 workspace 编译通过。
+> **项目状态：端到端链路已打通，贴上真实卫星影像，实现分块 LOD 四叉树渲染、按瓦片影像图集、按瓦片的在线影像加载与脏 slot 增量上传、完整逐瓦片 `TerrainProvider`（`childTileMask` 上采样 / **水印驱动的水面着色** / 裙边 / 地形夸张）、Cesium 式 GPU ID 拾取 + 椭球射线拾取 + 地形高程拾取，以及 **3D Tiles 树遍历**（包围体 / `ADD`·`REPLACE` 细化 / `skipLevelOfDetail` / 缓存预算与 `tileset.json` 解析）。** 9 个 crate 全部落地，能离屏渲染出带真实地表纹理的地球，并能打开原生交互窗口（左键拖拽旋转地球、右键调倾角、滚轮缩放、Esc 退出）。**598 个测试通过**，clippy 零警告，fmt 干净，`wasm32-unknown-unknown` 全 workspace 编译通过。
 >
 > 影像有两条来源：① `tools/fetch_imagery.py` 从 Esri World Imagery `export` 一次请求取整幅等距圆柱影像；② `EARTH_ONLINE=1` 走 `tools/fetch_tiles.py` 按瓦片下载 ArcGIS `MapServer/tile` 的 Web Mercator 瓦片，经重投影写入图集。没有数据文件时自动回退到程序化离线底图，CI 与无网环境不受影响。
 >
@@ -12,7 +12,7 @@
 >
 > 可选地形位移由全局量化高程图驱动，对标 Cesium `HeightmapTerrainData` 的 `heightScale` / `heightOffset` 语义，默认关闭。
 >
-> 尚未实现：真实地形数据源（当前 `TerrainProvider` 用程序化高程，与 Esri 影像不是同一套真实 DEM）、3D Tiles 的 `pnts`（点云）与 `i3dm`（实例化）解码；glTF 材质/贴图链路、Android 运行后端。地球本体仍是程序化经纬网格；在线瓦片既可由平台层 Python 脚本预取到磁盘（`EARTH_ONLINE=1`），也可由 Rust 原生异步下载（`EARTH_HTTP_FETCH=1`，见下文）；后者不支持 HTTPS。
+> 尚未实现：3D Tiles 的 `pnts`（点云）与 `i3dm`（实例化）解码；glTF 材质/贴图链路、Android 运行后端。地球本体仍是程序化经纬网格；在线瓦片既可由平台层 Python 脚本预取到磁盘（`EARTH_ONLINE=1`），也可由 Rust 原生异步下载（`EARTH_HTTP_FETCH=1`，见下文）；后者不支持 HTTPS。
 
 ---
 
@@ -21,7 +21,7 @@
 需要 Rust 1.90+。
 
 ```bash
-cargo test --workspace                        # 564 个测试
+cargo test --workspace                        # 598 个测试
 cargo run -p earth-viewer                     # 自检（无 GPU 也能跑）
 cargo run -p earth-viewer -- render 800 600   # 离屏渲染 → earth_render.ppm
 cargo run -p earth-viewer -- render 800 600 0 40   # 指定视线中心经纬度（度）
@@ -430,6 +430,62 @@ P_pick = S · T · P
 
 ---
 
+## 真实 DEM 地形（`EARTH_DEM_DIR`）
+
+之前的地形是程序化生成的——结构（上采样、裙边、水印、`childTileMask`）都对，
+但高程与影像不是同一套真实数据。现在接入了**真实 DEM**。
+
+| 模块 | 职责 |
+|---|---|
+| `earth-formats::png` | 最小 PNG 解码：8 位非隔行 RGB/RGBA/灰度 + 五种反滤波（Paeth 含平局优先级） |
+| `earth-formats::terrain_rgb` | Terrain-RGB 与 Terrarium 两种编码的解码、量化 |
+| `earth-engine::dem_terrain` | `DemTerrainProvider`：缓存 + 祖先上采样 + 异步摄入 |
+
+**为什么是 Terrain-RGB / Terrarium**：公开 DEM 里覆盖最广、无需密钥、
+格式最简单（三个 8 位通道装一个 24 位高程）。解码就是一行公式：
+
+```text
+Terrain-RGB:  高程 = -10000 + 0.1 * (R*256² + G*256 + B)
+Terrarium:    高程 = R*256 + G + B/256 - 32768
+```
+
+两种公式**差一个数量级**。混用会得到「高程全是三千万米」，看起来像
+坐标问题——所以代码里是两个独立函数，并有测试专门验证它们的结果显著不同。
+
+```bash
+# 下载一批 Terrarium 瓦片（AWS Terrain Tiles，无需密钥）
+mkdir -p dem_tiles/6 && for y in $(seq 22 27); do for x in $(seq 50 55); do
+  mkdir -p dem_tiles/6/$x
+  curl -sS -o dem_tiles/6/$x/$y.png \
+    "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/6/$x/$y.png"
+done; done
+
+EARTH_DEM_DIR="$PWD/dem_tiles" cargo run -q -p earth-viewer -- render 700 500
+```
+
+出图可见青藏高原隆起、海洋因压平到海平面而呈现深蓝色水面。
+
+### 三个坑
+
+1. **`0` 编码不是海拔 0**。Terrarium 的 `0` 解码是 −32768 m，Terrain-RGB 的
+   `0` 解码是 −10000 m。照字面使用，海底会变成深坑、海岸线出现垂直断崖。
+   实现里把 `[0,0,0]` 当作海平面（与 Cesium heightmap 的 0 语义一致）。
+2. **层级必须对齐**。LOD 默认 `min_level = 2`，全球视图只查询 L0/L2；而磁盘
+   数据是 z=6。层级不匹配时 provider **会被查询但一次都不命中**，画面与
+   无地形完全一致——A/B 差异 0.00 就是这么来的，比报错难查得多。
+   现在 `attach_dem` 会把 `min_level` 抬到与数据同层。
+3. **Mercator 的 z/x/y 不等于 Geographic 的 z/x/y**。前者纬度方向只有一半
+   瓦片且极区截断，直接套用会让数据映射到错误的经纬度矩形。
+
+### 与 Cesium 的差异
+
+Cesium 用浏览器 `createImageBitmap` 解码 PNG；本项目要离线可测，所以
+CPU 侧自己解（`miniz_oxide` 提供纯 Rust inflate，无 unsafe、可编译到 wasm）。
+只支持 8 位非隔行——真实瓦片全是这个格式，遇到调色板/16 位会明确报
+`UnsupportedExtension` 而不是解出错图。
+
+---
+
 ## Web 运行后端（WASM + WebGPU）
 
 Web 目标之前只过 `cargo check`，没有运行入口——因为缺三样东西：canvas 获取、
@@ -656,7 +712,7 @@ EARTH_TILES3D=1 cargo run -q -p earth-viewer -- render 640 480 116.4 39.9
 | 预加载 | `preloadAncestors` = true / `preloadSiblings` = false | `min_level` 保底细化 |
 | 影像源 | `ImageryProvider` / `UrlTemplateImageryProvider`；`ImageryLayer._reproject` 处理 Geographic↔WebMercator | `ImageryProvider` trait + `UrlTemplateImageryProvider`；`reproject_to_geographic` 做同样的重投影 |
 | 影像缓存 | `ImageryLayer` 纹理缓存 + 浏览器 HTTP 缓存 | `DiskTileCache` PPM 磁盘缓存 + 调度器 LRU 字节缓存 |
-| 地形数据 | `HeightmapTerrainData` / 逐瓦片 `requestTileGeometry` + `childTileMask`（默认 15） | 同名 `HeightmapTerrainData` + `TerrainProvider` trait，`upsample` 后代瓦片 |
+| 地形数据 | `HeightmapTerrainData` / 逐瓦片 `requestTileGeometry` + `childTileMask`（默认 15） | 同名 `HeightmapTerrainData` + `TerrainProvider` trait，`upsample` 后代瓦片；真实 DEM 见下节 |
 | 地形误差 | `getEstimatedLevelZeroGeometricErrorForAHeightmap`，level0 / `2^level` | 同公式，L0 = 626172 m（32 格点、quality=1.0） |
 | 裙边 / 水印 | `createMesh` 的 `skirtHeight` + `waterMask` | `skirt_height=1000 m`、方形 `Vec<u8>` 水印 |
 | 地形拾取 | `Globe.pick` 与地形网格求交 | `ray_mesh_intersection`（Möller–Trumbore），返回真实高程 |
@@ -729,7 +785,7 @@ EARTH_TILES3D=1 cargo run -q -p earth-viewer -- render 640 480 116.4 39.9
 
 ## 测试与 CI
 
-**564 个测试**：core 11 / math 50（含 4 个拾取视锥与椭球拾取单测）/ formats 98（含 17 个图集单测、9 个全局高程图单测、9 个逐瓦片高程数据单测、6 个地形网格单测、6 个裙边网格单测、**10 个 `tileset.json` 解析单测**）/ streaming 136（含 13 个影像 URL 模板单测、**33 个 3D Tiles 遍历单测**）/ renderer 28 + 3 影像集成 + 7 离屏集成 + 8 多瓦片绘制（含 2 个 GPU ID 拾取测试）/ scene 37 / engine 99（含 13 个 TerrainProvider / 射线求交单测、3 个 provider 缓存单测、2 个拾取会话测试）+ 1 doctest / platform 28（含 5 个瓦片磁盘缓存单测）。
+**598 个测试**：core 11 / math 50（含 4 个拾取视锥与椭球拾取单测）/ formats 98（含 17 个图集单测、9 个全局高程图单测、9 个逐瓦片高程数据单测、6 个地形网格单测、6 个裙边网格单测、**10 个 `tileset.json` 解析单测**）/ streaming 136（含 13 个影像 URL 模板单测、**33 个 3D Tiles 遍历单测**）/ renderer 28 + 3 影像集成 + 7 离屏集成 + 8 多瓦片绘制（含 2 个 GPU ID 拾取测试）/ scene 37 / engine 99（含 13 个 TerrainProvider / 射线求交单测、3 个 provider 缓存单测、2 个拾取会话测试）+ 1 doctest / platform 28（含 5 个瓦片磁盘缓存单测）。
 
 真实 GPU 相关的测试用「有设备才跑」的条件跳过（`try_ctx()` 返回 `None` 时打印跳过而不是失败），所以无显卡的 CI 也能绿。集成测试覆盖真实绘制、Reverse-Z 遮挡、读回字节序、引擎端到端出图（断言非背景像素数），以及影像上传前后的画面差异、非 256 对齐宽度、纯色纹理确实参与着色、清除影像后恢复初始帧。
 

@@ -28,6 +28,8 @@
 //! | [`tiles3d_json`] | `tileset.json` 解析：包围体 / 变换 / 细化方式 → 遍历层的 `Tileset3D` |
 //! | [`glb`] | glTF 2.0 / GLB 几何解析：容器、accessor、节点树、法线补算 |
 //! | [`b3dm`] | Batched 3D Model：头部、feature/batch table、内嵌 GLB |
+//! | [`terrain_rgb`] | 真实 DEM：Terrain-RGB / Terrarium 瓦片解码与量化 |
+//! | [`png`] | 最小 PNG 解码：8 位非隔行 RGB/RGBA/灰度 + 五种反滤波 |
 //!
 //! 后续会加：`glb`（glTF 2.0）、`b3dm` / `pnts` / `i3dm`、`quantized_mesh`。
 
@@ -36,8 +38,10 @@ pub mod b3dm;
 pub mod glb;
 pub mod heightmap_terrain;
 pub mod imagery;
+pub mod png;
 pub mod sphere;
 pub mod terrain;
+pub mod terrain_rgb;
 pub mod tile_mesh;
 pub mod tiles3d_json;
 
