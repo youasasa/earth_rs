@@ -37,6 +37,12 @@ pub struct RenderSession {
     tile_generation: u64,
     /// 上次上传的图集内容版本号，用于增量更新 GPU 纹理。
     imagery_generation: u64,
+    /// 上次上传的 3D Tiles 模型集指纹。
+    ///
+    /// `u64::MAX` 是哨兵，保证第一帧与「上一帧有模型、本帧没有」时必同步。
+    /// 不用 `tile_generation`：两者互不相干，地球瓦片不动而模型到达（或
+    /// 反之）是很常见的情形，共用一个版本号会让其中一边永远不刷新。
+    model_generation: u64,
 }
 
 impl RenderSession {
@@ -58,6 +64,7 @@ impl RenderSession {
             base_color: config.base_color,
             tile_generation: u64::MAX,
             imagery_generation: u64::MAX,
+            model_generation: u64::MAX,
         })
     }
 
@@ -89,6 +96,7 @@ impl RenderSession {
             base_color: config.base_color,
             tile_generation: u64::MAX,
             imagery_generation: u64::MAX,
+            model_generation: u64::MAX,
         })
     }
 
@@ -132,8 +140,25 @@ impl RenderSession {
             // 纹理没上传时 `has_imagery` 为 0，地表会退化成纯色
             // （本片变黑就是因为漏了这一步）。
             self.sync_imagery(engine)?;
-            self.upload_models(engine, frame)?;
+            // 模型集没变就不用重传。
+            //
+            // 每帧重建 vertex/index buffer 的代价不只是浪费：模型停在视野里
+            // 不动时（最常见的情形——地球自转或相机缓慢平移），缓存里的
+            // `Arc<TileModel>` 与变换都完全相同，重建纯属把同一批字节再
+            // 上传一次。指纹见 `visible_models_generation`。
+            let fp = visible_models_generation(frame);
+            if self.model_generation != fp {
+                self.upload_models(engine, frame)?;
+                self.model_generation = fp;
+            }
             return Ok(());
+        }
+
+        // 本帧没有模型：若上一帧有，必须把模型从 GPU 侧清掉，否则它们会
+        // 一直留在 `tiles` 里继续画（模型飞走后仍在原处）。
+        if self.model_generation != u64::MAX {
+            self.model_generation = u64::MAX;
+            self.tile_generation = u64::MAX; // 强制下面的地球路径重传
         }
 
         self.sync_imagery(engine)?;
@@ -429,6 +454,59 @@ impl RenderSession {
     /// 渲染器（只读）。
     pub fn renderer(&self) -> &GlobeRenderer {
         &self.renderer
+    }
+
+    /// 上一次真正上传到 GPU 的模型集指纹（`u64::MAX` = 当前没有模型）。
+    ///
+    /// 暴露出来是为了让「相机不动时不重复上传几何」这条优化可被测试验证：
+    /// 断言它在一串静止帧之间不变，比去数 `create_buffer` 调用次数现实。
+    pub fn model_generation(&self) -> u64 {
+        self.model_generation
+    }
+}
+
+/// 一帧可见模型集的指纹。
+///
+/// 参与计算的是「决定 GPU 内容」的全部输入：tile id、几何身份、
+/// 局部→ECEF 矩阵、以及材质色。任何一个变了都要重传；全都没变就是同一批
+/// 字节，重传毫无意义。
+///
+/// 几何身份用「顶点数 + 索引数 + 首个顶点位置 + 首个索引」而不是逐顶点
+/// 比较：逐顶点是 O(顶点数) 的，而这里每帧都要算。缓存里同一 tile 的
+/// `TileModel` 是同一个 `Arc`，两次遍历之间几何不会被改写，所以这四项
+/// 足以区分不同内容（两个不同内容的 mesh 不可能四项全同）。
+///
+/// 退化情形（碰撞）：这是**缓存键**而不是正确性判据——撞了只会让本帧
+/// 漏传一次，下一帧内容一变就恢复。因此不追求密码学强度。
+fn visible_models_generation(frame: &FrameState) -> u64 {
+    use std::hash::{Hash, Hasher};
+    // 空集必须落在哨兵上，而不是某个哈希值：调用方用哨兵表示「GPU 上
+    // 现在没有模型」。
+    if frame.visible_models.is_empty() {
+        return u64::MAX;
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for (id, model) in &frame.visible_models {
+        id.hash(&mut h);
+        for prim in &model.primitives {
+            // 几何身份：四项组合。见函数文档。
+            prim.mesh.vertices.len().hash(&mut h);
+            prim.mesh.indices.len().hash(&mut h);
+            prim.mesh
+                .vertices
+                .first()
+                .map(|v| v.position.map(f32::to_bits))
+                .hash(&mut h);
+            prim.mesh.indices.first().hash(&mut h);
+            // `[f64; 16]` 没有实现 `Hash`，按位转成 `u64` 再哈希。
+            prim.local_to_ecef.map(f64::to_bits).hash(&mut h);
+            prim.base_color.map(f32::to_bits).hash(&mut h);
+        }
+    }
+    // 哈希可能恰好等于哨兵（概率 2⁻⁶⁴，但没必要留这个洞）：挪开一格。
+    match h.finish() {
+        u64::MAX => u64::MAX - 1,
+        v => v,
     }
 }
 
@@ -834,5 +912,120 @@ mod tests {
         let pixels = session.render_offscreen(&engine, &frame).unwrap();
         assert_eq!(session.tile_count(), 1);
         assert_eq!(pixels.len(), 320 * 240 * 4);
+    }
+
+    /// 造一个只含一个三角形的模型，便于测指纹。
+    ///
+    /// `offset` 进 `local_to_ecef` 的平移列，`verts` 决定几何身份
+    /// （顶点数与首个顶点位置），两者都可独立变化。
+    fn 测试模型(
+        offset: f64,
+        color: [f32; 4],
+        verts: usize,
+    ) -> std::sync::Arc<crate::tiles3d_content::TileModel> {
+        use crate::tiles3d_content::{ModelPrimitive, TileModel};
+        use earth_formats::{Mesh, Vertex};
+        let mut mesh = Mesh::new();
+        for i in 0..verts {
+            mesh.vertices.push(Vertex {
+                position: [i as f32, 0.0, 0.0],
+                normal: [0.0, 0.0, 1.0],
+                uv: [0.0, 0.0],
+            });
+        }
+        mesh.indices = vec![0, 1, 2];
+        let mut m = [0.0f64; 16];
+        m[0] = 1.0;
+        m[5] = 1.0;
+        m[10] = 1.0;
+        m[15] = 1.0;
+        m[12] = offset;
+        std::sync::Arc::new(TileModel {
+            primitives: vec![ModelPrimitive {
+                mesh,
+                local_to_ecef: m,
+                base_color: color,
+                base_color_texture: None,
+            }],
+            origin: [offset, 0.0, 0.0],
+            triangles: 1,
+        })
+    }
+
+    /// 空模型集必须落在哨兵上，而不是某个哈希值。
+    ///
+    /// 这个哨兵是 `sync_tiles` 判断「上一帧有模型、本帧没有 → 需要清 GPU」
+    /// 的唯一依据。若空集返回普通哈希值，模型飞出视野后会永远留在画面里。
+    #[test]
+    fn 空模型集指纹是哨兵() {
+        // 不依赖 GPU：默认引擎没有挂 3D Tiles。
+        let mut engine = Engine::with_defaults().unwrap();
+        let frame = engine.update(320, 240).unwrap();
+        assert!(frame.visible_models.is_empty(), "默认引擎不该有 3D Tiles");
+        assert_eq!(
+            visible_models_generation(&frame),
+            u64::MAX,
+            "空集必须落在哨兵上，否则「模型消失」永远不会被检测到"
+        );
+    }
+
+    /// 同一份模型集指纹稳定；任何一项内容变化都必须改变指纹。
+    ///
+    /// 这是「不重复上传」这条优化的安全边界：漏检会让画面停在旧内容上，
+    /// 且不报错。四种变量各改一次，必须逐个被检测到。
+    #[test]
+    fn 模型指纹随内容变化而变化() {
+        let m = 测试模型(0.0, [1.0, 0.0, 0.0, 1.0], 3);
+
+        // 同一个模型反复取指纹必须一致，否则每帧都在重传 buffer。
+        let g1 = 指纹(&[(7, std::sync::Arc::clone(&m))]);
+        assert_ne!(g1, u64::MAX, "有模型时不能等于哨兵");
+        assert_eq!(
+            指纹(&[(7, std::sync::Arc::clone(&m))]),
+            g1,
+            "同样的模型集必须给出同样的指纹，否则优化完全失效"
+        );
+
+        // 1) tile id 变
+        assert_ne!(指纹(&[(8, m.clone())]), g1, "tile id 变了应重传");
+
+        // 2) 变换变（同一几何被挪到别处）
+        assert_ne!(
+            指纹(&[(7, 测试模型(1.0e6, [1.0, 0.0, 0.0, 1.0], 3))]),
+            g1,
+            "变换变了应重传"
+        );
+
+        // 3) 材质色变
+        assert_ne!(
+            指纹(&[(7, 测试模型(0.0, [0.0, 1.0, 0.0, 1.0], 3))]),
+            g1,
+            "材质色变了应重传"
+        );
+
+        // 4) 几何变（位置与颜色都相同，只有顶点数不同）
+        assert_ne!(
+            指纹(&[(7, 测试模型(0.0, [1.0, 0.0, 0.0, 1.0], 5))]),
+            g1,
+            "几何变了应重传"
+        );
+
+        // 5) 多一个模型
+        assert_ne!(
+            指纹(&[
+                (7, std::sync::Arc::clone(&m)),
+                (9, std::sync::Arc::clone(&m))
+            ]),
+            g1,
+            "模型数变了应重传"
+        );
+    }
+
+    /// 只在模型集内算指纹，不依赖 `FrameState` 的其它字段（相机、瓦片集等）。
+    fn 指纹(models: &[(u32, std::sync::Arc<crate::tiles3d_content::TileModel>)]) -> u64 {
+        let mut engine = Engine::with_defaults().unwrap();
+        let mut frame = engine.update(320, 240).unwrap();
+        frame.visible_models = models.to_vec();
+        visible_models_generation(&frame)
     }
 }
