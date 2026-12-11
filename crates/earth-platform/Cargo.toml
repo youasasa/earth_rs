@@ -23,6 +23,10 @@ earth-math.workspace = true
 # 属于独立交付；这里用 cfg 让 wasm32 的类型检查不新增平台依赖。
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 winit.workspace = true
+# HTTPS：浏览器里由 WebGPU/fetch 代管，原生下载器才需要自带 TLS。
+rustls.workspace = true
+webpki-roots.workspace = true
+rustls-pki-types.workspace = true
 
 # Web 后端：只在 wasm32 目标引入，原生构建完全不受影响。
 [target.'cfg(target_arch = "wasm32")'.dependencies]
@@ -34,3 +38,8 @@ wgpu.workspace = true
 
 [lints]
 workspace = true
+
+# 测试用：生成自签 CA 与服务器证书，让 HTTPS 端到端测试不依赖外网
+# 也不依赖系统证书库。只在 `cargo test` 时编译。
+[dev-dependencies]
+rcgen = "0.14"

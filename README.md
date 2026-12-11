@@ -12,7 +12,7 @@
 >
 > 可选地形位移由全局量化高程图驱动，对标 Cesium `HeightmapTerrainData` 的 `heightScale` / `heightOffset` 语义，默认关闭。
 >
-> 尚未实现：3D Tiles 的 `pnts`（点云）与 `i3dm`（实例化）解码；glTF 材质/贴图链路、Android 运行后端。地球本体仍是程序化经纬网格；在线瓦片既可由平台层 Python 脚本预取到磁盘（`EARTH_ONLINE=1`），也可由 Rust 原生异步下载（`EARTH_HTTP_FETCH=1`，见下文）；后者不支持 HTTPS。
+> 尚未实现：3D Tiles 的 `pnts`（点云）与 `i3dm`（实例化）解码；glTF 贴图链路、Android 运行后端。地球本体仍是程序化经纬网格；在线瓦片既可由平台层 Python 脚本预取到磁盘（`EARTH_ONLINE=1`），也可由 Rust 原生异步下载（`EARTH_HTTP_FETCH=1`，见下文，**含 HTTPS**）。
 
 ---
 
@@ -524,7 +524,7 @@ python -m http.server -d web 8080  # 打开 http://localhost:8080
 |---|---|---|
 | GPU 初始化 | `pollster::block_on` | `.await`（必须） |
 | 帧驱动 | winit 事件循环 | `requestAnimationFrame` |
-| HTTPS | 不支持（自写 HTTP） | 浏览器代管，天然支持 |
+| HTTPS | 支持（`rustls` + `ring`，Mozilla 根证书） | 浏览器代管，天然支持 |
 | 瓦片下载 | 线程池 + 阻塞 socket | `fetch`（单线程，不能忙等） |
 
 `WebFetchTransport` 的同步 `get()` 会返回明确错误，提示改用 `fetch_bytes()`——在单线程 wasm 里忙等 = 死锁，这条差异必须显式暴露而不是假装成功。
@@ -564,12 +564,27 @@ cargo run -q -p earth-viewer -- render 480 360
 `fetch`（浏览器只给 Promise）。那时再换，边界已经留好了——`Transport`
 是 trait，换成 async 实现不影响上层。
 
-### 自写 HTTP 客户端的取舍
+### 自写 HTTP 客户端
 
 只实现「GET 一个 URL、拿到字节」：请求行 + `Host` + `Connection: close`，
 响应支持 `Content-Length` 与 `chunked`，有头部/响应体上限与超时。
-**不支持 TLS**——`https://` 会返回明确的 `TlsUnsupported` 而不是静默失败。
-需要 HTTPS 时用前置代理终结 TLS，或让瓦片服务提供 http。
+
+传输层按类型分三档：
+
+| 类型 | 支持 | 用途 |
+|---|---|---|
+| `TcpHttpTransport` | 仅 http | 前置代理/网关终结 TLS 的部署；遇 `https://` 返回 `TlsUnsupported` |
+| `HttpsTransport` | http + https | `rustls` + `ring`，Mozilla 根证书（编译期嵌入） |
+| `DefaultTransport` | http + https | **默认**，调用方不必判断 scheme |
+
+TLS 用 `rustls` 的 `ring` 后端而不是默认的 `aws-lc-rs`：后者要编译 C
+代码（`aws-lc-sys`），Windows 上还需 NASM 才能链接。根证书用
+`webpki-roots`（编译期嵌入）而非系统证书库，保证跨平台行为一致；
+代价是企业私有 CA 签发的服务不被信任。
+
+测试用 `rcgen` 在本地起自签 CA + TLS 服务器，验证「真实握手能取回响应体」
+与「不受信任证书必须拒绝」——两者都不依赖外网，也不跳过证书校验
+（跳过校验的测试在证书链代码写坏时照样通过，等于没测）。
 
 ### 四个静默坑
 

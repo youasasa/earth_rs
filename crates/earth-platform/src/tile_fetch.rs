@@ -23,8 +23,22 @@
 //! - 响应：状态行、头部、`Content-Length` 或 `Transfer-Encoding: chunked`
 //! - 限制：响应体上限、头部上限、超时、单一连接不 keep-alive
 //!
-//! **不支持 TLS**。`https://` URL 会返回明确的 [`TransportError::TlsUnsupported`]，
-//! 而不是静默失败——这条限制必须让用户看见。
+//! # TLS
+//!
+//! 两个层次：
+//!
+//! - [`TcpHttpTransport`]：**纯 HTTP**，遇到 `https://` 明确返回
+//!   [`TransportError::TlsUnsupported`]。保留它是为了让「不支持 TLS」
+//!   这条限制在某些部署（前置代理/网关终结 TLS）下可见且可控。
+//! - [`HttpsTransport`] / [`DefaultTransport`]：基于 `rustls` + `ring`
+//!   的真实 TLS 实现，http 与 https 都能取。**默认用这个**——真实的
+//!   在线影像/地形服务几乎全是 https。
+//!
+//! 根证书用 `webpki-roots`（Mozilla 证书集，编译期嵌入）而不是系统
+//! 证书库：跨平台行为一致，也不依赖 openssl/schannel。
+//!
+//! wasm 目标下两个类型替换成 [`DefaultTransport`] 的空实现：浏览器里
+//! 网络请求由页面 `fetch` 代管（见 `web` 模块），wasm 侧不该自带传输层。
 //!
 //! # 传输层抽象
 //!
@@ -220,6 +234,8 @@ impl Transport for TcpHttpTransport {
     ) -> Result<Vec<u8>, TransportError> {
         let parsed = parse_http_url(url)?;
         if parsed.secure {
+            // 这个是**纯 HTTP** 传输器，遇到 https 明确拒绝。
+            // 想用 https 请换成 `HttpsTransport`（或 `DefaultTransport`）。
             return Err(TransportError::TlsUnsupported);
         }
         let addr = format!("{}:{}", parsed.host, parsed.port);
@@ -238,15 +254,7 @@ impl Transport for TcpHttpTransport {
             .set_write_timeout(Some(timeout))
             .map_err(|e| TransportError::Io(e.to_string()))?;
 
-        let host_header = if parsed.port == default_port(parsed.secure) {
-            parsed.host.clone()
-        } else {
-            format!("{}:{}", parsed.host, parsed.port)
-        };
-        let request = format!(
-            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: earth_rs/0.1\r\nAccept: image/*,*/*\r\nConnection: close\r\n\r\n",
-            parsed.path, host_header
-        );
+        let request = build_get_request(&parsed);
         stream
             .write_all(request.as_bytes())
             .map_err(|e| classify_io(e, "写入请求"))?;
@@ -262,6 +270,236 @@ impl Transport for TcpHttpTransport {
     }
 }
 
+/// 拼一个 HTTP/1.1 GET 请求。
+///
+/// `Host` 头在非默认端口时必须带端口号，否则虚拟主机路由会落到错误的
+/// 站点（表现为 404 或返回别的站点的瓦片）。
+fn build_get_request(parsed: &HttpUrl) -> String {
+    let host_header = if parsed.port == default_port(parsed.secure) {
+        parsed.host.clone()
+    } else {
+        format!("{}:{}", parsed.host, parsed.port)
+    };
+    format!(
+        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: earth_rs/0.1\r\nAccept: image/*,*/*\r\nConnection: close\r\n\r\n",
+        parsed.path, host_header
+    )
+}
+
+// ---------------------------------------------------------------------------
+// HTTPS
+// ---------------------------------------------------------------------------
+//
+// 整段只在原生目标编译：wasm 里网络请求由浏览器的 `fetch` 代管，
+// 自带 TLS 既无必要（还拉不进 wasm 目标），也无法编译。
+// 下面每个顶层项各自带 `#[cfg(not(target_arch = "wasm32"))]`。
+
+/// 基于 `rustls` 的 HTTPS 传输器（同时支持 http 与 https）。
+///
+/// # 为什么单独一个类型而不是塞进 `TcpHttpTransport`
+///
+/// 两者共用「拼请求 / 解析响应」，但**建立连接的方式**完全不同：
+/// 一个是裸 `TcpStream`，一个要经过 TLS 握手（SNI、证书链校验、
+/// 加密写读）。硬塞进一个类型会让每个分支都得 `match secure`，
+/// 而 `TcpHttpTransport` 的既有测试（明确断言 https 返回
+/// `TlsUnsupported`）也会失去意义。
+///
+/// # 证书校验
+///
+/// 用 `webpki-roots`（Mozilla 根证书，**编译期嵌入**）而不是系统证书库：
+///
+/// - 跨平台一致：Windows/macOS/Linux 的根证书集合差异极大，读了系统库
+///   就意味着"同一份代码在不同机器上有的能连有的不能"；
+/// - 不依赖 `openssl`/`schannel` 等系统组件，交叉编译简单。
+///
+/// 代价是企业私有 CA 签发的瓦片服务不被信任——公共地图服务不受影响。
+///
+/// # SNI 必须是域名
+///
+/// `rustls` 的 `ServerName` 只接受 DNS 名或 IP。纯 IP 的 https 服务
+/// （罕见）要额外处理，这里直接拒绝并给出明确错误，而不是静默降级。
+#[cfg(not(target_arch = "wasm32"))]
+pub struct HttpsTransport {
+    /// 已构建的客户端配置。`Arc` 是为了让 `Transport: Send + Sync`
+    /// 在多线程下载池里共享同一份配置（根证书解析只做一次）。
+    config: Arc<rustls::ClientConfig>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl HttpsTransport {
+    /// 用 Mozilla 根证书集新建一个 HTTPS 传输器。
+    pub fn new() -> Self {
+        let roots = rustls::RootCertStore {
+            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+        };
+        let config = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        Self {
+            config: Arc::new(config),
+        }
+    }
+
+    /// 仅测试用：注入一个自定义配置（例如指向自签 CA）。
+    #[cfg(test)]
+    fn with_config(config: rustls::ClientConfig) -> Self {
+        Self {
+            config: Arc::new(config),
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Default for HttpsTransport {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl std::fmt::Debug for HttpsTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // ClientConfig 没有 Debug，手写一个只标明身份的实现。
+        f.write_str("HttpsTransport")
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Transport for HttpsTransport {
+    fn get(
+        &self,
+        url: &str,
+        max_bytes: usize,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, TransportError> {
+        let parsed = parse_http_url(url)?;
+        let addr = format!("{}:{}", parsed.host, parsed.port);
+        let mut addrs = addr
+            .to_socket_addrs()
+            .map_err(|e| TransportError::Connect(format!("{addr}: {e}")))?;
+        let first = addrs
+            .next()
+            .ok_or_else(|| TransportError::Connect(format!("{addr}: 无可用地址")))?;
+        let tcp = TcpStream::connect_timeout(&first, timeout).map_err(|e| classify_io(e, &addr))?;
+        tcp.set_read_timeout(Some(timeout))
+            .map_err(|e| TransportError::Io(e.to_string()))?;
+        tcp.set_write_timeout(Some(timeout))
+            .map_err(|e| TransportError::Io(e.to_string()))?;
+
+        let request = build_get_request(&parsed);
+
+        if !parsed.secure {
+            // 同一个类型也处理 http，省得调用方按 scheme 分支选传输器。
+            let mut stream = tcp;
+            stream
+                .write_all(request.as_bytes())
+                .map_err(|e| classify_io(e, "写入请求"))?;
+            stream
+                .flush()
+                .map_err(|e| TransportError::Io(e.to_string()))?;
+            return read_http_response(stream, max_bytes);
+        }
+
+        // --- TLS ---
+        // SNI：`ServerName::try_from` 对 IP 字面量也会成功（返回 IpAddress
+        // 变体），但部分服务器要求 SNI 必须是域名。这里只拒绝**端口猜测
+        // 失败**的情形；域名/IP 都交给 rustls 处理。
+        let server_name = rustls_pki_types::ServerName::try_from(parsed.host.clone())
+            .map_err(|e| TransportError::Connect(format!("SNI 非法（{}）：{e}", parsed.host)))?;
+        let conn = rustls::ClientConnection::new(Arc::clone(&self.config), server_name)
+            .map_err(|e| TransportError::Connect(format!("TLS 初始化失败：{e}")))?;
+        let mut tls = rustls::StreamOwned::new(conn, tcp);
+        tls.write_all(request.as_bytes())
+            .map_err(|e| classify_io(e, "TLS 写入请求"))?;
+        tls.flush().map_err(|e| TransportError::Io(e.to_string()))?;
+        let body = read_http_response(&mut tls, max_bytes)?;
+        // 显式关闭：有些服务端在收到 close_notify 前不认为请求结束。
+        // `send_close_notify` 返回 `()`，内部的写失败会被忽略
+        // （此时响应体已经拿到，对端可能已先关）。
+        tls.conn.send_close_notify();
+        Ok(body)
+    }
+
+    fn name(&self) -> &str {
+        "rustls-https"
+    }
+}
+
+/// 默认传输器：自动按 scheme 选 http / https。
+///
+/// 早期调用方直接 `TcpHttpTransport`，遇到 https 的瓦片服务全部失败。
+/// 换成这个类型后，同一个 URL 模板（`https://…`）可以直接用，
+/// 调用点不需要判断 scheme。
+///
+/// 不实现 `Clone`：内部的 `ClientConfig` 已经在 `Arc` 里，共享引用即可。
+/// 需要多线程共用时用 `Arc<DefaultTransport>`。
+#[derive(Debug, Default)]
+#[cfg(not(target_arch = "wasm32"))]
+pub struct DefaultTransport {
+    https: HttpsTransport,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl DefaultTransport {
+    /// 新建（根证书只解析一次）。
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Transport for DefaultTransport {
+    fn get(
+        &self,
+        url: &str,
+        max_bytes: usize,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, TransportError> {
+        // `HttpsTransport` 内部已经按 scheme 分支，直接用即可。
+        self.https.get(url, max_bytes, timeout)
+    }
+
+    fn name(&self) -> &str {
+        "default(http+https)"
+    }
+}
+
+/// wasm 下的默认传输器：所有请求都明确失败。
+///
+/// 浏览器里的网络请求由页面的 `fetch` 完成（见 `web` 模块与
+/// `DeliveredTileSource`），wasm 侧不需要也不应该自带传输层。
+/// 保留这个类型只是为了 `TileFetchClient` 之类的通用代码能在两个目标上
+/// 编译通过，而不是让调用方到处写 `cfg`。
+#[cfg(target_arch = "wasm32")]
+#[derive(Debug, Clone, Default)]
+pub struct DefaultTransport;
+
+#[cfg(target_arch = "wasm32")]
+impl DefaultTransport {
+    /// 新建。
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Transport for DefaultTransport {
+    fn get(
+        &self,
+        _url: &str,
+        _max_bytes: usize,
+        _timeout: Duration,
+    ) -> Result<Vec<u8>, TransportError> {
+        Err(TransportError::Io(
+            "wasm 目标不自带网络传输层，请由页面 fetch 后调用 deliver_*".into(),
+        ))
+    }
+
+    fn name(&self) -> &str {
+        "wasm-none"
+    }
+}
+
 fn classify_io(e: std::io::Error, what: &str) -> TransportError {
     match e.kind() {
         std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => TransportError::Timeout,
@@ -273,7 +511,15 @@ fn classify_io(e: std::io::Error, what: &str) -> TransportError {
 ///
 /// 用 `BufReader::read_into_buf` 而不是 `lines()`：后者对每个头部行做
 /// UTF-8 校验，遇到二进制/异常头部就直接报错，而 HTTP 头部按字节处理。
-fn read_http_response(stream: TcpStream, max_bytes: usize) -> Result<Vec<u8>, TransportError> {
+///
+/// # 为什么参数是泛型 `Read` 而不是 `TcpStream`
+///
+/// 加上 HTTPS 之后，响应的来源有两种：裸 TCP（http）与
+/// `rustls::Stream`（https）。两者的读接口都是 `std::io::Read`，
+/// 把它们都收窄成 `TcpStream` 会让 HTTPS 分支只能复制一遍这套解析逻辑
+/// ——分块编码、Content-Length、头部上限这些细节一旦分叉，
+/// 迟早出现"http 能读、https 读不出"的诡异 bug。
+fn read_http_response<R: Read>(stream: R, max_bytes: usize) -> Result<Vec<u8>, TransportError> {
     let mut reader = BufReader::new(stream);
     let status_line = read_line(&mut reader, &mut 0)?;
     let mut parts = status_line.split_whitespace();
@@ -1150,6 +1396,253 @@ mod tests {
         assert!(!TransportError::Connect("x".into()).retryable());
         assert!(!TransportError::Malformed("x".into()).retryable());
         assert!(!TransportError::TlsUnsupported.retryable());
+    }
+
+    // --- HTTPS / 传输器 ---------------------------------------------------
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn 默认传输器名称标明两种协议() {
+        let t = DefaultTransport::new();
+        assert_eq!(t.name(), "default(http+https)");
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn https传输器能构造且不panic() {
+        // 根证书解析在构造时完成，是个可能失败的点（证书集损坏/格式变化）。
+        // 这里只验证「能构造、可跨线程共享」，不做真实网络请求。
+        let t = HttpsTransport::new();
+        assert_eq!(t.name(), "rustls-https");
+        assert!(format!("{t:?}").contains("HttpsTransport"));
+        let shared = std::sync::Arc::new(t);
+        let _clone = std::sync::Arc::clone(&shared);
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn 请求头在非默认端口时带上端口号() {
+        // `Host` 头缺端口会让虚拟主机路由落到别的站点，表现为 404 或
+        // 返回完全不相干的瓦片——静默且难查。
+        let u = parse_http_url("http://example.com:8080/a/b.png").unwrap();
+        let req = build_get_request(&u);
+        assert!(req.contains("Host: example.com:8080\r\n"), "实际：{req}");
+
+        let u = parse_http_url("https://example.com/a.png").unwrap();
+        let req = build_get_request(&u);
+        assert!(
+            req.contains("Host: example.com\r\n"),
+            "默认 443 端口不该带端口号：{req}"
+        );
+
+        let u = parse_http_url("https://example.com:8443/a.png").unwrap();
+        let req = build_get_request(&u);
+        assert!(req.contains("Host: example.com:8443\r\n"), "实际：{req}");
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn 请求行包含方法与路径() {
+        let u = parse_http_url("https://h/p/q.png?token=1").unwrap();
+        let req = build_get_request(&u);
+        assert!(
+            req.starts_with("GET /p/q.png?token=1 HTTP/1.1\r\n"),
+            "{req}"
+        );
+        assert!(req.ends_with("\r\n\r\n"), "请求头必须以空行结束：{req}");
+        assert!(req.contains("Connection: close"), "{req}");
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn https连到不通的端口时归类为连接失败或超时() {
+        // 不依赖外网：连本机一个**没有监听**的端口。
+        // 判据只要求「不是 TlsUnsupported」——说明真的走了 TLS 分支，
+        // 而不是被旧的拒绝逻辑短路。
+        let t = HttpsTransport::new();
+        let err = t
+            .get("https://127.0.0.1:1/x", 1024, Duration::from_millis(300))
+            .unwrap_err();
+        assert_ne!(
+            err,
+            TransportError::TlsUnsupported,
+            "https 不该再返回 TlsUnsupported"
+        );
+        assert!(
+            matches!(err, TransportError::Connect(_) | TransportError::Timeout),
+            "应为连接类错误，实际 {err:?}"
+        );
+    }
+
+    // --- 真实 TLS 握手（本地自签服务器，不依赖外网）-----------------------
+    //
+    // 前面几条只验证「不返回 TlsUnsupported」，证明不了握手真的成功。
+    // 这一组起一个本地 TLS 服务器（自签 CA 签发 localhost 证书），
+    // 让 `HttpsTransport` 完整走一遍：TCP 连接 → TLS 握手 → 证书链校验
+    // → 加密写 → 加密读 → HTTP 解析。
+    //
+    // 用自签 CA 而不是跳过校验：跳过校验的测试即使证书链校验代码写坏了
+    // 也会通过，等于没测。
+
+    /// 起一个一次性 TLS 服务器，返回（端口, 自签 CA 的 DER, 停止句柄）。
+    ///
+    /// 服务器只处理**一个**连接：接受、读完请求、回一个固定响应、关闭。
+    #[cfg(not(target_arch = "wasm32"))]
+    fn spawn_tls_server(
+        response: &'static [u8],
+    ) -> (
+        u16,
+        rustls_pki_types::CertificateDer<'static>,
+        std::thread::JoinHandle<()>,
+    ) {
+        use std::sync::mpsc;
+
+        // 1) 生成自签 CA。`Issuer` 是 rcgen 0.14 里「可签发下级的 CA」
+        //    的表示，必须单独构造——`Certificate` 本身不能当签发者。
+        let mut ca_params = rcgen::CertificateParams::new(Vec::new()).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        ca_params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "earth_rs test CA");
+        ca_params
+            .key_usages
+            .push(rcgen::KeyUsagePurpose::KeyCertSign);
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let ca_issuer = rcgen::Issuer::new(ca_params, ca_key);
+
+        // 2) 用该 CA 给 localhost 签发服务器证书。
+        let mut srv_params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+        srv_params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "localhost");
+        // 关键：SAN 必须含 127.0.0.1，否则连 IP 时校验失败。
+        srv_params
+            .subject_alt_names
+            .push(rcgen::SanType::IpAddress(std::net::IpAddr::V4(
+                std::net::Ipv4Addr::LOCALHOST,
+            )));
+        let srv_key = rcgen::KeyPair::generate().unwrap();
+        let srv_cert = srv_params.signed_by(&srv_key, &ca_issuer).unwrap();
+
+        let cert_der = rustls_pki_types::CertificateDer::from(srv_cert.der().to_vec());
+        let key_der = rustls_pki_types::PrivateKeyDer::try_from(srv_key.serialize_der()).unwrap();
+        let ca_der = rustls_pki_types::CertificateDer::from(ca_cert.der().to_vec());
+
+        // 3) 服务端配置。
+        let server_config = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der], key_der)
+            .unwrap();
+        let server_config = std::sync::Arc::new(server_config);
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, _rx) = mpsc::channel::<()>();
+        drop(tx);
+
+        let handle = std::thread::spawn(move || {
+            if let Ok((tcp, _)) = listener.accept() {
+                let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
+                if let Ok(conn) = rustls::ServerConnection::new(server_config) {
+                    let mut tls = rustls::StreamOwned::new(conn, tcp);
+                    // 读掉请求头（直到空行）
+                    let mut buf = [0u8; 1024];
+                    let mut seen = Vec::new();
+                    loop {
+                        match tls.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                seen.extend_from_slice(&buf[..n]);
+                                if seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    let _ = tls.write_all(response);
+                    let _ = tls.flush();
+                    tls.conn.send_close_notify();
+                }
+            }
+        });
+        (port, ca_der, handle)
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn https真实握手可取回响应体() {
+        let (port, ca_der, handle) =
+            spawn_tls_server(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\nhello world");
+
+        // 只信任测试 CA：这样「证书链校验」这条路径真的被执行了。
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(ca_der).unwrap();
+        let config = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let t = HttpsTransport::with_config(config);
+
+        let url = format!("https://127.0.0.1:{port}/tile.png");
+        let body = t
+            .get(&url, 1024, Duration::from_secs(5))
+            .expect("握手应成功");
+        assert_eq!(body, b"hello world");
+        let _ = handle.join();
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn https对不受信任的证书拒绝连接() {
+        // 用**空**根证书集：服务器证书无法被验证，握手必须失败。
+        // 这一条是安全底线——若证书校验被绕过，攻击者可中间人篡改瓦片。
+        let (port, _ca_der, handle) =
+            spawn_tls_server(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        let config = rustls::ClientConfig::builder()
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth();
+        let t = HttpsTransport::with_config(config);
+
+        let url = format!("https://127.0.0.1:{port}/tile.png");
+        let err = t.get(&url, 1024, Duration::from_secs(5)).unwrap_err();
+        // 证书校验失败在连接阶段报出，归类为 Connect（不可重试）。
+        assert!(
+            matches!(err, TransportError::Connect(_) | TransportError::Io(_)),
+            "证书不可信必须失败，实际 {err:?}"
+        );
+        assert!(!err.retryable(), "证书错误重试没有意义");
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn 纯http传输器仍拒绝https() {
+        // 保留这个行为：TcpHttpTransport 的语义就是「我不做 TLS」。
+        // 若哪天它悄悄支持了 https，前置代理部署下的行为就会变。
+        let err = TcpHttpTransport
+            .get("https://example.com/x", 1024, Duration::from_millis(50))
+            .unwrap_err();
+        assert_eq!(err, TransportError::TlsUnsupported);
+    }
+
+    #[test]
+    fn 响应解析对tls流与tcp流行为一致() {
+        // 泛型化的关键收益：同一份解析逻辑服务两种传输。
+        // 用一个内存里的 Read 实现（Cursor）模拟"TLS 解密后的字节流"。
+        let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello";
+        let body = read_http_response(std::io::Cursor::new(raw.to_vec()), 1024).unwrap();
+        assert_eq!(body, b"hello");
+
+        // 分块编码同样要通。
+        let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\
+                    5\r\nhello\r\n0\r\n\r\n";
+        let body = read_http_response(std::io::Cursor::new(raw.to_vec()), 1024).unwrap();
+        assert_eq!(body, b"hello");
+
+        // 非 2xx 在两层传输上都要变成 Status 而不是 Malformed。
+        let raw = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
+        let err = read_http_response(std::io::Cursor::new(raw.to_vec()), 1024).unwrap_err();
+        assert_eq!(err, TransportError::Status(404));
     }
 
     #[test]

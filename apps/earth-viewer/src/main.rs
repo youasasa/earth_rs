@@ -125,7 +125,9 @@ fn print_usage() {
     println!("  EARTH_NO_LOD=1     关闭分块 LOD（单网格基线）");
     println!("  EARTH_NO_ATLAS=1   关闭按瓦片图集（共享整幅贴图）");
     println!("  EARTH_ONLINE=1     接入按瓦片在线影像（Esri World Imagery）");
-    println!("  EARTH_HTTP_FETCH=1 Rust 原生异步下载瓦片（配合 EARTH_TILES_URL，仅 http）");
+    println!(
+        "  EARTH_HTTP_FETCH=1 Rust 原生异步下载瓦片（配合 EARTH_TILES_URL，支持 http 与 https）"
+    );
     println!("  EARTH_TERRAIN=1    启用单张全局程序化高程图（分块 LOD 下生效）");
     println!("  EARTH_TERRAIN_PROVIDER=1  启用逐瓦片 TerrainProvider（裙边/上采样/水印）");
     println!("  EARTH_NO_WATER=1   关闭 provider 的 waterMask（水面着色 A/B 用）");
@@ -246,8 +248,13 @@ fn online_source() -> Option<Arc<DiskMosaicTileSource>> {
 /// 与 `EARTH_ONLINE` 的区别：那条路径靠 Python 预取到磁盘、Rust 只读文件；
 /// 这条是 Rust 自己发 HTTP 请求、后台线程池并发、主线程零阻塞。
 ///
-/// 模板必须来自 `EARTH_TILES_URL`（`http://`，本项目不自带 TLS）。
-/// 默认指向本地回环的 PPM 服务，方便离线验证整条链路。
+/// 模板来自 `EARTH_TILES_URL`，**http 与 https 都支持**（`DefaultTransport`
+/// 会按 scheme 自动选择是否走 TLS）。默认指向本地回环的 PPM 服务，
+/// 方便离线验证整条链路。
+///
+/// `EARTH_IMAGERY_FORMAT` 可选 `ppm`（默认）/ `png`：决定下载回来的字节
+/// 按哪种格式解码。真实的公共瓦片服务多为 PNG/JPEG，而本项目内置的
+/// 解码器只覆盖 PPM 与 PNG。
 fn http_tile_source()
 -> Result<Option<Arc<dyn earth_engine::TileDataSource>>, Box<dyn std::error::Error>> {
     if std::env::var_os("EARTH_HTTP_FETCH").is_none() {
@@ -255,10 +262,13 @@ fn http_tile_source()
     }
     let template = std::env::var("EARTH_TILES_URL")
         .unwrap_or_else(|_| "http://127.0.0.1:8099/tiles/{z}/{x}/{y}.ppm".to_owned());
-    if template.starts_with("https://") {
-        return Err("EARTH_TILES_URL 是 https，但本项目不自带 TLS：请用 http 源或前置代理".into());
-    }
-    println!("  在线瓦片：Rust 原生 HTTP 下载（{template}）");
+    // 不再拒绝 https：`DefaultTransport` 内部用 rustls 处理。
+    let scheme = if template.starts_with("https://") {
+        "HTTPS（rustls）"
+    } else {
+        "HTTP"
+    };
+    println!("  在线瓦片：Rust 原生 {scheme} 下载（{template}）");
     println!("            并发 {} / 超时 8 s / 队列 512", 20);
     let provider = UrlTemplateImageryProvider::new(&template, TilingScheme::WebMercator, 19, 256)?;
     let cfg = earth_platform::FetcherConfig {
@@ -267,7 +277,10 @@ fn http_tile_source()
     };
     let src = earth_platform::tile_fetch::AsyncTileSource::new(
         provider,
-        Arc::new(earth_platform::TcpHttpTransport),
+        // 用 DefaultTransport 而不是 TcpHttpTransport：真实的在线影像
+        // 服务（ArcGIS / Esri / 天地图…）几乎全是 https，纯 HTTP 传输器
+        // 会在遇到 https URL 时返回 TlsUnsupported，等于在线功能不可用。
+        Arc::new(earth_platform::DefaultTransport::new()),
         cfg,
     )?;
     Ok(Some(Arc::new(src)))

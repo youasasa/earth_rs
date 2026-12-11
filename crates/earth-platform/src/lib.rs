@@ -68,9 +68,11 @@ pub use surface::{
     SurfaceInfo, SurfaceOptions, choose_present_mode, choose_surface_format, configure_surface,
     validate_surface_size,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use tile_fetch::HttpsTransport;
 pub use tile_fetch::{
-    FetchJob, FetchResult, FetcherConfig, HttpUrl, LoopbackTransport, TcpHttpTransport,
-    TileFetcher, Transport, TransportError,
+    DefaultTransport, FetchJob, FetchResult, FetcherConfig, HttpUrl, LoopbackTransport,
+    TcpHttpTransport, TileFetcher, Transport, TransportError,
 };
 pub use tiles::{DiskMosaicTileSource, DiskTileCache, POLAR_ICE};
 pub use window::{
