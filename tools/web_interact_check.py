@@ -305,6 +305,55 @@ def main() -> int:
         if dlon2 > 1e-6:
             failures.append(f"右键拖拽不该移动视线中心，实际 |Δlon|={dlon2:.6f}°")
 
+        # --- 2b) 右键菜单必须被吃掉 ---
+        #
+        # 用户描述：「右键拖拽时浏览器的右键菜单也一起弹出来」。
+        #
+        # # 为什么不用 CDP 的 dispatchMouseEvent 验证
+        #
+        # `Input.dispatchMouseEvent` 只走浏览器的输入管线，**不会派发
+        # `contextmenu`**——原生菜单在浏览器内核之外，CDP 也看不到它弹没弹。
+        # 早先按这条路写，探测数组永远是空的，等于什么都没验证却"通过"了。
+        #
+        # 改成在页面里手工 `new MouseEvent('contextmenu', {bubbles, cancelable})`
+        # 并 dispatch。`cancelable: true` 是必须的——只有 cancelable 的事件
+        # 才能被 `preventDefault()` 标记为 `defaultPrevented`，非 cancelable
+        # 的事件即使调了 preventDefault 也读不出效果。
+        probe_js = """
+        (x, y) => {
+          const t = document.elementFromPoint(x, y) || document.body;
+          const ev = new MouseEvent('contextmenu', {
+            bubbles: true, cancelable: true, view: window,
+            clientX: x, clientY: y, button: 2
+          });
+          t.dispatchEvent(ev);
+          return { prevented: ev.defaultPrevented, on: t.id || t.tagName };
+        }
+        """
+        inside = cdp.eval(f"({probe_js})({px}, {py})")
+        print("\n[右键菜单拦截]")
+        print(
+            f"  画布内 @({px:.0f},{py:.0f}) 命中 {inside['on']}，"
+            f"defaultPrevented={inside['prevented']}"
+        )
+        if not inside["prevented"]:
+            failures.append(
+                "画布内右键时 contextmenu 的默认行为没有被取消，"
+                "浏览器右键菜单会弹出来打断拖拽"
+            )
+
+        # 画布**外**（顶栏）应当保持浏览器默认行为，不能把整页右键都禁掉。
+        bar_y = max(cy - ch / 2 - 30, 5)
+        outside = cdp.eval(f"({probe_js})({cx + 20}, {bar_y})")
+        print(
+            f"  画布外 @({cx + 20:.0f},{bar_y:.0f}) 命中 {outside['on']}，"
+            f"defaultPrevented={outside['prevented']}"
+        )
+        if outside["prevented"]:
+            failures.append(
+                "画布外的右键也被禁用了，会破坏页面其他区域的正常右键菜单"
+            )
+
         # --- 3) 滚轮向上：应拉近 ---
         before_zoom = after_orbit
         wheel(cdp, px, py, -100)  # deltaY < 0 = 向上滚

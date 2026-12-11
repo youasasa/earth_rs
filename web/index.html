@@ -386,14 +386,47 @@ const CURSOR_PAN = 'grabbing';
 const CURSOR_ORBIT = 'move';
 canvas.style.cursor = CURSOR_IDLE;
 
-// 右键菜单会挡住右键拖拽，整个画布上禁掉。
-canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+// --- 右键菜单：三层拦截 ---------------------------------------------------
+//
+// 早期只在 canvas 上 `addEventListener('contextmenu', preventDefault)`，
+// 结果右键拖拽时浏览器菜单照样弹出来，还会打断拖拽。原因是：
+//
+// 1. `contextmenu` 与 `pointerdown` 是**两个独立事件**，在 pointerdown 里
+//    调 preventDefault 拦不住菜单。
+// 2. `setPointerCapture` 只影响 pointer 系列事件，**不影响** `contextmenu`
+//    的派发位置——菜单仍按指针的实际坐标判断。
+// 3. 右键按下后如果先发生了一次 `pointerup`（哪怕只是捕获释放），
+//    浏览器就会在该位置弹菜单。
+//
+// 所以这里挂到 document 上，用坐标判断是否在画布内：在画布内一律吃掉，
+// 画布外（顶栏等）保持浏览器的默认行为，不影响别处的正常使用。
+function pointInCanvas(clientX, clientY) {
+  const r = canvas.getBoundingClientRect();
+  return clientX >= r.left && clientX <= r.right &&
+         clientY >= r.top && clientY <= r.bottom;
+}
+
+document.addEventListener('contextmenu', (e) => {
+  if (pointInCanvas(e.clientX, e.clientY)) {
+    e.preventDefault();
+    e.stopPropagation();
+  }
+}, { capture: true });
+
+// `auxclick` 是鼠标中键/右键 click 的现代事件；右键在部分平台会触发，
+// 不拦的话可能触发「在新标签页打开链接」之类的行为。
+canvas.addEventListener('auxclick', (e) => {
+  if (e.button === 2) e.preventDefault();
+});
 
 let activePointer = null;
 
 canvas.addEventListener('pointerdown', (e) => {
   // 只处理主键（左）与次键（右）。中键留给浏览器（滚轮点击新标签页）。
   if (e.button !== 0 && e.button !== 2) return;
+  // 右键：阻止默认行为。虽然 contextmenu 已在 document 上拦了，
+  // 这里再挡一次能避免 pointerdown 触发的选区/拖拽启动等副作用。
+  if (e.button === 2) e.preventDefault();
   // `setPointerCapture` 让指针移出 canvas 后仍能收到事件——否则快速拖拽
   // 一旦划出画布就"卡住"，必须重新按下，体验很差。
   canvas.setPointerCapture(e.pointerId);
@@ -401,7 +434,6 @@ canvas.addEventListener('pointerdown', (e) => {
   canvas.style.cursor = e.button === 0 ? CURSOR_PAN : CURSOR_ORBIT;
   // 第三个参数是 MouseEvent.button：0 = 左（平移），2 = 右（倾斜）。
   pointer_down(e.clientX, e.clientY, e.button);
-  e.preventDefault();
 });
 
 canvas.addEventListener('pointermove', (e) => {
@@ -411,15 +443,26 @@ canvas.addEventListener('pointermove', (e) => {
 });
 
 const endDrag = (e) => {
+  // 只有真的在拖动时才收尾。`pointerup` 可能在别处按下、指针滑进画布后
+  // 才到达这里；那时 Rust 侧本来就没有拖拽状态，不必也不该重置。
+  if (activePointer === null) return;
   canvas.style.cursor = CURSOR_IDLE;
   pointer_up();
-  if (activePointer !== null && canvas.hasPointerCapture(activePointer)) {
+  if (canvas.hasPointerCapture(activePointer)) {
     canvas.releasePointerCapture(activePointer);
   }
   activePointer = null;
 };
 canvas.addEventListener('pointerup', endDrag);
 canvas.addEventListener('pointercancel', endDrag);
+
+// 兜底：指针在画布外松开时 `pointerup` 可能落在 document 上（例如
+// 快速右键按下后立刻移出画布）。不补这一条，Rust 侧会一直保留拖拽状态，
+// 之后鼠标一动地球就自己转。
+window.addEventListener('pointerup', endDrag);
+window.addEventListener('blur', () => {
+  if (activePointer !== null) endDrag(null);
+});
 
 canvas.addEventListener('wheel', (e) => {
   // 阻止页面整体滚动，否则滚轮会同时缩地球和滚页面。
