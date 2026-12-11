@@ -66,6 +66,41 @@ pub struct GlbPrimitive {
     pub primitive_index: usize,
     /// 来自哪个节点的 mesh 下标，便于诊断。
     pub mesh_index: usize,
+    /// 材质（颜色）。`None` 表示该 primitive 没引用材质。
+    pub material: Option<GlbMaterial>,
+}
+
+/// glTF 材质里我们关心的部分。
+///
+/// # 范围
+///
+/// 只取 `pbrMetallicRoughness.baseColorFactor`——它是「这个模型是什么颜色」
+/// 的答案，而且**不需要任何贴图解码**。贴图（`baseColorTexture`）、金属度、
+/// 粗糙度、法线贴图都不解析：
+///
+/// - 贴图需要 PNG/JPEG 解码器与 UV 采样，属于另一个量级的工程；
+/// - 金属度/粗糙度只有在有 PBR 光照模型时才有意义，本项目是不走 PBR 的
+///   简单着色。
+///
+/// 这个取舍的收益很直接：真实 tileset 里绝大多数模型靠 `baseColorFactor`
+/// 就能区分（红屋顶、绿树、灰墙），而早先不读它时**所有模型都是同一个
+/// 颜色**，看起来像渲染错误。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GlbMaterial {
+    /// 基色 RGBA。
+    ///
+    /// glTF 规范规定 `baseColorFactor` 本身就是**线性**值，不需要再做
+    /// sRGB → 线性转换（只有 `baseColorTexture` 的像素是 sRGB）。
+    pub base_color: [f32; 4],
+    /// 是否双面渲染（`doubleSided`）。本项目暂不消费，保留以便将来剔除背面。
+    pub double_sided: bool,
+    /// 材质在 `materials` 数组里的下标（诊断用）。
+    pub index: usize,
+}
+
+impl GlbMaterial {
+    /// glTF 规范里 `baseColorFactor` 的默认值（白色，不改变物体本色）。
+    pub const DEFAULT_BASE_COLOR: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
 }
 
 /// GLB 解析结果。
@@ -234,6 +269,11 @@ fn parse_gltf(root: &Value, bin: &[u8]) -> Result<GlbSnippet, FormatError> {
         views,
         accessors,
         meshes,
+        materials: root
+            .get("materials")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]),
     };
 
     let mut primitives = Vec::new();
@@ -284,6 +324,44 @@ struct Ctx<'a> {
     views: &'a [Value],
     accessors: &'a [Value],
     meshes: &'a [Value],
+    /// `materials` 数组。空数组与缺失等价——两者都表示「没有材质」。
+    materials: &'a [Value],
+}
+
+/// 解析 `materials[index]`，只取 `baseColorFactor` 与 `doubleSided`。
+///
+/// 缺失字段一律按 glTF 默认值：`baseColorFactor` = 白，
+/// `doubleSided` = false。**越界的下标不报错**——规范要求它合法，
+/// 但导出器出错时会出现，此时退化为「无材质」比让整个 tile 失败好。
+fn parse_material(materials: &[Value], index: usize) -> Option<GlbMaterial> {
+    let m = materials.get(index)?;
+    let mut color = GlbMaterial::DEFAULT_BASE_COLOR;
+    if let Some(f) = m
+        .get("pbrMetallicRoughness")
+        .and_then(|p| p.get("baseColorFactor"))
+        .and_then(Value::as_array)
+        && f.len() >= 3
+    {
+        // 规范要求 4 个分量；只给 3 个（部分导出器）时 alpha 按 1 处理。
+        for (i, v) in f.iter().take(4).enumerate() {
+            if let Some(x) = v.as_f64()
+                && x.is_finite()
+            {
+                color[i] = x.clamp(0.0, 1.0) as f32;
+            }
+        }
+        if f.len() == 3 {
+            color[3] = 1.0;
+        }
+    }
+    Some(GlbMaterial {
+        base_color: color,
+        double_sided: m
+            .get("doubleSided")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        index,
+    })
 }
 
 fn walk_node(
@@ -318,11 +396,18 @@ fn walk_node(
             .ok_or_else(|| FormatError::Malformed(format!("mesh {mi} 缺少 primitives")))?;
         for (pi, prim) in prims.iter().enumerate() {
             if let Some(mesh) = build_primitive(ctx, prim)? {
+                // `material` 是 primitive 级别的字段（同一 mesh 的不同
+                // primitive 可以有不同材质，例如车身与车窗）。
+                let material = prim
+                    .get("material")
+                    .and_then(Value::as_u64)
+                    .and_then(|i| parse_material(ctx.materials, i as usize));
                 out.push(GlbPrimitive {
                     mesh,
                     world,
                     primitive_index: pi,
                     mesh_index: mi,
+                    material,
                 });
             }
         }
@@ -1408,5 +1493,161 @@ mod tests {
         assert_eq!(s.primitives[1].world[12], 5.0);
         // 共享的 mesh 数据相同
         assert_eq!(s.primitives[0].mesh.vertices, s.primitives[1].mesh.vertices);
+    }
+
+    // --- 材质 -------------------------------------------------------------
+
+    /// 带 `materials` 的三角形：primitive 引用材质 0。
+    fn triangle_with_material(material_json: &str) -> String {
+        format!(
+            r#"{{
+              "asset": {{ "version": "2.0" }},
+              "scene": 0,
+              "scenes": [{{ "nodes": [0] }}],
+              "nodes": [{{ "mesh": 0 }}],
+              "materials": [{material_json}],
+              "meshes": [{{ "primitives": [{{
+                  "attributes": {{ "POSITION": 0 }},
+                  "indices": 1,
+                  "material": 0
+              }}] }}],
+              "accessors": [
+                {{ "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3" }},
+                {{ "bufferView": 1, "componentType": 5123, "count": 3, "type": "SCALAR" }}
+              ],
+              "bufferViews": [
+                {{ "buffer": 0, "byteOffset": 0, "byteLength": 36 }},
+                {{ "buffer": 0, "byteOffset": 36, "byteLength": 6 }}
+              ],
+              "buffers": [{{ "byteLength": 42 }}]
+            }}"#
+        )
+    }
+
+    fn triangle_bin_with_indices() -> Vec<u8> {
+        let mut bin = Vec::new();
+        for v in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            for c in v {
+                bin.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        for i in [0u16, 1, 2] {
+            bin.extend_from_slice(&i.to_le_bytes());
+        }
+        bin
+    }
+
+    #[test]
+    fn 解析基色因子() {
+        let json = triangle_with_material(
+            r#"{ "pbrMetallicRoughness": { "baseColorFactor": [0.8, 0.2, 0.1, 1.0] } }"#,
+        );
+        let s = parse_glb(&build_glb(&json, &triangle_bin_with_indices())).unwrap();
+        let m = s.primitives[0].material.expect("应解析出材质");
+        assert_eq!(m.base_color, [0.8, 0.2, 0.1, 1.0]);
+        assert_eq!(m.index, 0);
+        assert!(!m.double_sided);
+    }
+
+    #[test]
+    fn 没有材质时是白色而不是丢弃() {
+        // 材质缺失 → `None`。调用方用 `DEFAULT_BASE_COLOR` 兜底，
+        // 白色在乘法着色下等于「不改变本色」，与 glTF 默认值一致。
+        let json = r#"{
+          "asset": { "version": "2.0" },
+          "scenes": [{ "nodes": [0] }],
+          "nodes": [{ "mesh": 0 }],
+          "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 } }] }],
+          "accessors": [{ "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3" }],
+          "bufferViews": [{ "buffer": 0, "byteLength": 36 }],
+          "buffers": [{ "byteLength": 36 }]
+        }"#;
+        let s = parse_glb(&build_glb(json, &[0u8; 36])).unwrap();
+        assert!(s.primitives[0].material.is_none());
+        assert_eq!(GlbMaterial::DEFAULT_BASE_COLOR, [1.0, 1.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn 材质缺基色字段时用白色默认() {
+        // 有 materials 条目但没写 pbrMetallicRoughness：按规范 baseColorFactor
+        // 默认 [1,1,1,1]，不能因此认为「没有材质」。
+        let json = triangle_with_material(r#"{ "doubleSided": true }"#);
+        let s = parse_glb(&build_glb(&json, &triangle_bin_with_indices())).unwrap();
+        let m = s.primitives[0].material.expect("应解析出材质");
+        assert_eq!(m.base_color, [1.0, 1.0, 1.0, 1.0]);
+        assert!(m.double_sided);
+    }
+
+    #[test]
+    fn 材质缺alpha分量时补1() {
+        // 部分导出器只给 RGB 三个分量。alpha 必须补 1，否则模型全透明。
+        let json = triangle_with_material(
+            r#"{ "pbrMetallicRoughness": { "baseColorFactor": [0.3, 0.6, 0.9] } }"#,
+        );
+        let s = parse_glb(&build_glb(&json, &triangle_bin_with_indices())).unwrap();
+        let m = s.primitives[0].material.expect("应解析出材质");
+        assert_eq!(m.base_color, [0.3, 0.6, 0.9, 1.0]);
+    }
+
+    #[test]
+    fn 越界材质下标退化为无材质而不是整体失败() {
+        // 规范要求 material 下标合法，但导出器出错时会出现越界。
+        // 让它退化成「无材质」比整个 tile 解析失败好得多。
+        let json = r#"{
+          "asset": { "version": "2.0" },
+          "scenes": [{ "nodes": [0] }],
+          "nodes": [{ "mesh": 0 }],
+          "materials": [{ "pbrMetallicRoughness": { "baseColorFactor": [1, 0, 0, 1] } }],
+          "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 }, "material": 7 }] }],
+          "accessors": [{ "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3" }],
+          "bufferViews": [{ "buffer": 0, "byteLength": 36 }],
+          "buffers": [{ "byteLength": 36 }]
+        }"#;
+        let s = parse_glb(&build_glb(json, &[0u8; 36])).unwrap();
+        assert_eq!(s.primitives.len(), 1, "越界材质不该让 primitive 丢失");
+        assert!(s.primitives[0].material.is_none());
+    }
+
+    #[test]
+    fn 同一mesh的不同primitive可以有自己的材质() {
+        // glTF 允许一个 mesh 的多个 primitive 各引用不同材质
+        // （典型例子：车身与车窗）。不能按 mesh 缓存材质。
+        let json = r#"{
+          "asset": { "version": "2.0" },
+          "scenes": [{ "nodes": [0] }],
+          "nodes": [{ "mesh": 0 }],
+          "materials": [
+            { "pbrMetallicRoughness": { "baseColorFactor": [1, 0, 0, 1] } },
+            { "pbrMetallicRoughness": { "baseColorFactor": [0, 0, 1, 1] } }
+          ],
+          "meshes": [{ "primitives": [
+            { "attributes": { "POSITION": 0 }, "material": 0 },
+            { "attributes": { "POSITION": 0 }, "material": 1 }
+          ] }],
+          "accessors": [{ "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3" }],
+          "bufferViews": [{ "buffer": 0, "byteLength": 36 }],
+          "buffers": [{ "byteLength": 36 }]
+        }"#;
+        let s = parse_glb(&build_glb(json, &[0u8; 36])).unwrap();
+        assert_eq!(s.primitives.len(), 2);
+        assert_eq!(
+            s.primitives[0].material.unwrap().base_color,
+            [1.0, 0.0, 0.0, 1.0]
+        );
+        assert_eq!(
+            s.primitives[1].material.unwrap().base_color,
+            [0.0, 0.0, 1.0, 1.0]
+        );
+    }
+
+    #[test]
+    fn 超范围的颜色分量被钳制() {
+        // 规范要求 [0,1]，但导出器可能给出越界值；不钳制会变成 HDR 过曝。
+        let json = triangle_with_material(
+            r#"{ "pbrMetallicRoughness": { "baseColorFactor": [2.5, -1.0, 0.5, 9.0] } }"#,
+        );
+        let s = parse_glb(&build_glb(&json, &triangle_bin_with_indices())).unwrap();
+        let m = s.primitives[0].material.expect("应解析出材质");
+        assert_eq!(m.base_color, [1.0, 0.0, 0.5, 1.0]);
     }
 }

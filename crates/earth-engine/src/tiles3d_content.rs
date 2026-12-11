@@ -119,6 +119,11 @@ pub struct ModelPrimitive {
     ///
     /// 注意这里**不含**相机相对变换：那是每帧变化的，放在渲染层算。
     pub local_to_ecef: [f64; 16],
+    /// 模型的基色 RGBA（来自 glTF `materials[].pbrMetallicRoughness.baseColorFactor`）。
+    ///
+    /// 没有材质时是白色 `[1,1,1,1]`——白色在乘法着色下等于「不改变本色」，
+    /// 这与 glTF 规范的默认值一致，也让没有材质的模型保持旧行为。
+    pub base_color: [f32; 4],
 }
 
 /// 3D Tiles 模型内容缓存。
@@ -317,6 +322,12 @@ pub fn build_tile_model(
         primitives.push(ModelPrimitive {
             mesh: prim.mesh.clone(),
             local_to_ecef: compose(prim, tile_transform),
+            // 没有材质走白色：白色乘任何纹理/底色都不改变结果，
+            // 与 glTF 的默认 `baseColorFactor` 语义一致。
+            base_color: prim
+                .material
+                .map(|m| m.base_color)
+                .unwrap_or(earth_formats::glb::GlbMaterial::DEFAULT_BASE_COLOR),
         });
     }
     Ok(TileModel {

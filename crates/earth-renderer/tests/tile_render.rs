@@ -648,11 +648,13 @@ fn 模型瓦片各自带变换绘制到正确位置() {
             mesh: &box_mesh,
             transform: translation_matrix(west),
             relative: west_rel,
+            base_color: COLOR,
         },
         ModelDraw {
             mesh: &box_mesh,
             transform: translation_matrix(east),
             relative: east_rel,
+            base_color: COLOR,
         },
     ];
     r.upload_models(&ctx, &models, COLOR).expect("上传应成功");
@@ -687,6 +689,7 @@ fn 单个模型放在视野中心时覆盖画面中心() {
         mesh: &box_mesh,
         transform: translation_matrix(center),
         relative: rel,
+        base_color: COLOR,
     }];
     r.upload_models(&ctx, &models, COLOR).expect("上传应成功");
     let pixels = render_pixels(&ctx, &r, &cam);
@@ -750,6 +753,7 @@ fn 模型管线不采地球影像且地球共存时都可见() {
         mesh: &box_mesh,
         transform: translation_matrix(box_center),
         relative: model_rel,
+        base_color: COLOR,
     }];
     r.upload_models_with_globe(&ctx, &draws, &[&globe], COLOR)
         .expect("上传应成功");

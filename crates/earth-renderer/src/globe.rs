@@ -248,6 +248,12 @@ pub struct ModelDraw<'a> {
     /// 注意这里的 `O` 应当是**该 tile 的平移原点**，不是地球中心：
     /// 用地球中心会算出一个百万米级的平移，再降 f32 就有米级误差。
     pub relative: earth_math::relative::RelativeTransform,
+    /// 模型基色 RGBA（线性空间）。来自 glTF 材质的 `baseColorFactor`。
+    ///
+    /// 早先所有模型共用 `base_color` 一个颜色，真实 tileset 里看起来
+    /// 像"整片模型被涂成同一种颜色"。逐基元带自己的颜色后才能区分
+    /// 屋顶、墙体、植被。
+    pub base_color: [f32; 4],
 }
 
 /// 单个物体 uniform 的字节数（`ObjectUniform` 是 96 字节，见下）。
@@ -1118,7 +1124,7 @@ impl GlobeRenderer {
             let slot = slot_base + i;
             let idx = globe.len() + i;
             tiles[idx].object_offset = (slot as u32) * BINDING_ALIGNMENT as u32;
-            let u = ObjectUniform::with_asset(m.transform, &m.relative, color);
+            let u = ObjectUniform::with_asset(m.transform, &m.relative, m.base_color);
             let bytes = bytemuck::bytes_of(&u);
             let at = slot * BINDING_ALIGNMENT as usize;
             data[at..at + bytes.len()].copy_from_slice(bytes);

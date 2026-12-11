@@ -241,6 +241,8 @@ impl RenderSession {
                     mesh: meshes[cursor],
                     transform: prim.local_to_ecef,
                     relative,
+                    // 逐基元材质色：来自 glTF `baseColorFactor`。
+                    base_color: prim.base_color,
                 });
                 cursor += 1;
             }
