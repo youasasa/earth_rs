@@ -38,7 +38,7 @@ use earth_math::camera::Camera;
 use earth_math::ellipsoid::{Cartographic, Ellipsoid};
 use earth_platform::{DiskMosaicTileSource, DiskTileCache, Platform, WindowConfig};
 use earth_renderer::{CapabilityTier, RenderContext};
-use earth_streaming::{TilingScheme, arcgis_world_imagery, tile_at};
+use earth_streaming::{TilingScheme, UrlTemplateImageryProvider, arcgis_world_imagery, tile_at};
 use glam::DVec3;
 
 /// 在线影像资源路径（由 `tools/fetch_imagery.py` 从 Esri World Imagery 获取）。
@@ -125,6 +125,7 @@ fn print_usage() {
     println!("  EARTH_NO_LOD=1     关闭分块 LOD（单网格基线）");
     println!("  EARTH_NO_ATLAS=1   关闭按瓦片图集（共享整幅贴图）");
     println!("  EARTH_ONLINE=1     接入按瓦片在线影像（Esri World Imagery）");
+    println!("  EARTH_HTTP_FETCH=1 Rust 原生异步下载瓦片（配合 EARTH_TILES_URL，仅 http）");
     println!("  EARTH_TERRAIN=1    启用单张全局程序化高程图（分块 LOD 下生效）");
     println!("  EARTH_TERRAIN_PROVIDER=1  启用逐瓦片 TerrainProvider（裙边/上采样/水印）");
     println!("  EARTH_NO_WATER=1   关闭 provider 的 waterMask（水面着色 A/B 用）");
@@ -240,6 +241,38 @@ fn online_source() -> Option<Arc<DiskMosaicTileSource>> {
     )))
 }
 
+/// 构造**真正走网络**的瓦片源（`EARTH_HTTP_FETCH=1`）。
+///
+/// 与 `EARTH_ONLINE` 的区别：那条路径靠 Python 预取到磁盘、Rust 只读文件；
+/// 这条是 Rust 自己发 HTTP 请求、后台线程池并发、主线程零阻塞。
+///
+/// 模板必须来自 `EARTH_TILES_URL`（`http://`，本项目不自带 TLS）。
+/// 默认指向本地回环的 PPM 服务，方便离线验证整条链路。
+fn http_tile_source()
+-> Result<Option<Arc<dyn earth_engine::TileDataSource>>, Box<dyn std::error::Error>> {
+    if std::env::var_os("EARTH_HTTP_FETCH").is_none() {
+        return Ok(None);
+    }
+    let template = std::env::var("EARTH_TILES_URL")
+        .unwrap_or_else(|_| "http://127.0.0.1:8099/tiles/{z}/{x}/{y}.ppm".to_owned());
+    if template.starts_with("https://") {
+        return Err("EARTH_TILES_URL 是 https，但本项目不自带 TLS：请用 http 源或前置代理".into());
+    }
+    println!("  在线瓦片：Rust 原生 HTTP 下载（{template}）");
+    println!("            并发 {} / 超时 8 s / 队列 512", 20);
+    let provider = UrlTemplateImageryProvider::new(&template, TilingScheme::WebMercator, 19, 256)?;
+    let cfg = earth_platform::FetcherConfig {
+        max_in_flight: 20,
+        ..Default::default()
+    };
+    let src = earth_platform::tile_fetch::AsyncTileSource::new(
+        provider,
+        Arc::new(earth_platform::TcpHttpTransport),
+        cfg,
+    )?;
+    Ok(Some(Arc::new(src)))
+}
+
 /// 把数据源注入引擎。未启用时构造过程与旧路径逐字相同。
 fn build_engine(
     config: EngineConfig,
@@ -251,6 +284,10 @@ fn build_engine(
     }
     if std::env::var_os("EARTH_TILES3D").is_some() {
         attach_demo_tiles3d(&mut engine)?;
+    }
+    // 原生 HTTP 下载源优先级高于磁盘源：两者都开时以网络为准。
+    if let Some(src) = http_tile_source()? {
+        engine = engine.with_tile_source(src);
     }
     Ok(engine)
 }
@@ -735,6 +772,42 @@ fn render_to_file(
             engine.delivered_tile_count()
         );
     }
+    // 原生 HTTP 下载是异步的：必须多推进几帧，让请求发出 → 完成 → 泵进缓存
+    // → 装配进图集。这与在线瓦片预取的「渐次装配」是同一个时序问题，
+    // 只是数据来源从磁盘换成了网络。
+    if engine.tile_source_is_async() {
+        // 异步下载的时序：第 1 帧派发请求 → 后台线程完成 → 下一帧 poll
+        // 搬进缓存 → 同帧 `load` 命中并写 slot。所以每帧都要推进，
+        // 直到「已交付数」不再增长（而不是等它等于可见瓦片数：
+        // 极区/边缘瓦片可能合法地没有影像）。
+        let mut last = 0usize;
+        let mut stalled = 0;
+        for _ in 0..400 {
+            engine.update(width, height)?;
+            let now = engine.delivered_tile_count();
+            if now == last {
+                // 调度器每帧只派发有限个请求，19 个可见瓦片要多轮才到齐，
+                // 所以停滞判定要给足够余量。
+                stalled += 1;
+                if stalled >= 30 {
+                    break;
+                }
+            } else {
+                stalled = 0;
+                last = now;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // **不要**在这里调 `invalidate_tile_imagery()`：它会清空
+        // `tile_delivery`，下一帧把所有瓦片当成「未交付」重新 `load`，
+        // 对异步源等于把刚下载好的内容作废（还要再下载一遍）。
+        // 这正是「装配数停在 3」的元凶。
+        println!(
+            "  在线瓦片：已装配 {} 个可见瓦片（Rust 原生 HTTP 下载）",
+            engine.delivered_tile_count()
+        );
+    }
+
     // 3D Tiles 的内容在第一帧才解析（遍历发现未加载 → 请求 → 解出），
     // 第二帧才会进入 selected。这里多推进几帧，与 Cesium
     // `requestTileGeometry` 的跨帧时序一致。

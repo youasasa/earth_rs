@@ -4,7 +4,7 @@
 
 对标基线：**CesiumJS 1.146**（commit `b8d3a36`）。
 
-> **项目状态：端到端链路已打通，贴上真实卫星影像，实现分块 LOD 四叉树渲染、按瓦片影像图集、按瓦片的在线影像加载与脏 slot 增量上传、完整逐瓦片 `TerrainProvider`（`childTileMask` 上采样 / **水印驱动的水面着色** / 裙边 / 地形夸张）、Cesium 式 GPU ID 拾取 + 椭球射线拾取 + 地形高程拾取，以及 **3D Tiles 树遍历**（包围体 / `ADD`·`REPLACE` 细化 / `skipLevelOfDetail` / 缓存预算与 `tileset.json` 解析）。** 9 个 crate 全部落地，能离屏渲染出带真实地表纹理的地球，并能打开原生交互窗口（左键拖拽旋转地球、右键调倾角、滚轮缩放、Esc 退出）。**545 个测试通过**，clippy 零警告，fmt 干净，`wasm32-unknown-unknown` 全 workspace 编译通过。
+> **项目状态：端到端链路已打通，贴上真实卫星影像，实现分块 LOD 四叉树渲染、按瓦片影像图集、按瓦片的在线影像加载与脏 slot 增量上传、完整逐瓦片 `TerrainProvider`（`childTileMask` 上采样 / **水印驱动的水面着色** / 裙边 / 地形夸张）、Cesium 式 GPU ID 拾取 + 椭球射线拾取 + 地形高程拾取，以及 **3D Tiles 树遍历**（包围体 / `ADD`·`REPLACE` 细化 / `skipLevelOfDetail` / 缓存预算与 `tileset.json` 解析）。** 9 个 crate 全部落地，能离屏渲染出带真实地表纹理的地球，并能打开原生交互窗口（左键拖拽旋转地球、右键调倾角、滚轮缩放、Esc 退出）。**564 个测试通过**，clippy 零警告，fmt 干净，`wasm32-unknown-unknown` 全 workspace 编译通过。
 >
 > 影像有两条来源：① `tools/fetch_imagery.py` 从 Esri World Imagery `export` 一次请求取整幅等距圆柱影像；② `EARTH_ONLINE=1` 走 `tools/fetch_tiles.py` 按瓦片下载 ArcGIS `MapServer/tile` 的 Web Mercator 瓦片，经重投影写入图集。没有数据文件时自动回退到程序化离线底图，CI 与无网环境不受影响。
 >
@@ -12,7 +12,7 @@
 >
 > 可选地形位移由全局量化高程图驱动，对标 Cesium `HeightmapTerrainData` 的 `heightScale` / `heightOffset` 语义，默认关闭。
 >
-> 尚未实现：真实地形数据源（当前 `TerrainProvider` 用程序化高程，与 Esri 影像不是同一套真实 DEM）、3D Tiles 的 `pnts`（点云）与 `i3dm`（实例化）解码；glTF 材质/贴图链路、Web/Android 运行后端。地球本体仍是程序化经纬网格；在线瓦片的网络请求由平台层 Python 脚本承担（Rust 侧保持纯 CPU、零网络依赖），Web 目标下需换成浏览器 fetch。
+> 尚未实现：真实地形数据源（当前 `TerrainProvider` 用程序化高程，与 Esri 影像不是同一套真实 DEM）、3D Tiles 的 `pnts`（点云）与 `i3dm`（实例化）解码；glTF 材质/贴图链路、Web/Android 运行后端。地球本体仍是程序化经纬网格；在线瓦片既可由平台层 Python 脚本预取到磁盘（`EARTH_ONLINE=1`），也可由 Rust 原生异步下载（`EARTH_HTTP_FETCH=1`，见下文）；后者不支持 HTTPS。
 
 ---
 
@@ -21,7 +21,7 @@
 需要 Rust 1.90+。
 
 ```bash
-cargo test --workspace                        # 545 个测试
+cargo test --workspace                        # 564 个测试
 cargo run -p earth-viewer                     # 自检（无 GPU 也能跑）
 cargo run -p earth-viewer -- render 800 600   # 离屏渲染 → earth_render.ppm
 cargo run -p earth-viewer -- render 800 600 0 40   # 指定视线中心经纬度（度）
@@ -430,6 +430,55 @@ P_pick = S · T · P
 
 ---
 
+## 在线瓦片的原生异步下载（`EARTH_HTTP_FETCH=1`）
+
+旧路径是「Python 预取到磁盘 → Rust 查缓存」，问题在于**必须事先知道要看哪里**。
+新路径把下载搬进 Rust：固定线程池并发发请求，主线程每帧只做非阻塞的
+`try_recv`，慢网络不会让帧时间抖动。
+
+| 层 | 职责 |
+|---|---|
+| `earth-platform::tile_fetch` | 自写 HTTP/1.1 客户端（仅 std）、线程池下载器、`AsyncTileSource` 适配层 |
+| `earth-engine::TileDataSource` | 新增 `poll()` 泵与 `is_async()` 标记 |
+| `tools/tile_http_server.py` | 本地 PPM 瓦片服务，用于离线端到端验证 |
+
+```bash
+python tools/tile_http_server.py 8099 &
+EARTH_HTTP_FETCH=1 \
+EARTH_TILES_URL="http://127.0.0.1:8099/tiles/{z}/{x}/{y}.ppm" \
+cargo run -q -p earth-viewer -- render 480 360
+```
+
+出图里能看到地球底图上若干**彩色棋盘格瓦片**——那些就是本地服务器返回的
+确定性彩色 PPM，证明「请求 → 解码 → 装配进图集 → 上传 GPU」整条链路真的通了。
+
+### 为什么不用 async/await
+
+并发上限是 20（对齐 Cesium `loadingDescendantLimit`），20 个线程的栈开销可以
+忽略，而 async 要引入 tokio 一整棵树。真正的收益（主线程零阻塞）用
+「线程池 + 通道 + 每帧 `try_recv`」就能拿到，且**不新增任何依赖**、
+离线可编译、`wasm32` 类型检查照样通过。
+
+会促使项目转向 async 的临界点是：并发要上几百/几千，或需要浏览器
+`fetch`（浏览器只给 Promise）。那时再换，边界已经留好了——`Transport`
+是 trait，换成 async 实现不影响上层。
+
+### 自写 HTTP 客户端的取舍
+
+只实现「GET 一个 URL、拿到字节」：请求行 + `Host` + `Connection: close`，
+响应支持 `Content-Length` 与 `chunked`，有头部/响应体上限与超时。
+**不支持 TLS**——`https://` 会返回明确的 `TlsUnsupported` 而不是静默失败。
+需要 HTTPS 时用前置代理终结 TLS，或让瓦片服务提供 http。
+
+### 四个静默坑
+
+1. **`load` 传进来的是 Geographic 瓦片，provider 是 WebMercator**。直接 `provider.expand(tile)` 会因剖分不匹配返回 `Err`，而调用方把它当成「还没就绪」——下载一次都不会发出。必须走 `tile_fetch_plan` 做转换。
+2. **异步源必须在 trait 上实现 `poll()`**。不实现的话下载在后台成功、`load` 永远返回 `None`，表现是「一直在请求、永远不出图」，零报错。
+3. **`invalidate_tile_imagery()` 会清空交付记录**。在装配循环末尾调用它，下一帧所有瓦片被当「未交付」重新 `load`，等于把刚下载好的内容作废——症状是「装配数停在很小的数字」。
+4. **通道是 FIFO，`priority` 字段形同虚设**。中心瓦片不会先到，用户会看到「盯着的区域最后才清晰」。已改成工作线程从优先队列里取最小值。
+
+---
+
 ## 3D Tiles 树遍历
 
 `earth-streaming::tiles3d` 是**任意形状树**的遍历器，与 `lod::select_tiles` 的 Globe 四叉树分开。两者不能合并：Globe 瓦片是规则的、几何误差按 `ge0 / 2^level` 推出来；3D Tiles 的树由 `tileset.json` 描述，每个节点自带 `boundingVolume` 与 `geometricError`，细化语义还分 `ADD` / `REPLACE`。
@@ -635,7 +684,7 @@ EARTH_TILES3D=1 cargo run -q -p earth-viewer -- render 640 480 116.4 39.9
 
 ## 测试与 CI
 
-**545 个测试**：core 11 / math 50（含 4 个拾取视锥与椭球拾取单测）/ formats 98（含 17 个图集单测、9 个全局高程图单测、9 个逐瓦片高程数据单测、6 个地形网格单测、6 个裙边网格单测、**10 个 `tileset.json` 解析单测**）/ streaming 136（含 13 个影像 URL 模板单测、**33 个 3D Tiles 遍历单测**）/ renderer 28 + 3 影像集成 + 7 离屏集成 + 8 多瓦片绘制（含 2 个 GPU ID 拾取测试）/ scene 37 / engine 99（含 13 个 TerrainProvider / 射线求交单测、3 个 provider 缓存单测、2 个拾取会话测试）+ 1 doctest / platform 28（含 5 个瓦片磁盘缓存单测）。
+**564 个测试**：core 11 / math 50（含 4 个拾取视锥与椭球拾取单测）/ formats 98（含 17 个图集单测、9 个全局高程图单测、9 个逐瓦片高程数据单测、6 个地形网格单测、6 个裙边网格单测、**10 个 `tileset.json` 解析单测**）/ streaming 136（含 13 个影像 URL 模板单测、**33 个 3D Tiles 遍历单测**）/ renderer 28 + 3 影像集成 + 7 离屏集成 + 8 多瓦片绘制（含 2 个 GPU ID 拾取测试）/ scene 37 / engine 99（含 13 个 TerrainProvider / 射线求交单测、3 个 provider 缓存单测、2 个拾取会话测试）+ 1 doctest / platform 28（含 5 个瓦片磁盘缓存单测）。
 
 真实 GPU 相关的测试用「有设备才跑」的条件跳过（`try_ctx()` 返回 `None` 时打印跳过而不是失败），所以无显卡的 CI 也能绿。集成测试覆盖真实绘制、Reverse-Z 遮挡、读回字节序、引擎端到端出图（断言非背景像素数），以及影像上传前后的画面差异、非 256 对齐宽度、纯色纹理确实参与着色、清除影像后恢复初始帧。
 

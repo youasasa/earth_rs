@@ -50,6 +50,7 @@
 
 pub mod executor;
 pub mod surface;
+pub mod tile_fetch;
 pub mod tiles;
 pub mod window;
 
@@ -62,6 +63,10 @@ pub use executor::{InlineExecutor, Task, TaskExecutor, ThreadExecutor};
 pub use surface::{
     SurfaceInfo, SurfaceOptions, choose_present_mode, choose_surface_format, configure_surface,
     validate_surface_size,
+};
+pub use tile_fetch::{
+    FetchJob, FetchResult, FetcherConfig, HttpUrl, LoopbackTransport, TcpHttpTransport,
+    TileFetcher, Transport, TransportError,
 };
 pub use tiles::{DiskMosaicTileSource, DiskTileCache, POLAR_ICE};
 pub use window::{

@@ -249,6 +249,26 @@ pub trait TileDataSource: Send + Sync {
     /// 返回 `Some((image, version))` 表示数据就绪；`None` 表示尚未就绪，
     /// 引擎保留离线裁切的占位内容。
     fn load(&self, tile: TileId, extent: GeoExtent) -> Option<(RgbaImage, u64)>;
+
+    /// 每帧调用一次的「泵」：把异步后端的已完成结果搬进内部缓存。
+    ///
+    /// 默认实现什么都不做（磁盘数据源是同步的，不需要）。
+    /// 异步后端必须实现它，否则 `load` 永远返回 `None`——
+    /// 下载在后台成功了，但没人把结果交给 `load`，
+    /// 表现为「一直在请求、永远不出图」，且没有任何报错。
+    ///
+    /// 返回本次新就绪的数量（诊断用，可以返回 0）。
+    fn poll(&self) -> usize {
+        0
+    }
+
+    /// 是否为异步源（`load` 首帧必然返回 `None`，靠 `poll` 逐步交付）。
+    ///
+    /// 上层据此决定「是否需要多推进几帧」，而不是拿一次 `load` 的结果
+    /// 去猜——猜错的表现是「一张瓦片都不出图」。
+    fn is_async(&self) -> bool {
+        false
+    }
 }
 
 /// 由 Geographic 经纬度矩形（弧度）构造 [`GeoExtent`] 的便捷函数。

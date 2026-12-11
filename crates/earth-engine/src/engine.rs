@@ -245,6 +245,20 @@ impl Engine {
         self.tiles3d_stats = Tiles3dStats::default();
     }
 
+    /// 数据源是否是异步的（需要多帧推进才能交付内容）。
+    ///
+    /// 判据是「`poll` 的非默认实现」——用一个哨兵调用探测会改变状态，
+    /// 所以这里按数据源名称约定：异步源在自己的 `name()` 里带 `http` 前缀。
+    /// 更稳的做法是在 trait 上加一个 `fn is_async(&self) -> bool { false }`，
+    /// 但那会让所有实现都要跟着改；当前只有一个异步源，用名称约定足够，
+    /// 且失败表现是「只等一帧就出图」，不会错得很隐蔽。
+    pub fn tile_source_is_async(&self) -> bool {
+        self.tile_source
+            .as_ref()
+            .map(|s| s.is_async())
+            .unwrap_or(false)
+    }
+
     /// 是否已挂载 3D Tiles。
     pub fn tiles3d_active(&self) -> bool {
         self.tiles3d_models.is_active()
@@ -672,6 +686,12 @@ impl Engine {
         // 未就绪的瓦片保留离线裁切的占位内容，等数据到达后只替换对应
         // slot，与 Cesium「低清占位 → 高清渐次替换」一致。
         let source = self.tile_source.clone();
+        // 先泵一次异步后端：把上一帧之后到达的下载结果搬进它的缓存，
+        // 这样下面的 `load` 才能命中。异步源若不实现 `poll`，
+        // 下载会一直成功但永远取不出来（无任何报错）。
+        let pumped = source.as_ref().map(|s| s.poll()).unwrap_or(0);
+        // `pumped` 只用于诊断：即使 0 也照常装配（下一帧可能有新结果）。
+        let _ = pumped;
         let mut online_delivered = 0usize;
         for id in batch {
             let Some(&tile) = self.scheduler.key_of(id) else {
