@@ -128,6 +128,36 @@ pub fn choose_present_mode(available: &[wgpu::PresentMode], vsync: bool) -> wgpu
         .unwrap_or(wgpu::PresentMode::Fifo)
 }
 
+/// 选择合成 alpha 模式。
+///
+/// # 为什么必须显式指定
+///
+/// 不指定时走 `CompositeAlphaMode::Auto`，由后端挑一个。**Android 上
+/// 很多驱动（含模拟器的 SwiftShader）会挑 `Premultiplied`**——而我们的
+/// 着色器输出 `alpha = 1.0`，预乘模式下看起来没问题，但合成器仍按
+/// 「带 alpha 的层」处理，部分组合下整层被判为透明，结果是**全黑画面
+/// 却稳定 60 fps**。这类问题没有任何报错，日志也完全正常。
+///
+/// 引擎从不做透明合成（地球总是填满整个视口），所以直接要 `Opaque`。
+/// 设备不提供 `Opaque` 时退回能力列表的第一个，而不是报错——总比打不开
+/// 强，而且那种设备本来就很少。
+pub fn choose_alpha_mode(available: &[wgpu::CompositeAlphaMode]) -> wgpu::CompositeAlphaMode {
+    if available.contains(&wgpu::CompositeAlphaMode::Opaque) {
+        return wgpu::CompositeAlphaMode::Opaque;
+    }
+    // 能力列表里**没有** `Opaque` 时，只能用列出来的那个。
+    //
+    // 实测：Android 模拟器（goldfish Vulkan）只给 `Inherit`。若硬要
+    // `Opaque`，`surface.configure` 不报错但实际没配成功，随后
+    // `get_current_texture` 直接 panic：
+    //   "Surface is not configured for presentation"
+    // 所以这里必须回退，不能「引擎从不透明合成所以要 Opaque」想当然。
+    available
+        .first()
+        .copied()
+        .unwrap_or(wgpu::CompositeAlphaMode::Auto)
+}
+
 /// 校验 Surface 尺寸（纯函数，便于无 GPU 测试）。
 pub fn validate_surface_size(width: u32, height: u32) -> Result<(), PlatformError> {
     if width == 0 || height == 0 {
@@ -159,6 +189,8 @@ pub fn configure_surface(
     config.format = format;
     config.present_mode = present_mode;
     config.desired_maximum_frame_latency = options.max_frame_latency.max(1);
+    // 显式指定合成方式，不留给 `Auto`：见 `choose_alpha_mode` 的说明。
+    config.alpha_mode = choose_alpha_mode(&caps.alpha_modes);
     surface.configure(ctx.device(), &config);
 
     Ok(SurfaceInfo {
@@ -173,6 +205,30 @@ pub fn configure_surface(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 必须主动要 `Opaque`，不能把选择留给后端。
+    ///
+    /// Android 上 `Auto` 常落到 `Premultiplied`，表现为**全黑画面但
+    /// 稳定 60 fps**，且没有任何报错。这条测试是那个 bug 的回归锚点：
+    /// 一旦有人把 `alpha_mode` 那行删掉，这里会因为「构造配置的逻辑
+    /// 不再显式指定」而失去保护——所以同时验证「能力列表含 Opaque 时
+    /// 一定选它」。
+    #[test]
+    fn 合成模式优先opaque() {
+        use wgpu::CompositeAlphaMode as M;
+        // 模拟器 SwiftShader 的典型能力列表：只有带 alpha 的模式。
+        assert_eq!(
+            choose_alpha_mode(&[M::PreMultiplied, M::PostMultiplied]),
+            M::PreMultiplied
+        );
+        // 有 Opaque 时必须选它，即使排在后面。
+        assert_eq!(
+            choose_alpha_mode(&[M::PreMultiplied, M::Opaque, M::Auto]),
+            M::Opaque
+        );
+        // 空列表（不该发生）不能 panic。
+        assert_eq!(choose_alpha_mode(&[]), M::Auto);
+    }
 
     #[test]
     fn 优先选srgb格式() {

@@ -160,6 +160,36 @@ fn fs_model(in: VsOut) -> @location(0) vec4<f32> {
     return vec4<f32>(encode_for_target(object.base_color.rgb * lit), 1.0);
 }
 
+/// 带 `baseColorTexture` 的模型入口。
+///
+/// # 与 `fs_model` 的关系
+///
+/// glTF 规范规定基色最终值是 `baseColorFactor × baseColorTexture`，
+/// 是**乘法**不是替换。所以这里保留光照与双面法线处理，只把
+/// `object.base_color.rgb` 换成 `base_color × texel`。
+///
+/// # sRGB
+///
+/// 基色贴图按规范是 sRGB 编码的。纹理格式用 `Rgba8UnormSrgb`，
+/// 硬件采样时自动解到线性空间——**不能**用 `Rgba8Unorm`，否则整个
+/// 模型会明显偏亮（暗部被抬起来，像蒙了一层灰）。
+@fragment
+fn fs_model_textured(in: VsOut) -> @location(0) vec4<f32> {
+    let light_dir = normalize(vec3<f32>(-0.4, 0.6, 0.7));
+    let n = normalize(in.normal);
+    let ndotl = max(dot(n, light_dir), 0.0);
+    let shade = 0.35 + 0.65 * ndotl;
+    let ndotl_back = max(dot(-n, light_dir), 0.0);
+    let shade2 = 0.35 + 0.65 * ndotl_back;
+    let lit = select(shade, shade2, dot(n, -in.eye_position) < 0.0);
+
+    // group 2 在当前 draw 里绑的是模型自己的贴图（不是地球影像）。
+    let texel = textureSample(earth_texture, earth_sampler, in.uv);
+    // 乘法关系；alpha 不参与（本项目不透明渲染）。
+    let albedo = object.base_color.rgb * texel.rgb;
+    return vec4<f32>(encode_for_target(albedo * lit), 1.0);
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // 方向光：从左上前方照来。目的是让球体看起来是立体的，
@@ -220,4 +250,58 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     color *= grid_mask;
     return vec4<f32>(encode_for_target(color), 1.0);
+}
+
+// =====================================================================
+// 3D Tiles 点云
+// =====================================================================
+//
+// 点云与三角形模型有三点本质差异，因此需要**独立的入口**而不是复用
+// `vs_main` / `fs_model`：
+//
+// 1. 没有法线、没有 UV —— `fs_model` 会拿未定义的法线做光照，结果是全黑；
+// 2. 顶点布局是 16 字节（position + shade），不是 32 字节的 `SurfaceVertex`；
+// 3. 颜色来自 pnts 的逐点颜色，不来自 `object.base_color`。
+//
+// # 点大小
+//
+// WebGPU 的 `@builtin(point_size)` 是可选特性，并非所有后端都支持，
+// 因此这里**不写**它，点就是 1 像素。1 像素点在密集点云里反而更好：
+// 单个点的大小若随距离变化，远处会糊成一片、近处又变成孤立方块，
+// 而 1 像素点靠密度来表达形状，正是摄影测量点云的原始观感。
+// 需要更大的点时应当用实例化的四边形而不是 point sprite。
+
+struct PointIn {
+    @location(0) position: vec3<f32>,
+    // 逐点亮度（0..1），来自 pnts 的 RGB 取最大分量。
+    //
+    // 只传一个标量而不是 vec3：把 RGB 压成亮度虽然丢了颜色，但点云在
+    // 地球尺度下（单点覆盖不到一个像素）颜色几乎不可分辨，而单标量
+    // 让顶点缓冲从 28 字节降到 16 字节——百万级点云上是实打实的带宽差。
+    @location(1) shade: f32,
+};
+
+struct PointOut {
+    @builtin(position) clip_position: vec4<f32>,
+    @location(0) shade: f32,
+};
+
+@vertex
+fn vs_point(in: PointIn) -> PointOut {
+    // 变换链与 `vertex_common` 完全一致（顺序不能颠倒，否则平移会被多旋转一次）。
+    let rotated = object.linear * vec4<f32>(in.position, 1.0);
+    let eye_pos = rotated.xyz + object.translation.xyz;
+
+    var out: PointOut;
+    out.clip_position = camera.projection * vec4<f32>(eye_pos, 1.0);
+    out.shade = in.shade;
+    return out;
+}
+
+@fragment
+fn fs_point(in: PointOut) -> @location(0) vec4<f32> {
+    // 点云不叠方向光：pnts 的颜色通常是扫描仪/摄影测量给出的辐射亮度，
+    // 再加一层光照会造出数据里并不存在的明暗结构。
+    let c = clamp(in.shade, 0.0, 1.0);
+    return vec4<f32>(encode_for_target(vec3<f32>(c)), 1.0);
 }

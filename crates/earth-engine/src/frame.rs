@@ -92,6 +92,12 @@ pub struct FrameState {
     /// 与 `visible_tiles` 完全独立：地球瓦片是程序化网格，这里是
     /// 从 b3dm 解出来的任意几何，各自带 `transform`。
     pub visible_models: Vec<(u32, std::sync::Arc<crate::tiles3d_content::TileModel>)>,
+    /// 本帧 3D Tiles 要绘制的点云（tile id 与已解析点集）。
+    ///
+    /// 与 `visible_models` 并列而不是塞进去：点云走 point-list 管线，
+    /// 没有法线/UV/材质，与三角形模型没有可共享的顶点格式。混在一个
+    /// 列表里只会让渲染层到处判断「这个是点还是面」。
+    pub visible_point_clouds: Vec<(u32, std::sync::Arc<earth_formats::pnts::Pnts>)>,
     /// 本帧 3D Tiles 统计。
     pub tiles3d: crate::engine::Tiles3dStats,
     /// 统计。
@@ -253,6 +259,7 @@ mod tests {
             visible_tiles: vec![],
             dirty_atlas_regions: vec![],
             visible_models: vec![],
+            visible_point_clouds: vec![],
             tiles3d: crate::engine::Tiles3dStats::default(),
             stats: FrameStats::default(),
         };
@@ -325,6 +332,7 @@ mod tests {
             visible_tiles: vec![],
             dirty_atlas_regions: vec![],
             visible_models: vec![],
+            visible_point_clouds: vec![],
             tiles3d: crate::engine::Tiles3dStats::default(),
             stats: s,
         };

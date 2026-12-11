@@ -229,6 +229,21 @@ struct GpuMesh {
     /// 某些瓦片可能没有 `waterMask`，降到 32 字节能省一点带宽；混用两种
     /// 布局时只需在绘制前 `set_pipeline` 切换，不影响其它瓦片。
     water: bool,
+    /// 是否按 point-list 绘制（3D Tiles 点云）。
+    ///
+    /// 点云没有索引缓冲：`index_buffer` 是空占位，`index_count` 存**点数**，
+    /// 绘制时走 `draw(0..index_count)`。用同一个结构体而不是另建一套
+    /// 是因为除拓扑外，物体槽位、管线切换、绑定组全都一样。
+    points: bool,
+    /// 模型基元是否带 `baseColorTexture`（用 `fs_model_textured` 着色）。
+    ///
+    /// 贴图和地球影像共用 group 2 的布局，但**内容完全不同**：影像图集
+    /// 是那张 2048×1024 的卫星底图，模型贴图是模型自己的一张小图。
+    /// 每帧把每个带贴图模型的纹理都写进 group 2 是不可能的（一次 draw
+    /// 只有一组绑定），所以这里只支持「每帧一张当前模型贴图」——
+    /// 绘制前切换到该贴图的绑定组。真实 tileset 里同一帧可见的带贴图
+    /// 模型通常不多，这个折中的代价是一帧内多次 `set_bind_group(2)`。
+    textured: bool,
 }
 
 /// 拾取目标格式：`u32` 直接写物体 ID，不做 RGBA8 编解码。
@@ -254,6 +269,45 @@ pub struct ModelDraw<'a> {
     /// 像"整片模型被涂成同一种颜色"。逐基元带自己的颜色后才能区分
     /// 屋顶、墙体、植被。
     pub base_color: [f32; 4],
+    /// 基色贴图（已解码的 RGBA8，来自 glTF `baseColorTexture`）。
+    ///
+    /// `None` 表示没有贴图，走 `fs_model` 单色着色。有贴图时最终反照率是
+    /// `base_color × texel`——这是 glTF 规范规定的乘法关系，不是替换。
+    /// 贴图本身是 sRGB 编码的（glTF 要求基色贴图存 sRGB），采样后必须
+    /// 先解到线性空间再与 `base_color` 相乘，否则整体会偏亮。
+    pub base_color_texture: Option<earth_formats::glb::GlbTexture>,
+}
+
+/// 一份模型贴图的 GPU 资源。
+///
+/// 纹理与绑定组必须一起持有：`BindGroup` 内部只保存视图引用，纹理本身
+/// 一旦 drop，绑定组虽然还在但采样结果未定义（部分后端会直接校验失败）。
+struct ModelTexture {
+    /// 只能用于 `textured` 基元的绘制。
+    bind_group: wgpu::BindGroup,
+    /// 保留纹理本体，防止视图悬空。
+    ///
+    /// **必须持有**：`BindGroup` 内部只保存纹理视图的引用，纹理一旦
+    /// drop，绑定组虽然还在但采样结果未定义（部分后端直接校验失败）。
+    _texture: wgpu::Texture,
+}
+
+/// 一次点云绘制：点位置（已加 RTC_CENTER 的局部坐标）+ 逐点亮度 + 变换。
+///
+/// # 为什么坐标是局部的
+///
+/// 与 [`ModelDraw`] 同理：绝对 ECEF 转 f32 精度只剩半米，点云的点间距
+/// 常常就在米级，直接存 ECEF 会把点云压成一层壳。调用方传「相对 tile
+/// 原点的偏移」，再由 `relative` 在 f64 里算 `R·(O−C)` 后降 f32。
+pub struct PointCloudDraw<'a> {
+    /// 顶点数据：每点 16 字节（position xyz + shade），长度必须是 16 的倍数。
+    pub vertices: &'a [u8],
+    /// 点数（= `vertices.len() / 16`）。
+    pub point_count: u32,
+    /// 局部 → ECEF 的列主序 4×4。
+    pub transform: [f64; 16],
+    /// 相机相对变换，原点取该点云 tile 的平移。
+    pub relative: earth_math::relative::RelativeTransform,
 }
 
 /// 单个物体 uniform 的字节数（`ObjectUniform` 是 96 字节，见下）。
@@ -489,6 +543,25 @@ pub struct GlobeRenderer {
     water_pipeline: wgpu::RenderPipeline,
     /// 3D Tiles 模型的管线：32 字节顶点、片元入口 `fs_model`（不用地球影像）。
     model_pipeline: wgpu::RenderPipeline,
+    /// 3D Tiles 点云的 point-list 管线。
+    ///
+    /// 与模型管线只差两处：拓扑换成 `PointList`，片元换成 `fs_point`
+    /// （点没有法线/UV，材质与光照都不适用）。布局沿用 `pipeline_layout`，
+    /// 所以绘制时物体槽位与相机绑定完全共用。
+    point_pipeline: wgpu::RenderPipeline,
+    /// 带 `baseColorTexture` 的模型管线（片元入口 `fs_model_textured`）。
+    ///
+    /// 与 `model_pipeline` 只差片元入口：同样 32 字节顶点、同样绑定组布局。
+    /// group 2 在这条管线里不是地球影像，而是**当前模型的贴图**——所以
+    /// 绘制前必须把 group 2 换成贴图绑定组，画完再换回影像。
+    model_textured_pipeline: wgpu::RenderPipeline,
+    /// 每个带贴图基元一份的纹理与绑定组，按 `draw` 顺序下标。
+    ///
+    /// 每帧 `upload_all` 整体重建：贴图来自 `ModelDraw`（每帧构造），
+    /// 而「模型集不变就不重传」这条优化已经保证重建只发生在瓦片集变化
+    /// 的那几帧。不做跨帧缓存是因为纹理尺寸可能变，缓存键的复杂度
+    /// 换不来可观测收益。
+    model_textures: Vec<ModelTexture>,
     camera_uniform: wgpu::Buffer,
     camera_bind_group: wgpu::BindGroup,
     /// 物体 uniform 缓冲：`slots` 个 256 字节槽位，瓦片 i 用偏移 i*256。
@@ -858,12 +931,149 @@ impl GlobeRenderer {
             cache: None,
         });
 
+        // 3D Tiles 点云管线。
+        //
+        // 三处与模型管线不同，缺一不可：
+        //
+        // 1. **拓扑是 `PointList`**。用 TriangleList 画点会把每 3 个点拼成
+        //    一个三角形，得到一堆乱七八糟的面片——而且看起来「有东西」，
+        //    最容易被误判成数据是对的。
+        // 2. **顶点布局只读 position**。点云顶点缓冲就是 12 字节的纯位置
+        //    （见 `points_buffer`），若这里沿用 32 字节的 `SurfaceVertex`
+        //    布局，GPU 会按 32 字节步长跨点读取，画出来是位置错乱的散点。
+        // 3. **不写深度**。点云通常是稀疏采样，若参与深度写入，后画的点
+        //    会被先前点的深度值挡掉一片，密度看起来凭空减少。反向 Z 下
+        //    仍然做深度**测试**（被地球正确遮挡），只是不写入。
+        let point_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("point cloud pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_point"),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    // 16 字节：`position: vec3<f32>` + `color: vec4<f32>` 太长
+                    // 了，这里用 position(12) + shade(4) 的紧凑布局。
+                    // **不能**沿用 32 字节的 `SurfaceVertex` 布局：GPU 会按
+                    // 32 字节步长跨点读取，画出来是位置错乱的散点。
+                    array_stride: 16,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &[
+                        wgpu::VertexAttribute {
+                            offset: 0,
+                            shader_location: 0,
+                            format: wgpu::VertexFormat::Float32x3,
+                        },
+                        wgpu::VertexAttribute {
+                            offset: 12,
+                            shader_location: 1,
+                            format: wgpu::VertexFormat::Float32,
+                        },
+                    ],
+                })],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_point"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: color_format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::PointList,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::Greater),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        // 带贴图的模型管线：与 `model_pipeline` 只差片元入口。
+        //
+        // 为什么必须要一条独立的管线而不是在 `fs_model` 里 `select`：
+        // WGSL 里对「unity 纹理」做 `textureSample` 是合法的，但没有贴图
+        // 的模型就会被采样成白色——本该由 `base_color` 决定的颜色会变成
+        // 一张 1×1 白图，看上去「颜色变淡」。分成两条管线后，没有贴图的
+        // 模型走旧路径，逐字节行为不变。
+        let model_textured_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("model textured pipeline"),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: earth_formats::Vertex::STRIDE,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &[
+                            wgpu::VertexAttribute {
+                                offset: 0,
+                                shader_location: 0,
+                                format: wgpu::VertexFormat::Float32x3,
+                            },
+                            wgpu::VertexAttribute {
+                                offset: 12,
+                                shader_location: 1,
+                                format: wgpu::VertexFormat::Float32x3,
+                            },
+                            wgpu::VertexAttribute {
+                                offset: 24,
+                                shader_location: 2,
+                                format: wgpu::VertexFormat::Float32x2,
+                            },
+                        ],
+                    })],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_model_textured"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: color_format,
+                        blend: Some(wgpu::BlendState::REPLACE),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::Greater),
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            });
+
         let pick = PickPass::new(ctx, &camera_bgl, &object_bgl)?;
 
         let mut renderer = Self {
             pipeline,
             water_pipeline,
             model_pipeline,
+            point_pipeline,
+            model_textured_pipeline,
+            model_textures: Vec::new(),
             camera_uniform,
             camera_bind_group,
             object_uniform,
@@ -945,6 +1155,8 @@ impl GlobeRenderer {
                 object_offset: 0,
                 is_model: false,
                 water: false,
+                points: false,
+                textured: false,
             });
         }
         self.commit_tiles(ctx, tiles, total_indices, color);
@@ -991,6 +1203,8 @@ impl GlobeRenderer {
                 object_offset: 0,
                 is_model: false,
                 water: true,
+                points: false,
+                textured: false,
             });
         }
         self.commit_tiles(ctx, tiles, total_indices, color);
@@ -1049,6 +1263,22 @@ impl GlobeRenderer {
         globe: &[&Mesh],
         color: [f32; 4],
     ) -> Result<(), RenderError> {
+        self.upload_all(ctx, models, &[], globe, color)
+    }
+
+    /// 上传地球瓦片 + 3D Tiles 模型 + 点云，三者同批共存。
+    ///
+    /// 点云放在最后：它不写深度（见 `point_pipeline` 的说明），所以绘制
+    /// 顺序只影响同像素上的覆盖关系，放在模型之后能让点云不被模型面片
+    /// 的深度写入整体抹掉。
+    pub fn upload_all(
+        &mut self,
+        ctx: &RenderContext,
+        models: &[ModelDraw<'_>],
+        points: &[PointCloudDraw<'_>],
+        globe: &[&Mesh],
+        color: [f32; 4],
+    ) -> Result<(), RenderError> {
         for (i, m) in globe.iter().enumerate() {
             m.validate()
                 .map_err(|e| RenderError::Upload(format!("地球瓦片[{i}] 网格非法：{e}")))?;
@@ -1058,8 +1288,26 @@ impl GlobeRenderer {
                 .validate()
                 .map_err(|e| RenderError::Upload(format!("模型[{i}] 网格非法：{e}")))?;
         }
+        for (i, p) in points.iter().enumerate() {
+            // 顶点缓冲必须是整条 16 字节记录：长度不是 16 的倍数时
+            // `create_buffer_init` 不会报错，但最后一个点会读到半条数据，
+            // 表现为一个位置诡异的点。这里提前拦下。
+            if p.vertices.len() % 16 != 0 {
+                return Err(RenderError::Upload(format!(
+                    "点云[{i}] 顶点字节数 {} 不是 16 的倍数",
+                    p.vertices.len()
+                )));
+            }
+            if p.point_count as usize != p.vertices.len() / 16 {
+                return Err(RenderError::Upload(format!(
+                    "点云[{i}] 点数 {} 与顶点字节数 {} 不一致",
+                    p.point_count,
+                    p.vertices.len()
+                )));
+            }
+        }
         let device = ctx.device();
-        let mut tiles = Vec::with_capacity(models.len() + globe.len());
+        let mut tiles = Vec::with_capacity(models.len() + points.len() + globe.len());
         let mut total_indices = 0u64;
         // 先放地球瓦片（共用槽 0）。
         for g in globe {
@@ -1082,6 +1330,8 @@ impl GlobeRenderer {
                 object_offset: 0,
                 is_model: false,
                 water: false,
+                points: false,
+                textured: false,
             });
         }
         for m in models {
@@ -1104,6 +1354,57 @@ impl GlobeRenderer {
                 object_offset: 0, // 下面统一按下标分配
                 is_model: true,
                 water: false,
+                points: false,
+                textured: m.base_color_texture.is_some(),
+            });
+        }
+
+        for p in points {
+            let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("point cloud vertices"),
+                contents: p.vertices,
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+            // 点云没有索引：给一个 4 字节的空占位，让 GpuMesh 结构统一。
+            // 用 `draw(0..n)` 而不是 `draw_indexed`，这个缓冲不会被读。
+            let index_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("point cloud placeholder index"),
+                size: 4,
+                usage: wgpu::BufferUsages::INDEX,
+                mapped_at_creation: false,
+            });
+            tiles.push(GpuMesh {
+                vertex_buffer,
+                index_buffer,
+                // 点云这里存的是**点数**，绘制时走 `draw`。
+                index_count: p.point_count,
+                object_offset: 0, // 下面统一按下标分配
+                is_model: false,
+                water: false,
+                points: true,
+                textured: false,
+            });
+        }
+
+        // 为每个带贴图的基元建纹理与绑定组。
+        //
+        // 下标与 `draw` 顺序一一对应，绘制时按同一个下标取——两处顺序
+        // 不一致会让模型采样到别的模型的贴图，看起来像「贴图串了」。
+        self.model_textures.clear();
+        for m in models {
+            let Some(tex) = &m.base_color_texture else {
+                continue;
+            };
+            let image = &tex.image;
+            if image.width() == 0 || image.height() == 0 {
+                continue;
+            }
+            let texture = self.create_model_texture(ctx, image)?;
+            let bind_group =
+                make_imagery_bind_group(ctx, &texture, &self.imagery_bgl, &self.sampler);
+            self.model_textures.push(ModelTexture {
+                bind_group,
+                _texture: texture,
             });
         }
 
@@ -1112,7 +1413,7 @@ impl GlobeRenderer {
         // 第一个模型的变换覆盖成地球的——画面不报错，只是模型位置错。
         // 这个偏移量是全文件唯一的「谁用哪个槽」的约定，必须显式写死。
         let slot_base = 1usize;
-        let needed_slots = models.len() + slot_base;
+        let needed_slots = models.len() + points.len() + slot_base;
         self.ensure_object_slots(ctx, needed_slots);
         let mut data = vec![0u8; (BINDING_ALIGNMENT as usize) * needed_slots];
         // 槽 0 = 地球本体（单位变换）。留空会让地球瓦片读到全 0 的矩阵，
@@ -1129,12 +1430,58 @@ impl GlobeRenderer {
             let at = slot * BINDING_ALIGNMENT as usize;
             data[at..at + bytes.len()].copy_from_slice(bytes);
         }
+        // 点云接在模型后面分配槽位：两者都是「每个 tile 一个变换」。
+        for (i, p) in points.iter().enumerate() {
+            let slot = slot_base + models.len() + i;
+            let idx = globe.len() + models.len() + i;
+            tiles[idx].object_offset = (slot as u32) * BINDING_ALIGNMENT as u32;
+            let u = ObjectUniform::with_asset(p.transform, &p.relative, [1.0, 1.0, 1.0, 1.0]);
+            let bytes = bytemuck::bytes_of(&u);
+            let at = slot * BINDING_ALIGNMENT as usize;
+            data[at..at + bytes.len()].copy_from_slice(bytes);
+        }
         let _ = &data;
         ctx.queue().write_buffer(&self.object_uniform, 0, &data);
 
         self.tiles = tiles;
         self.total_indices = total_indices;
         Ok(())
+    }
+
+    /// 为模型贴图创建纹理并写入像素。
+    ///
+    /// 格式必须是 `Rgba8UnormSrgb`：glTF 规范规定基色贴图存 sRGB 编码，
+    /// 用 `Rgba8Unorm` 会让采样值停留在编码空间，与线性的 `base_color`
+    /// 相乘后整体偏亮。
+    fn create_model_texture(
+        &self,
+        ctx: &RenderContext,
+        image: &RgbaImage,
+    ) -> Result<wgpu::Texture, RenderError> {
+        let (w, h) = (image.width(), image.height());
+        let max = ctx.device().limits().max_texture_dimension_2d;
+        if w > max || h > max {
+            return Err(RenderError::Upload(format!(
+                "模型贴图 {w}×{h} 超过设备 2D 纹理上限 {max}"
+            )));
+        }
+        let texture = ctx.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some("model base color texture"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2),
+        });
+        write_rgba_texture(ctx, &texture, image)?;
+        Ok(texture)
     }
 
     /// 保证物体 uniform 至少有 `needed` 个槽位，不够就翻倍扩容。
@@ -1431,10 +1778,21 @@ impl GlobeRenderer {
             // 「每瓦片都设一次」：同一批瓦片布局通常一致，连续同类只切一次。
             // 三种管线（模型 / 水印 / 普通）按需切换：
             // 模型用 `fs_model` 只吃 base_color，不能被地球影像覆盖。
-            let mut current = 0u8; // 0=普通 1=水印 2=模型
+            let mut current = 0u8; // 0=普通 1=水印 2=模型 3=点云 4=带贴图模型
             let mut last_offset = self.tiles.first().map_or(0, |t| t.object_offset);
+            // group 2 当前绑的是哪张图：None=地球影像，Some(i)=第 i 份模型贴图。
+            //
+            // 每画完一批带贴图的模型必须换回影像，否则后面的地球瓦片会
+            // 用模型的小贴图去采样整张球面 UV——表现为「地球变成一片纯色」
+            // 或「地球糊成一团」，而着色器不会报任何错。
+            let mut bound_texture: Option<usize> = None;
+            let mut tex_cursor = 0usize;
             for mesh in &self.tiles {
-                let want = if mesh.is_model {
+                let want = if mesh.points {
+                    3
+                } else if mesh.is_model && mesh.textured {
+                    4
+                } else if mesh.is_model {
                     2
                 } else if mesh.water {
                     1
@@ -1443,19 +1801,47 @@ impl GlobeRenderer {
                 };
                 if want != current {
                     match want {
+                        4 => pass.set_pipeline(&self.model_textured_pipeline),
+                        3 => pass.set_pipeline(&self.point_pipeline),
                         2 => pass.set_pipeline(&self.model_pipeline),
                         1 => pass.set_pipeline(&self.water_pipeline),
                         _ => pass.set_pipeline(&self.pipeline),
                     }
                     current = want;
                 }
+                // 贴图 / 影像的切换独立于管线切换：两条模型管线都读 group 2。
+                if want == 4 {
+                    let idx = tex_cursor;
+                    tex_cursor += 1;
+                    if let Some(mt) = self.model_textures.get(idx) {
+                        if bound_texture != Some(idx) {
+                            pass.set_bind_group(2, &mt.bind_group, &[]);
+                            bound_texture = Some(idx);
+                        }
+                    } else {
+                        // 贴图缺失（创建时被跳过）：退回单色管线，
+                        // 总比采样到地球影像好。
+                        pass.set_pipeline(&self.model_pipeline);
+                        current = 2;
+                    }
+                } else if bound_texture.is_some() {
+                    pass.set_bind_group(2, &self.imagery_bind_group, &[]);
+                    bound_texture = None;
+                }
                 if mesh.object_offset != last_offset {
                     pass.set_bind_group(1, &self.object_bind_group, &[mesh.object_offset]);
                     last_offset = mesh.object_offset;
                 }
                 pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
-                pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+                if mesh.points {
+                    // 点云没有索引：`index_count` 存的是点数。
+                    // 用 `draw` 而不是 `draw_indexed`，也不设索引缓冲——
+                    // 设了反而会让管线去读那个 4 字节占位。
+                    pass.draw(0..mesh.index_count, 0..1);
+                } else {
+                    pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+                }
             }
         }
 

@@ -218,10 +218,6 @@ impl Tiles3dModelCache {
     }
 
     /// 已解析的点云数量。
-    ///
-    /// 点云目前不参与绘制（渲染层只走三角形管线），但解析成功与否要能
-    /// 查到——否则用户看到「加载完成但画面没东西」无从判断是数据坏、
-    /// 还是功能未接。
     pub fn point_cloud_count(&self) -> usize {
         self.point_clouds.len()
     }
@@ -231,7 +227,7 @@ impl Tiles3dModelCache {
         self.point_clouds.values().map(|p| p.len()).sum()
     }
 
-    /// 取某个 tile 的点云（诊断/将来接渲染用）。
+    /// 取某个 tile 的点云。
     pub fn point_cloud(&self, tile_id: u32) -> Option<&Arc<earth_formats::pnts::Pnts>> {
         self.point_clouds.get(&tile_id)
     }
@@ -294,7 +290,8 @@ impl Tiles3dModelCache {
                 Ok(Some(model))
             }
             Ok(TileContent::PointCloud(p)) => {
-                // 点云：解析成功、内容可用，但渲染层暂不画。
+                // 点云：解析成功，几何来自 `point_clouds` 表（渲染层走
+                // 独立的 point-list 管线，不是三角形管线）。
                 // 仍然标记为「就绪」——它确实加载完了，不该让遍历器
                 // 一直把它当成 pending（那会让父节点永远不 REPLACE）。
                 self.point_clouds.insert(tile_id, p);
@@ -329,7 +326,15 @@ impl Tiles3dModelCache {
                 .and_then(|v| v.as_ref())
                 .map(|m| m.triangles > 0 || !m.primitives.is_empty())
                 .unwrap_or(false);
-            if has_model {
+            // **点云也必须算「有内容」**。
+            //
+            // 曾经这里只认模型，于是 pnts tile 永远不会被标记 `content_ready`：
+            // 遍历器每帧都把它当成「内容还没到」放进 `requested`，`ensure`
+            // 因为已解析而返回 Ok，什么都不发生——死循环。表现是点云
+            // 解析成功、`loaded_count` 有值，但 `selected` 恒为 0，
+            // 画面里一个点都没有，且不报任何错。
+            let has_points = self.point_clouds.contains_key(&id);
+            if has_model || has_points {
                 copy.tileset.tiles[id as usize].content_ready = true;
                 // 字节数未知时给一个非零估计值，让缓存预算不至于恒为 0。
                 if copy.tileset.tiles[id as usize].content_bytes == 0 {
@@ -366,9 +371,9 @@ pub enum TileContent {
     Model(Arc<TileModel>),
     /// 点云（pnts）。
     ///
-    /// 当前渲染层只走三角形管线，点云暂时不画——但**解析成功**必须与
-    /// 「解析失败」区分开：前者说明数据是好的、只是还没接渲染，后者
-    /// 说明文件坏了。混为一谈会让用户以为自己的点云数据有问题。
+    /// 与模型走两条不同的绘制路径：模型是三角形，点云是 point-list。
+    /// 区分它们不只是拓扑差异——点云没有法线、没有 UV，材质系统对它
+    /// 不适用，混进三角形管线只会画出一堆退化的三角形。
     PointCloud(Arc<earth_formats::pnts::Pnts>),
 }
 

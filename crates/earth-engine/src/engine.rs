@@ -153,6 +153,8 @@ pub struct Engine {
     tiles3d_models: Tiles3dModelCache,
     /// 本帧 3D Tiles 需要绘制的 tile 及其模型。
     visible_models: Vec<(u32, Arc<TileModel>)>,
+    /// 本帧 3D Tiles 需要绘制的点云（与模型并列，走 point-list 管线）。
+    visible_point_clouds: Vec<(u32, Arc<earth_formats::pnts::Pnts>)>,
     /// 本帧 3D Tiles 的选择统计。
     tiles3d_stats: Tiles3dStats,
 }
@@ -170,6 +172,11 @@ pub struct Tiles3dStats {
     pub parsed: u64,
     /// 选中 tile 的三角形总数。
     pub triangles: usize,
+    /// 选中 tile 的点云点数。
+    ///
+    /// 与 `triangles` 并列：点云不产生三角形，只看三角形数会以为
+    /// 「点云加载失败」，实际上它只是走另一条绘制路径。
+    pub points: usize,
 }
 
 impl Engine {
@@ -237,6 +244,7 @@ impl Engine {
             diagnostics,
             tiles3d_models: Tiles3dModelCache::new(),
             visible_models: Vec::new(),
+            visible_point_clouds: Vec::new(),
             tiles3d_stats: Tiles3dStats::default(),
         })
     }
@@ -251,6 +259,7 @@ impl Engine {
     ) {
         self.tiles3d_models.attach(tileset, source);
         self.visible_models.clear();
+        self.visible_point_clouds.clear();
         self.tiles3d_stats = Tiles3dStats::default();
     }
 
@@ -258,6 +267,7 @@ impl Engine {
     pub fn detach_tiles3d(&mut self) {
         self.tiles3d_models.detach();
         self.visible_models.clear();
+        self.visible_point_clouds.clear();
         self.tiles3d_stats = Tiles3dStats::default();
     }
 
@@ -283,6 +293,15 @@ impl Engine {
     /// 已解析的 3D Tiles 内容数。
     pub fn tiles3d_loaded_count(&self) -> usize {
         self.tiles3d_models.loaded_count()
+    }
+
+    /// 已解析的带贴图基元数。
+    ///
+    /// 贴图从 glTF 解出来到真的被着色器采样，中间还有好几段（上传纹理、
+    /// 切管线、切绑定组）。这个计数是**解析侧**的锚点：它不为 0 而画面上
+    /// 没有贴图，问题必然在渲染侧；它为 0 则是解析就把贴图丢了。
+    pub fn tiles3d_textured_primitive_count(&self) -> usize {
+        self.tiles3d_models.textured_primitive_count()
     }
 
     /// 已挂载 tileset 的全部内容 uri（未挂载时为空）。
@@ -418,7 +437,23 @@ impl Engine {
                     stats.triangles += model.triangles;
                     self.visible_models.push((id, model));
                 }
-                Ok(None) => stats.pending += 1,
+                Ok(None) => {
+                    // `ensure` 返回 `None` 有两种含义：内容还没到（pending），
+                    // 或者内容到了但**不是三角形**（点云）。后者必须单独
+                    // 收集，否则点云会被算成 pending 并被静默丢弃——
+                    // 画面里少一片数据却没有任何提示。
+                    //
+                    // `Arc` 克隆而不是复制点集：一帧里同一个点云 tile 会被
+                    // 收集一次，缓存里的数据不动。
+                    match self.tiles3d_models.point_cloud(id) {
+                        Some(pc) => {
+                            stats.points += pc.len();
+                            let pc = Arc::clone(pc);
+                            self.visible_point_clouds.push((id, pc));
+                        }
+                        None => stats.pending += 1,
+                    }
+                }
                 Err(e) => {
                     // 单个 tile 解析失败不该让整帧失败：记录下来，
                     // 继续画其余的。失败已被缓存，不会每帧重复。
@@ -693,6 +728,7 @@ impl Engine {
         // 3D Tiles 走 `tiles3d_models` + 独立 object uniform 槽位。
         // 两者共用同一个相机与相机相对变换链，所以模型与地表严丝合缝。
         self.visible_models.clear();
+        self.visible_point_clouds.clear();
         self.tiles3d_stats = Tiles3dStats::default();
         if self.tiles3d_models.is_active() {
             // **3D Tiles 失败不能拖垮整帧**。
@@ -891,6 +927,7 @@ impl Engine {
             visible_tiles,
             dirty_atlas_regions,
             visible_models: std::mem::take(&mut self.visible_models),
+            visible_point_clouds: std::mem::take(&mut self.visible_point_clouds),
             tiles3d: self.tiles3d_stats,
             stats,
         })

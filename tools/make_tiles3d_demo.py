@@ -142,6 +142,171 @@ def make_box_glb(center: tuple[float, float, float], size: float, color: tuple[f
     return header + body
 
 
+def _checker_png(size: int = 64) -> bytes:
+    """生成一张彩色棋盘格 PNG（纯 Python，不依赖 Pillow）。
+
+    棋盘格是最适合验证贴图的图案：
+      * 格子边界是硬边 —— UV 错位、翻转、缩放错误都能一眼看出来；
+      * 颜色分明 —— 采样到错误 mip 或错误格式会立刻变色；
+      * 尺寸小（64×64）—— 演示数据不该背上几百 KB 的图片。
+    """
+    import zlib
+
+    # 三种颜色轮换，比黑白棋盘更能看出「格子顺序错了」
+    palette = [
+        (220, 60, 60),
+        (60, 180, 90),
+        (70, 110, 230),
+        (240, 210, 80),
+    ]
+    rows = []
+    cell = size // 8
+    for y in range(size):
+        # 每行以 filter byte 0 开头（PNG 规范）
+        row = bytearray([0])
+        for x in range(size):
+            i = ((x // cell) + (y // cell)) % len(palette)
+            row.extend(palette[i])
+        rows.append(bytes(row))
+    raw = b"".join(rows)
+
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        return (
+            struct.pack(">I", len(data))
+            + tag
+            + data
+            + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+        )
+
+    ihdr = struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", ihdr)
+        + chunk(b"IDAT", zlib.compress(raw, 9))
+        + chunk(b"IEND", b"")
+    )
+
+
+def make_textured_box_glb(
+    center: tuple[float, float, float],
+    size: float,
+    color: tuple[float, float, float],
+) -> bytes:
+    """构造一个带 `baseColorTexture` 的盒子 GLB。
+
+    与 `make_box_glb` 的区别是要额外提供：
+      * `TEXCOORD_0` 属性（每个角点的 UV）；
+      * `images` / `samplers` / `textures` 三段；
+      * 材质里的 `baseColorTexture`。
+
+    贴图用内嵌的 data URI 而不是外部文件：b3dm 只有一个内容 uri，
+    外部图片会让「一份内容 = 一个文件」的假设失效，演示数据也就
+    不能整目录拷贝了。`bufferView` 引用（GLB 的内嵌 BIN 块）也可以，
+    但 `data:` URI 更直白，且解析器两条路径都要支持。
+    """
+    cx, cy, cz = center
+    h = size / 2.0
+    corners = [
+        (cx - h, cy - h, cz - h), (cx + h, cy - h, cz - h),
+        (cx + h, cy + h, cz - h), (cx - h, cy + h, cz - h),
+        (cx - h, cy - h, cz + h), (cx + h, cy - h, cz + h),
+        (cx + h, cy + h, cz + h), (cx - h, cy + h, cz + h),
+    ]
+    faces = [
+        (0, 1, 2), (0, 2, 3),
+        (4, 6, 5), (4, 7, 6),
+        (0, 4, 5), (0, 5, 1),
+        (3, 2, 6), (3, 6, 7),
+        (0, 3, 7), (0, 7, 4),
+        (1, 5, 6), (1, 6, 2),
+    ]
+    # 每个面用完整的 [0,1]² 区间，格子正好铺满一面。
+    face_uv = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+    positions: list[float] = []
+    normals: list[float] = []
+    uvs: list[float] = []
+    for a, b, c in faces:
+        pa, pb, pc = corners[a], corners[b], corners[c]
+        ux, uy, uz = (pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2])
+        vx, vy, vz = (pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2])
+        nx, ny, nz = (uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx)
+        ln = (nx * nx + ny * ny + nz * nz) ** 0.5 or 1.0
+        nx, ny, nz = nx / ln, ny / ln, nz / ln
+        for k, p in enumerate((pa, pb, pc)):
+            positions.extend(p)
+            normals.extend((nx, ny, nz))
+            uvs.extend(face_uv[k])
+
+    pos_bytes = struct.pack(f"<{len(positions)}f", *positions)
+    nrm_bytes = struct.pack(f"<{len(normals)}f", *normals)
+    uv_bytes = struct.pack(f"<{len(uvs)}f", *uvs)
+    for b_ in (pos_bytes, nrm_bytes, uv_bytes):
+        assert len(b_) % 4 == 0, "f32 数组天然 4 字节对齐"
+    blob = pos_bytes + nrm_bytes + uv_bytes
+    while len(blob) % 4:
+        blob += b"\x00"
+
+    vertex_count = len(positions) // 3
+    png = _checker_png()
+    import base64
+
+    gltf = {
+        "asset": {"version": "2.0", "generator": "earth_rs demo (textured)"},
+        "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        "nodes": [{"mesh": 0}],
+        "meshes": [{
+            "primitives": [{
+                "attributes": {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2},
+                "mode": 4,
+                "material": 0,
+            }]
+        }],
+        "materials": [{
+            "pbrMetallicRoughness": {
+                # 白色 factor × 贴图 = 贴图本身。若 factor 有色，
+                # 最终颜色是乘法结果，调试时会分不清是贴图错还是颜色错。
+                "baseColorFactor": [color[0], color[1], color[2], 1.0],
+                "baseColorTexture": {"index": 0, "texCoord": 0},
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.9,
+            }
+        }],
+        "textures": [{"sampler": 0, "source": 0}],
+        "samplers": [{"magFilter": 9729, "minFilter": 9729}],
+        "images": [{
+            "uri": "data:image/png;base64," + base64.b64encode(png).decode("ascii")
+        }],
+        "buffers": [{"byteLength": len(blob)}],
+        "bufferViews": [
+            {"buffer": 0, "byteOffset": 0, "byteLength": len(pos_bytes), "target": 34962},
+            {"buffer": 0, "byteOffset": len(pos_bytes), "byteLength": len(nrm_bytes), "target": 34962},
+            {"buffer": 0, "byteOffset": len(pos_bytes) + len(nrm_bytes), "byteLength": len(uv_bytes), "target": 34962},
+        ],
+        "accessors": [
+            {
+                "bufferView": 0,
+                "componentType": 5126,
+                "count": vertex_count,
+                "type": "VEC3",
+                "min": [min(c[0] for c in corners), min(c[1] for c in corners), min(c[2] for c in corners)],
+                "max": [max(c[0] for c in corners), max(c[1] for c in corners), max(c[2] for c in corners)],
+            },
+            {"bufferView": 1, "componentType": 5126, "count": vertex_count, "type": "VEC3"},
+            {"bufferView": 2, "componentType": 5126, "count": vertex_count, "type": "VEC2"},
+        ],
+    }
+
+    json_bytes = json.dumps(gltf, separators=(",", ":")).encode()
+    while len(json_bytes) % 4:
+        json_bytes += b" "
+    chunk0 = struct.pack("<I", len(json_bytes)) + b"JSON" + json_bytes
+    chunk1 = struct.pack("<I", len(blob)) + b"BIN\x00" + blob
+    body = chunk0 + chunk1
+    header = b"glTF" + struct.pack("<II", 2, 12 + len(body))
+    return header + body
+
+
 def make_b3dm(glb: bytes) -> bytes:
     """把 GLB 包进 b3dm 容器（28 字节头）。"""
     ft_json = json.dumps({"BATCH_LENGTH": 0}, separators=(",", ":")).encode()
@@ -306,6 +471,24 @@ def main() -> int:
             "content": {"uri": name},
         })
         print(f"  {name}: {len(b3dm)} 字节，ECEF ({c[0]:.0f}, {c[1]:.0f}, {c[2]:.0f})")
+
+    # --- 带贴图的模型（b3dm + baseColorTexture）-------------------------
+    #
+    # 验证「贴图真的被采样」需要一个能一眼看出对错的图案：棋盘的硬边
+    # 和分明的颜色，任何 UV 错位 / 格式错（sRGB 当线性）都藏不住。
+    tex_c = ecef(30.0, 45.0, 8.0e5)
+    tex_glb = make_textured_box_glb(tex_c, 1.1e6, (1.0, 1.0, 1.0))
+    tex_b3dm = make_b3dm(tex_glb)
+    (content_dir / "textured.b3dm").write_bytes(tex_b3dm)
+    h = 1.1e6 / 2.0 * 1.5
+    children.append({
+        "boundingVolume": {
+            "box": [tex_c[0], tex_c[1], tex_c[2], h, 0, 0, 0, h, 0, 0, 0, h]
+        },
+        "geometricError": 0,
+        "content": {"uri": "textured.b3dm"},
+    })
+    print(f"  textured.b3dm: {len(tex_b3dm)} 字节（含内嵌棋盘贴图）")
 
     # --- 点云（pnts）：验证魔数分派与 RTC_CENTER -------------------------
     pc_center = ecef(-40.0, 20.0, 8.0e5)

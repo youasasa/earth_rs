@@ -93,6 +93,11 @@ struct WindowApp {
     drag_button: Option<MouseButton>,
     pending_resize: Option<(u32, u32)>,
     frames: u64,
+    /// 是否已做过离屏自检（只做一次，避免每 60 帧都读回一张全屏图）。
+    ///
+    /// 只在 Android 上用：桌面端有窗口截图与自动化测试，不需要它。
+    #[cfg(target_os = "android")]
+    self_checked: bool,
 }
 
 impl WindowApp {
@@ -108,6 +113,8 @@ impl WindowApp {
             drag_button: None,
             pending_resize: None,
             frames: 0,
+            #[cfg(target_os = "android")]
+            self_checked: false,
         }
     }
 
@@ -134,12 +141,28 @@ impl WindowApp {
         // Arc<Window> → SurfaceTarget<'static>：wgpu 会持有这个 Arc。
         let surface: wgpu::Surface<'static> =
             self.session.ctx().create_surface(Arc::clone(&window))?;
+        // **用窗口的实际尺寸，而不是配置里的初值**。
+        //
+        // Android 上 `WindowConfig::new(title, 1080, 1920)` 只是「建议尺寸」，
+        // 系统给的真实 Surface 由 Activity 决定（本机模拟器是 720×1280）。
+        // 若这里用配置值配置 Surface，会先按 1080×1920 建一张 buffer，
+        // 而系统只认 720×1280 那一块——`Resized` 事件随后到达才纠正。
+        // 那第一帧就被写到了错误的尺寸上，部分驱动会直接丢弃整帧
+        // （表现为「首帧已呈现」但画面全黑）。
+        //
+        // `inner_size()` 在 Android 上返回的是物理像素，与 Surface 一致。
+        let physical = window.inner_size();
+        let (init_w, init_h) = if physical.width > 0 && physical.height > 0 {
+            (physical.width, physical.height)
+        } else {
+            (self.config.width, self.config.height)
+        };
         eprintln!("[earth] initialize: 配置 Surface");
         let info = configure_surface(
             self.session.ctx(),
             &surface,
-            self.config.width,
-            self.config.height,
+            init_w,
+            init_h,
             SurfaceOptions::from_window(&self.config),
         )?;
         eprintln!("[earth] initialize: 上传资源");
@@ -257,6 +280,45 @@ impl ApplicationHandler for WindowApp {
                 #[cfg(target_os = "android")]
                 if self.frames > 0 && self.frames.is_multiple_of(60) {
                     eprintln!("[earth] 已呈现 {} 帧", self.frames);
+                }
+                // **一次性自检**：渲染到离屏纹理并读回，报告亮度统计。
+                //
+                // 为什么需要：Android 上出现「稳定 60 fps + 画面全黑」时，
+                // 无法从日志区分两种情况——GPU 根本没画出内容，还是画对了
+                // 但合成器没显示。离屏读回绕开 Surface 交换链，能直接看
+                // 到 GPU 的输出。若离屏图正常而屏幕全黑，问题必然在合成层。
+                #[cfg(target_os = "android")]
+                if self.frames == 60 && !self.self_checked {
+                    self.self_checked = true;
+                    let (w, h) = self.viewport();
+                    match self.engine.update(w, h) {
+                        Ok(frame) => match self.session.render_offscreen(&self.engine, &frame) {
+                            Ok(px) => {
+                                let n = px.len() / 4;
+                                let mut sum = 0u64;
+                                let mut nonbg = 0usize;
+                                for p in px.as_chunks::<4>().0 {
+                                    let l =
+                                        (u32::from(p[0]) + u32::from(p[1]) + u32::from(p[2])) / 3;
+                                    sum += u64::from(l);
+                                    // 清屏色 BGRA=(69,48,39)；偏离它就算有内容。
+                                    let d = (i32::from(p[0]) - 69).abs()
+                                        + (i32::from(p[1]) - 48).abs()
+                                        + (i32::from(p[2]) - 39).abs();
+                                    if d > 18 {
+                                        nonbg += 1;
+                                    }
+                                }
+                                let avg = sum as f64 / n.max(1) as f64;
+                                eprintln!(
+                                    "[earth] 离屏自检：{w}×{h} 平均亮度 {avg:.1}，非背景 {nonbg}/{n} ({:.1}%)",
+                                    nonbg as f64 * 100.0 / n.max(1) as f64
+                                );
+                            }
+                            Err(e) => eprintln!("[earth] 离屏自检读回失败：{e}"),
+                        },
+                        Err(e) => eprintln!("[earth] 离屏自检取帧失败：{e}"),
+                    }
                 }
                 // **Android 必须主动续帧**。
                 //

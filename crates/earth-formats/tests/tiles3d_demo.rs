@@ -35,7 +35,8 @@ fn 演示tileset能解析() {
     let uris: Vec<String> = tileset.content_uris.iter().flatten().cloned().collect();
     // 3 个 b3dm + 1 个 pnts + 3 个 i3dm 引用（同一份 i3dm 内容被三个
     // tile 引用，用来演示「一份模板多处摆放」）。
-    assert_eq!(uris.len(), 7, "演示数据应有 7 个内容引用，实际 {uris:?}");
+    // 3 b3dm（红/绿/蓝）+ 1 带贴图 b3dm + 1 pnts + 3 i3dm 引用
+    assert_eq!(uris.len(), 8, "演示数据应有 8 个内容引用，实际 {uris:?}");
 
     // 同一份 i3dm 被引用 3 次不是笔误，而是演示数据的核心意图：
     // 一份模板 + 多个 tile 变换 = 实例化摆放。若生成脚本被改成只引用
@@ -128,4 +129,50 @@ fn 演示b3dm能解出几何() {
     }
     // 每个盒子 12 个三角形。
     assert_eq!(total_triangles, 36, "三个盒子应有 36 个三角形");
+}
+
+/// 演示里那个带贴图的 b3dm 必须真的带出解码后的贴图。
+///
+/// 这是「glTF 贴图采样」这条链路的第一个锚点：解析器如果把
+/// `baseColorTexture` 丢了，渲染层再正确也没图可采样，而表现只是
+/// 「模型颜色是纯白」，与「模型本来就没贴图」完全一样。
+#[test]
+fn 演示带贴图的b3dm能解出棋盘贴图() {
+    let Some(dir) = demo_dir() else {
+        println!("跳过：web/tiles3d 不存在");
+        return;
+    };
+    let bytes = std::fs::read(dir.join("textured.b3dm")).expect("应能读取 textured.b3dm");
+    let b = earth_formats::b3dm::parse_b3dm(&bytes).expect("textured.b3dm 应解析成功");
+    assert!(b.glb.triangle_count() > 0, "应含三角形");
+
+    let tex = b
+        .glb
+        .primitives
+        .iter()
+        .find_map(|p| p.material.as_ref()?.base_color_texture.as_ref())
+        .expect("演示数据里的带贴图模型必须解出 baseColorTexture");
+
+    // 棋盘是 64×64。
+    assert_eq!((tex.image.width(), tex.image.height()), (64, 64));
+
+    // 必须真的是彩色棋盘，不是一张纯色图。
+    //
+    // 判据：统计不同的像素值数量。解错格式（例如把 RGBA 当 RGB 读）
+    // 会得到通道错位但仍然"有花纹"的图，所以还要检查至少出现 3 种
+    // 明显不同的颜色 —— 演示用的调色板正是 4 种。
+    let px = tex.image.as_slice();
+    let mut colors: Vec<[u8; 3]> = px
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| [c[0], c[1], c[2]])
+        .collect();
+    colors.sort_unstable();
+    colors.dedup();
+    assert!(
+        colors.len() >= 3,
+        "棋盘贴图应有多种颜色，实际只有 {} 种（解码错？）",
+        colors.len()
+    );
 }

@@ -22,7 +22,7 @@ use earth_math::ellipsoid::Ellipsoid;
 use earth_math::relative::RelativeTransform;
 use earth_renderer::{GlobeRenderer, OffscreenTarget, RenderContext};
 use earth_streaming::TileId;
-use glam::DMat4;
+use glam::{DMat4, DVec3};
 
 use crate::terrain::ray_mesh_intersection;
 use crate::{Engine, EngineConfig, EngineError, FrameState, PickResult};
@@ -135,7 +135,10 @@ impl RenderSession {
         // 走同一套相机 uniform 与深度缓冲：地球用槽 0（单位变换），
         // 每个模型 tile 用自己的 `transform` 算 `R·A` 与 `R·(O−C)`，
         // 深度测试（Reverse-Z + Greater）负责正确遮挡。
-        if !frame.visible_models.is_empty() {
+        // 只要模型**或**点云非空就得走这条分支：两者共用同一批
+        // GPU 几何。只判模型会让「只有点云」的 tileset 走进地球瓦片路径，
+        // 结果 upload 用 `upload_tiles` 把 `tiles` 整体替换掉，点云消失。
+        if !frame.visible_models.is_empty() || !frame.visible_point_clouds.is_empty() {
             // 影像同步不能因为走模型分支就跳过：地球瓦片仍在画，
             // 纹理没上传时 `has_imagery` 为 0，地表会退化成纯色
             // （本片变黑就是因为漏了这一步）。
@@ -256,6 +259,38 @@ impl RenderSession {
                 meshes.push(&prim.mesh);
             }
         }
+        // 点云的顶点缓冲也要先建好再借用。
+        let mut point_buffers: Vec<Vec<u8>> = Vec::with_capacity(frame.visible_point_clouds.len());
+        for (_, pc) in &frame.visible_point_clouds {
+            point_buffers.push(points_vertex_bytes(pc));
+        }
+        let mut point_draws: Vec<earth_renderer::PointCloudDraw<'_>> = Vec::new();
+        for ((_, pc), bytes) in frame.visible_point_clouds.iter().zip(&point_buffers) {
+            // 点云的顶点存的是**相对点云原点**的局部坐标（见
+            // `points_vertex_bytes`），不是绝对 ECEF。
+            //
+            // 为什么必须这样：点云的绝对 ECEF 是 6.4e6 量级，转 f32 精度
+            // 只剩约 0.5 m，而点间距常常就在米级——直接存绝对坐标会把
+            // 点云压成一层壳。减掉原点后坐标落在 ±几百万米内的小数值，
+            // f32 精度回到毫米级。
+            //
+            // `RelativeTransform::compute` 的第二个参数是**相机位置**
+            // （`camera_ecef`），原点取自 `local_to_ecef` 的平移列。
+            // 这里平移列就是点云原点，于是 `R·(O − C)` 在 f64 里算出。
+            let origin = pc
+                .bounding_sphere()
+                .map(|(c, _)| DVec3::new(c[0], c[1], c[2]))
+                .unwrap_or(camera.eye);
+            let mut m = DMat4::IDENTITY;
+            m.w_axis = origin.extend(1.0);
+            let relative = RelativeTransform::compute(m, camera.eye, camera.camera_to_ecef)?;
+            point_draws.push(earth_renderer::PointCloudDraw {
+                vertices: bytes,
+                point_count: pc.len() as u32,
+                transform: m.to_cols_array(),
+                relative,
+            });
+        }
         let mut cursor = 0usize;
         for (_, model) in &frame.visible_models {
             for prim in &model.primitives {
@@ -268,19 +303,26 @@ impl RenderSession {
                     relative,
                     // 逐基元材质色：来自 glTF `baseColorFactor`。
                     base_color: prim.base_color,
+                    // 贴图克隆的是 RGBA8 像素向量（可能几百 KB）。
+                    // 这里不逃：`ModelDraw` 借用了 `meshes`，而 `prim` 来自
+                    // `Arc<TileModel>`，生命周期上没法只借用贴图。
+                    // 优化前提是「模型集不变就不重传」，所以真正发生克隆
+                    // 的只有瓦片集变化的那几帧。
+                    base_color_texture: prim.base_color_texture.clone(),
                 });
                 cursor += 1;
             }
         }
-        if draws.is_empty() {
+        if draws.is_empty() && point_draws.is_empty() {
             return Ok(());
         }
-        // 地球瓦片与模型共存：同一批 draw，地球用槽 0，模型用槽 1..N。
-        // 两者共用相机 uniform 与深度缓冲，深度测试负责正确遮挡。
+        // 地球瓦片 + 模型 + 点云共存：同一批 draw，地球用槽 0，
+        // 每个模型 / 点云各占一槽。共用相机 uniform 与深度缓冲。
         let globe_meshes = engine.tile_meshes().ordered(&frame.visible_tiles);
-        self.renderer.upload_models_with_globe(
+        self.renderer.upload_all(
             &self.ctx,
             &draws,
+            &point_draws,
             &globe_meshes,
             self.base_color,
         )?;
@@ -465,6 +507,50 @@ impl RenderSession {
     }
 }
 
+/// 把点云打包成渲染层要的顶点缓冲：每点 16 字节（position xyz + shade）。
+///
+/// # 为什么压成单通道亮度
+///
+/// 点云在地球尺度下单点覆盖不到一个像素，颜色几乎不可分辨；而单标量把
+/// 每点从 28 字节（xyz + rgba8 对齐后的 4 字节 → 实际是 3×4+4=16 已经够）
+/// 保持在 16 字节，同时让着色器不必为「有没有颜色」分支。
+///
+/// 亮度取 RGB 的**最大分量**而不是加权平均：点云的彩色往往来自分类着色
+/// （植被绿、建筑灰），加权平均会把饱和色的点压得比灰色点还暗，看起来
+/// 像亮度分布错了。取最大分量能保持「有色点更亮」的直觉。
+///
+/// 没带颜色时按白色（1.0）处理——与 pnts 规范里「无 COLOR 属性」的语义
+/// 一致，也避免点云整片发黑。
+fn points_vertex_bytes(pc: &earth_formats::pnts::Pnts) -> Vec<u8> {
+    let n = pc.len();
+    let mut out = Vec::with_capacity(n * 16);
+    // 原点取包围球中心（已含 RTC_CENTER）。**先在 f64 里减掉**再转 f32：
+    // 绝对 ECEF 是 6.4e6 量级，直接转 f32 精度只剩 0.5 m，而点间距
+    // 常在米级。减去原点后坐标是小数值，f32 精度回到毫米级。
+    let origin = pc
+        .bounding_sphere()
+        .map(|(c, _)| [c[0], c[1], c[2]])
+        .unwrap_or([0.0; 3]);
+    for i in 0..n {
+        let pe = pc.ecef_position(i).unwrap_or([0.0; 3]);
+        let p = [pe[0] - origin[0], pe[1] - origin[1], pe[2] - origin[2]];
+        let shade = pc
+            .colors
+            .as_ref()
+            .and_then(|c| c.get(i))
+            .map(|c| {
+                let m = c[0].max(c[1]).max(c[2]);
+                f32::from(m) / 255.0
+            })
+            .unwrap_or(1.0);
+        out.extend_from_slice(&(p[0] as f32).to_le_bytes());
+        out.extend_from_slice(&(p[1] as f32).to_le_bytes());
+        out.extend_from_slice(&(p[2] as f32).to_le_bytes());
+        out.extend_from_slice(&shade.to_le_bytes());
+    }
+    out
+}
+
 /// 一帧可见模型集的指纹。
 ///
 /// 参与计算的是「决定 GPU 内容」的全部输入：tile id、几何身份、
@@ -482,7 +568,7 @@ fn visible_models_generation(frame: &FrameState) -> u64 {
     use std::hash::{Hash, Hasher};
     // 空集必须落在哨兵上，而不是某个哈希值：调用方用哨兵表示「GPU 上
     // 现在没有模型」。
-    if frame.visible_models.is_empty() {
+    if frame.visible_models.is_empty() && frame.visible_point_clouds.is_empty() {
         return u64::MAX;
     }
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -502,6 +588,14 @@ fn visible_models_generation(frame: &FrameState) -> u64 {
             prim.local_to_ecef.map(f64::to_bits).hash(&mut h);
             prim.base_color.map(f32::to_bits).hash(&mut h);
         }
+    }
+    // 点云也参与指纹：只算模型会让「点云 tile 到达」被判成「没变化」，
+    // 于是新点云永远不上传，画面里一直少一片。
+    for (id, pc) in &frame.visible_point_clouds {
+        id.hash(&mut h);
+        pc.len().hash(&mut h);
+        // 边界的哈希就够：点集内容在缓存里不会变，变了就是另一个 tile。
+        pc.rtc_center.map(|c| c.map(f64::to_bits)).hash(&mut h);
     }
     // 哈希可能恰好等于哨兵（概率 2⁻⁶⁴，但没必要留这个洞）：挪开一格。
     match h.finish() {
@@ -754,7 +848,7 @@ mod tests {
             total = bin.len()
         );
         let mut jb = json.into_bytes();
-        while jb.len() % 4 != 0 {
+        while !jb.len().is_multiple_of(4) {
             jb.push(b' ');
         }
         while bin.len() % 4 != 0 {
@@ -912,6 +1006,669 @@ mod tests {
         let pixels = session.render_offscreen(&engine, &frame).unwrap();
         assert_eq!(session.tile_count(), 1);
         assert_eq!(pixels.len(), 320 * 240 * 4);
+    }
+
+    /// 拼一个带 `baseColorTexture` 的 b3dm：一个平面 + 一张纯色贴图。
+    ///
+    /// 平面（两个三角形）而不是立方体：测试只需要「贴图的颜色有没有
+    /// 出现在画面上」，几何越简单越不容易被遮挡关系干扰。
+    ///
+    /// 贴图颜色故意选一个**不常见**的值（亮洋红），这样从读回的像素里
+    /// 一眼就能分辨「这是贴图带来的」还是「地球/背景/材质色本身的颜色」。
+    fn make_textured_b3dm(center: DVec3, size: f64, tex_rgb: [u8; 3]) -> Vec<u8> {
+        use earth_formats::glb::GLB_MAGIC;
+        // 顶点：position(3f) + normal(3f) + uv(2f)，一个四边形两个三角形。
+        let h = (size * 0.5) as f32;
+        let quad = [
+            ([-h, 0.0, -h], [0.0, 0.0], [0, 1, 2]),
+            ([h, 0.0, -h], [1.0, 0.0], [0, 2, 3]),
+            ([h, 0.0, h], [1.0, 1.0], [0, 0, 0]),
+            ([-h, 0.0, h], [0.0, 1.0], [0, 0, 0]),
+        ];
+        let mut bin: Vec<f32> = Vec::new();
+        for (p, uv, _) in &quad {
+            bin.extend_from_slice(p);
+            bin.extend_from_slice(&[0.0, 1.0, 0.0]);
+            bin.extend_from_slice(uv);
+        }
+        let indices: Vec<u16> = vec![0, 1, 2, 0, 2, 3];
+        let idx_bytes: Vec<u8> = indices.iter().flat_map(|i| i.to_le_bytes()).collect();
+        let mut bin_bytes: Vec<u8> = bin.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let pos_len = bin_bytes.len();
+        while !bin_bytes.len().is_multiple_of(4) {
+            bin_bytes.push(0);
+        }
+        let idx_off = bin_bytes.len();
+        bin_bytes.extend_from_slice(&idx_bytes);
+        while !bin_bytes.len().is_multiple_of(4) {
+            bin_bytes.push(0);
+        }
+
+        // 4×4 纯色 PNG（用最小合法 PNG：非压缩的 zlib stored 块手写太啰嗦，
+        // 这里直接用 earth-formats 已解码的形式——走 data URI 让解析器自己解。
+        let png = tiny_png(tex_rgb, 4, 4);
+        let b64 = base64_encode(&png);
+        let json = format!(
+            r#"{{"asset":{{"version":"2.0"}},"scenes":[{{"nodes":[0]}}],"scene":0,
+            "nodes":[{{"mesh":0}}],
+            "meshes":[{{"primitives":[{{"attributes":{{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2}},"indices":3,"material":0}}]}}],
+            "materials":[{{"pbrMetallicRoughness":{{"baseColorFactor":[1,1,1,1],"baseColorTexture":{{"index":0}}}}}}],
+            "textures":[{{"sampler":0,"source":0}}],
+            "samplers":[{{"magFilter":9729,"minFilter":9729}}],
+            "images":[{{"uri":"data:image/png;base64,{b64}"}}],
+            "accessors":[
+              {{"bufferView":0,"componentType":5126,"count":4,"type":"VEC3"}},
+              {{"bufferView":0,"byteOffset":{nrm_off},"componentType":5126,"count":4,"type":"VEC3"}},
+              {{"bufferView":0,"byteOffset":{uv_off},"componentType":5126,"count":4,"type":"VEC2"}},
+              {{"bufferView":1,"componentType":5123,"count":6,"type":"SCALAR"}}],
+            "bufferViews":[
+              {{"buffer":0,"byteOffset":0,"byteLength":{pos_len}}},
+              {{"buffer":0,"byteOffset":{idx_off},"byteLength":12}}],
+            "buffers":[{{"byteLength":{total}}}]}}"#,
+            nrm_off = 12,
+            uv_off = 24,
+            total = bin_bytes.len()
+        );
+        let mut jb = json.into_bytes();
+        while !jb.len().is_multiple_of(4) {
+            jb.push(b' ');
+        }
+        let glb_len = 12 + 8 + jb.len() + 8 + bin_bytes.len();
+        let mut glb = Vec::new();
+        glb.extend_from_slice(&GLB_MAGIC.to_le_bytes());
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(glb_len as u32).to_le_bytes());
+        glb.extend_from_slice(&(jb.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+        glb.extend_from_slice(&jb);
+        glb.extend_from_slice(&(bin_bytes.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+        glb.extend_from_slice(&bin_bytes);
+
+        let _ = center;
+        earth_formats::b3dm::build_b3dm(&glb, 0, &[])
+    }
+
+    /// 最小合法 PNG（真彩色、无滤波、zlib stored 块）。
+    ///
+    /// 不用 `flate2`：项目依赖里没有，而测试只要一张 4×4 的图，
+    /// 手写 stored 块（BTYPE=00）比引依赖省事得多，也不会有压缩差异。
+    fn tiny_png(rgb: [u8; 3], w: u32, h: u32) -> Vec<u8> {
+        // 每行 = 1 字节 filter + w 个 RGB 像素。
+        let row: Vec<u8> = std::iter::once(0)
+            .chain(std::iter::repeat_n(rgb, w as usize).flatten())
+            .collect();
+        let mut raw: Vec<u8> = Vec::new();
+        for _ in 0..h {
+            raw.extend_from_slice(&row);
+        }
+        // zlib: 0x78 0x01, 然后一个 stored 块
+        let mut z: Vec<u8> = vec![0x78, 0x01];
+        let len = raw.len() as u16;
+        z.push(1); // BFINAL=1, BTYPE=00
+        z.extend_from_slice(&len.to_le_bytes());
+        z.extend_from_slice(&(!len).to_le_bytes());
+        z.extend_from_slice(&raw);
+        // adler32
+        let (mut a, mut b) = (1u32, 0u32);
+        for &byte in &raw {
+            a = (a + u32::from(byte)) % 65521;
+            b = (b + a) % 65521;
+        }
+        z.extend_from_slice(&((b << 16) | a).to_be_bytes());
+
+        let mut out: Vec<u8> = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        let mut ihdr: Vec<u8> = Vec::new();
+        ihdr.extend_from_slice(&w.to_be_bytes());
+        ihdr.extend_from_slice(&h.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 2, 0, 0, 0]); // 8bit, truecolor
+        push_png_chunk(&mut out, b"IHDR", &ihdr);
+        push_png_chunk(&mut out, b"IDAT", &z);
+        push_png_chunk(&mut out, b"IEND", &[]);
+        out
+    }
+
+    fn push_png_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(tag);
+        out.extend_from_slice(data);
+        // CRC32 over tag+data
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in tag.iter().chain(data.iter()) {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        out.extend_from_slice(&(!crc).to_be_bytes());
+    }
+
+    fn base64_encode(data: &[u8]) -> String {
+        const TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for c in data.chunks(3) {
+            let n = (u32::from(c[0]) << 16)
+                | (u32::from(*c.get(1).unwrap_or(&0)) << 8)
+                | u32::from(*c.get(2).unwrap_or(&0));
+            out.push(TBL[(n >> 18) as usize & 63] as char);
+            out.push(TBL[(n >> 12) as usize & 63] as char);
+            out.push(if c.len() > 1 {
+                TBL[(n >> 6) as usize & 63] as char
+            } else {
+                '='
+            });
+            out.push(if c.len() > 2 {
+                TBL[n as usize & 63] as char
+            } else {
+                '='
+            });
+        }
+        out
+    }
+
+    /// 拼一个 pnts 文件（带 POSITION 与 RGB）。
+    fn build_pnts(points: &[[f32; 3]], colors: Option<&[[u8; 3]]>) -> Vec<u8> {
+        let mut bin = Vec::new();
+        for p in points {
+            for v in p {
+                bin.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        // 颜色表紧接位置表，按 8 字节对齐（规范要求）。
+        while bin.len() % 8 != 0 {
+            bin.push(0);
+        }
+        let color_off = bin.len();
+        let has_color = colors.is_some();
+        if let Some(cs) = colors {
+            for c in cs {
+                bin.extend_from_slice(c);
+                bin.push(255);
+            }
+            while bin.len() % 8 != 0 {
+                bin.push(0);
+            }
+        }
+        let json = if has_color {
+            format!(
+                r#"{{"POINTS_LENGTH":{},"POSITION":{{"byteOffset":0,"componentType":5126}},"RGB":{{"byteOffset":{color_off},"componentType":5121}}}}"#,
+                points.len()
+            )
+        } else {
+            format!(
+                r#"{{"POINTS_LENGTH":{},"POSITION":{{"byteOffset":0,"componentType":5126}}}}"#,
+                points.len()
+            )
+        };
+        let mut j = json.into_bytes();
+        while j.len() % 8 != 0 {
+            j.push(b' ');
+        }
+        let total = 28 + j.len() + bin.len();
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(b"pnts");
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&(total as u32).to_le_bytes());
+        out.extend_from_slice(&(j.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&j);
+        out.extend_from_slice(&bin);
+        out
+    }
+
+    /// 造一个「只有一个点云 tile」的 tileset，点沿地表切平面铺开。
+    ///
+    /// 点云用**绝对 ECEF**（不设 RTC_CENTER）：这正是很多导出器的做法，
+    /// 也是 f32 精度最容易出问题的路径——测试必须覆盖它。
+    fn make_pnts_world(
+        center: glam::DVec3,
+        radius_m: f64,
+    ) -> (
+        Arc<earth_formats::tiles3d_json::TilesetJson>,
+        Arc<crate::tiles3d_content::MemoryContentSource>,
+        usize,
+    ) {
+        let mut pts = Vec::new();
+        let mut cols = Vec::new();
+        // 24×24 的方格铺在中心周围，用切平面近似（半径 500 km 内
+        // 曲率带来的误差远小于点间距）。
+        let n = 24usize;
+        let up = center.normalize();
+        let east = glam::DVec3::new(0.0, 0.0, 1.0).cross(up).normalize();
+        let north = up.cross(east).normalize();
+        for i in 0..n {
+            for j in 0..n {
+                let du = (i as f64 / (n - 1) as f64 - 0.5) * radius_m * 2.0;
+                let dv = (j as f64 / (n - 1) as f64 - 0.5) * radius_m * 2.0;
+                let p = center + east * du + north * dv;
+                pts.push([p.x as f32, p.y as f32, p.z as f32]);
+                cols.push([255u8, 255u8, 255u8]);
+            }
+        }
+        let pnts = build_pnts(&pts, Some(&cols));
+        let count = pts.len();
+
+        let text = format!(
+            r#"{{"asset":{{"version":"1.0"}},"geometricError":5000000,
+              "root":{{"boundingVolume":{{"sphere":[{x},{y},{z},{r}]}},
+                       "geometricError":5000000,
+                       "content":{{"uri":"cloud.pnts"}}}}}}"#,
+            x = center.x,
+            y = center.y,
+            z = center.z,
+            r = radius_m * 2.0
+        );
+        let tileset = Arc::new(
+            earth_formats::tiles3d_json::parse_tileset_json(&text).expect("tileset 应可解析"),
+        );
+        let mut src = crate::tiles3d_content::MemoryContentSource::new();
+        src.insert("cloud.pnts", pnts);
+        (tileset, Arc::new(src), count)
+    }
+
+    /// 点云必须真的画出像素——不是「解析成功就算完」。
+    ///
+    /// 这是本轮最关键的回归：点云曾被解析出来却从不绘制，画面里少一片
+    /// 数据且没有任何报错。判据用**覆盖面积**而不是中心像素（相机默认
+    /// 斜视 60°，点云在画面里会偏）。
+    #[test]
+    fn 点云被遍历选中并真的画出像素() {
+        let Some(mut session) = try_session() else {
+            println!("跳过：无可用 GPU");
+            return;
+        };
+        let mut engine = Engine::new(EngineConfig::desktop()).unwrap();
+        let e = earth_math::ellipsoid::Ellipsoid::WGS84;
+        let center = e.to_cartesian(
+            earth_math::ellipsoid::Cartographic::from_degrees(116.39, 39.91, 6.0e6).unwrap(),
+        );
+        let (tileset, src, count) = make_pnts_world(center, 4.0e6);
+        engine.attach_tiles3d(tileset, src);
+        session.upload(&engine).unwrap();
+
+        // 第一帧解析，第二帧选中（3D Tiles 的固有跨帧时序）。
+        engine.update(320, 240).unwrap();
+        let frame = engine.update(320, 240).unwrap();
+
+        assert_eq!(
+            frame.visible_point_clouds.len(),
+            1,
+            "应选中 1 个点云，实际统计 {:?}",
+            frame.tiles3d
+        );
+        assert_eq!(frame.tiles3d.points, count, "点数应等于 pnts 里的点数");
+        assert_eq!(frame.tiles3d.triangles, 0, "点云不该产生三角形");
+        assert!(frame.tiles3d.pending == 0, "点云不该被当成待加载");
+
+        let pixels = session.render_offscreen(&engine, &frame).unwrap();
+
+        // 判据必须是**与对照帧的差分**，不能只看「有多少非背景像素」。
+        //
+        // 地球本体在画面里就贡献了几万个非背景像素，只数总像素的话
+        // 把点云的 draw 整个删掉测试照样通过——这类「测了个寂寞」的测试
+        // 在本轮已经抓到过一次。这里先把 tileset 摘掉渲染一张基线，
+        // 再和带点云的帧比，差异必须是点云带来的。
+        let mut baseline_engine = Engine::new(EngineConfig::desktop()).unwrap();
+        let baseline = baseline_engine.update(320, 240).unwrap();
+        let mut base_session = try_session().expect("同一环境下二次创建应也成功");
+        base_session.upload(&baseline_engine).unwrap();
+        let base_pixels = base_session
+            .render_offscreen(&baseline_engine, &baseline)
+            .unwrap();
+        let diff = pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(base_pixels.as_chunks::<4>().0)
+            .filter(|(a, b)| {
+                (0..3)
+                    .map(|k| (a[k] as i32 - b[k] as i32).abs())
+                    .sum::<i32>()
+                    > 12
+            })
+            .count();
+        assert!(
+            diff > 300,
+            "点云应带来与对照帧的明显差异，实际只差 {diff} 像素 / {}",
+            pixels.len() / 4
+        );
+    }
+
+    /// 点云没颜色时也要画出来（默认白色）。
+    ///
+    /// 缺省颜色若被当成「0」会让整片点云变成不可见的黑色，
+    /// 看起来和「没画」完全一样——这是最容易漏的一类降级。
+    #[test]
+    fn 无颜色点云按白色绘制() {
+        let Some(mut session) = try_session() else {
+            println!("跳过：无可用 GPU");
+            return;
+        };
+        let mut engine = Engine::new(EngineConfig::desktop()).unwrap();
+        let e = earth_math::ellipsoid::Ellipsoid::WGS84;
+        let center = e.to_cartesian(
+            earth_math::ellipsoid::Cartographic::from_degrees(116.39, 39.91, 6.0e6).unwrap(),
+        );
+        // 手工造一个不带 RGB 的点云。
+        let up = center.normalize();
+        let east = glam::DVec3::new(0.0, 0.0, 1.0).cross(up).normalize();
+        let north = up.cross(east).normalize();
+        let mut pts = Vec::new();
+        for i in 0..30 {
+            for j in 0..30 {
+                let du = (i as f64 / 29.0 - 0.5) * 6.0e6;
+                let dv = (j as f64 / 29.0 - 0.5) * 6.0e6;
+                let p = center + east * du + north * dv;
+                pts.push([p.x as f32, p.y as f32, p.z as f32]);
+            }
+        }
+        let pnts = build_pnts(&pts, None);
+        let text = format!(
+            r#"{{"asset":{{"version":"1.0"}},"geometricError":5000000,
+              "root":{{"boundingVolume":{{"sphere":[{x},{y},{z},1.0e6]}},
+                       "geometricError":5000000,
+                       "content":{{"uri":"cloud.pnts"}}}}}}"#,
+            x = center.x,
+            y = center.y,
+            z = center.z
+        );
+        let tileset = Arc::new(earth_formats::tiles3d_json::parse_tileset_json(&text).unwrap());
+        let mut src = crate::tiles3d_content::MemoryContentSource::new();
+        src.insert("cloud.pnts", pnts);
+        engine.attach_tiles3d(tileset, Arc::new(src));
+        session.upload(&engine).unwrap();
+
+        engine.update(320, 240).unwrap();
+        let frame = engine.update(320, 240).unwrap();
+        assert_eq!(frame.visible_point_clouds.len(), 1);
+        let pixels = session.render_offscreen(&engine, &frame).unwrap();
+        // 同样用差分判据（理由见「点云被遍历选中并真的画出像素」）。
+        let mut baseline_engine = Engine::new(EngineConfig::desktop()).unwrap();
+        let baseline = baseline_engine.update(320, 240).unwrap();
+        let mut base_session = try_session().expect("同一环境下二次创建应也成功");
+        base_session.upload(&baseline_engine).unwrap();
+        let base_pixels = base_session
+            .render_offscreen(&baseline_engine, &baseline)
+            .unwrap();
+        // **必须是变亮**，不能只要求「有差异」。
+        //
+        // 缺省亮度若写成 0.0，那些像素会变成纯黑——与背景确实不同，
+        // 「差分」判据会照样通过，但用户看到的是「点云消失了」。
+        // 所以这里逐像素要求 `sum(new) > sum(old)`，方向错了就失败。
+        let brightened = pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(base_pixels.as_chunks::<4>().0)
+            .filter(|(a, b)| {
+                let sa: i32 = (0..3).map(|k| a[k] as i32).sum();
+                let sb: i32 = (0..3).map(|k| b[k] as i32).sum();
+                sa > sb + 12
+            })
+            .count();
+        assert!(
+            brightened > 300,
+            "无颜色点云应按白色**变亮**，实际只有 {brightened} 个像素变亮"
+        );
+    }
+
+    /// 点云与三角形模型可以同时存在（真实 tileset 常有两者）。
+    #[test]
+    fn 点云与模型共存时不互相吞掉() {
+        let Some(mut session) = try_session() else {
+            println!("跳过：无可用 GPU");
+            return;
+        };
+        let mut engine = Engine::new(EngineConfig::desktop()).unwrap();
+        let e = earth_math::ellipsoid::Ellipsoid::WGS84;
+        let center = e.to_cartesian(
+            earth_math::ellipsoid::Cartographic::from_degrees(116.39, 39.91, 2.0e5).unwrap(),
+        );
+        let (tileset_b, src_b) = make_tiles3d_world(center, 2.0e6);
+        let (tileset_p, src_p, _) = make_pnts_world(center, 6.0e5);
+
+        // 合并两个内容源：模型 tile 用 b3dm，点云 tile 用 pnts。
+        // 直接挂两个 tileset 会互相替换，所以合并成一份。
+        let mut merged = crate::tiles3d_content::MemoryContentSource::new();
+        if let Some(b) = src_b.fetch("root.b3dm") {
+            merged.insert("root.b3dm", b);
+        }
+        // `fetch` 是 trait 方法，需要把 trait 带进作用域。
+        use crate::tiles3d_content::Tiles3dContentSource as _;
+        if let Some(p) = src_p.fetch("cloud.pnts") {
+            merged.insert("cloud.pnts", p);
+        }
+        let text = format!(
+            r#"{{"asset":{{"version":"1.0"}},"geometricError":5000000,
+              "root":{{"boundingVolume":{{"sphere":[{x},{y},{z},3.0e6]}},
+                       "geometricError":5000000,
+                       "refine":"ADD",
+                       "children":[
+                         {{"boundingVolume":{{"sphere":[{x},{y},{z},2.0e6]}},
+                           "geometricError":0,"content":{{"uri":"root.b3dm"}}}},
+                         {{"boundingVolume":{{"sphere":[{x},{y},{z},2.0e6]}},
+                           "geometricError":0,"content":{{"uri":"cloud.pnts"}}}}
+                       ]}}}}"#,
+            x = center.x,
+            y = center.y,
+            z = center.z
+        );
+        let _ = tileset_b;
+        let _ = tileset_p;
+        let tileset = Arc::new(
+            earth_formats::tiles3d_json::parse_tileset_json(&text).expect("tileset 应可解析"),
+        );
+        engine.attach_tiles3d(tileset, Arc::new(merged));
+        session.upload(&engine).unwrap();
+
+        engine.update(320, 240).unwrap();
+        let frame = engine.update(320, 240).unwrap();
+        assert!(
+            !frame.visible_models.is_empty(),
+            "模型应被选中，统计 {:?}",
+            frame.tiles3d
+        );
+        assert!(
+            !frame.visible_point_clouds.is_empty(),
+            "点云应被选中，统计 {:?}",
+            frame.tiles3d
+        );
+        assert!(frame.tiles3d.triangles >= 12);
+        assert!(frame.tiles3d.points > 0);
+    }
+
+    /// 带贴图的模型必须把贴图颜色画出来。
+    ///
+    /// 判据：画面里出现接近贴图色（亮洋红）的像素。用「找特定颜色」
+    /// 而不是「有差异」，是因为贴图这条链路最典型的失效是「贴图没被
+    /// 采样，退回 base_color 单色」——那种情况下画面照样有模型、
+    /// 照样有差异，只有颜色不对。
+    #[test]
+    fn 带贴图的模型真的采样了贴图() {
+        let Some(mut session) = try_session() else {
+            println!("跳过：无可用 GPU");
+            return;
+        };
+        let mut engine = Engine::new(EngineConfig::desktop()).unwrap();
+        let e = earth_math::ellipsoid::Ellipsoid::WGS84;
+        let center = e.to_cartesian(
+            earth_math::ellipsoid::Cartographic::from_degrees(116.39, 39.91, 1.0e5).unwrap(),
+        );
+        // 亮洋红：地球上几乎不会自然出现，便于从像素里识别。
+        let tex_rgb = [255u8, 0, 255];
+        // 4e6 米：默认视角距地表 2.4e7 米，2e6 的模型只有几十个像素，
+        // 采到的贴图像素太少，判据容易受抗锯齿边缘影响。
+        let b3dm = make_textured_b3dm(center, 4.0e6, tex_rgb);
+        let text = format!(
+            r#"{{"asset":{{"version":"1.0"}},"geometricError":5000000,
+              "root":{{"boundingVolume":{{"sphere":[{x},{y},{z},2.0e6]}},
+                       "geometricError":5000000,
+                       "transform":[1,0,0,0, 0,1,0,0, 0,0,1,0, {x},{y},{z},1],
+                       "content":{{"uri":"root.b3dm"}}}}}}"#,
+            x = center.x,
+            y = center.y,
+            z = center.z
+        );
+        let tileset = Arc::new(
+            earth_formats::tiles3d_json::parse_tileset_json(&text).expect("tileset 应可解析"),
+        );
+        let mut src = crate::tiles3d_content::MemoryContentSource::new();
+        src.insert("root.b3dm", b3dm);
+        engine.attach_tiles3d(tileset, Arc::new(src));
+        assert_eq!(
+            engine.tiles3d_textured_primitive_count(),
+            0,
+            "还没解析时不该有贴图基元"
+        );
+        session.upload(&engine).unwrap();
+
+        engine.update(320, 240).unwrap();
+        let frame = engine.update(320, 240).unwrap();
+        assert_eq!(frame.visible_models.len(), 1, "应选中 1 个模型");
+        assert_eq!(
+            engine.tiles3d_textured_primitive_count(),
+            1,
+            "解析出的基元应带贴图，实际没有——贴图在解析阶段就被丢了"
+        );
+
+        let pixels = session.render_offscreen(&engine, &frame).unwrap();
+        // 读回是 BGRA。洋红 R=255,G=0,B=255 → 字节序 B,G,R。
+        // 光照会让它变暗，所以判据用「红蓝高、绿低」而不是精确相等。
+        let magenta = pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| {
+                let (b, g, r) = (i32::from(px[0]), i32::from(px[1]), i32::from(px[2]));
+                r > 90 && b > 90 && g < 60 && (r - g) > 50 && (b - g) > 50
+            })
+            .count();
+        assert!(
+            magenta > 200,
+            "画面里应出现贴图的洋红色，实际只有 {magenta} 个像素"
+        );
+    }
+
+    /// 贴图必须按 sRGB 解码，不能当线性值直接用。
+    ///
+    /// # 为什么需要这条
+    ///
+    /// 「贴图有没有被采样」和「采样值有没有被正确解释」是两件事。
+    /// 纹理格式若写成 `Rgba8Unorm`（而不是 `Rgba8UnormSrgb`），采样拿到
+    /// 的是**编码值**，与线性的 `base_color` 相乘后再经输出端 sRGB 编码，
+    /// 整体会明显偏亮——但图案、颜色种类都没错，前面那些判据全都会通过。
+    ///
+    /// 判据：贴图填 128（中灰）。
+    ///
+    /// - sRGB 格式：采样解出 0.2158，输出编码回 128 附近（实测中位 94）；
+    /// - Unorm 格式：采样得到 0.502，输出编码成 188 附近（实测中位 139）。
+    ///
+    /// 两者差 45 个色阶，阈值取中间即可稳定区分。
+    #[test]
+    fn 贴图按srgb解码而不是当线性值() {
+        let Some(mut session) = try_session() else {
+            println!("跳过：无可用 GPU");
+            return;
+        };
+        let mut engine = Engine::new(EngineConfig::desktop()).unwrap();
+        let e = earth_math::ellipsoid::Ellipsoid::WGS84;
+        let center = e.to_cartesian(
+            earth_math::ellipsoid::Cartographic::from_degrees(116.39, 39.91, 1.0e5).unwrap(),
+        );
+        // 中灰：sRGB 编码 128 ≈ 线性 0.2158。
+        let b3dm = make_textured_b3dm(center, 4.0e6, [128, 128, 128]);
+        let text = format!(
+            r#"{{"asset":{{"version":"1.0"}},"geometricError":5000000,
+              "root":{{"boundingVolume":{{"sphere":[{x},{y},{z},2.0e6]}},
+                       "geometricError":5000000,
+                       "transform":[1,0,0,0, 0,1,0,0, 0,0,1,0, {x},{y},{z},1],
+                       "content":{{"uri":"root.b3dm"}}}}}}"#,
+            x = center.x,
+            y = center.y,
+            z = center.z
+        );
+        let tileset = Arc::new(
+            earth_formats::tiles3d_json::parse_tileset_json(&text).expect("tileset 应可解析"),
+        );
+        let mut src = crate::tiles3d_content::MemoryContentSource::new();
+        src.insert("root.b3dm", b3dm);
+        engine.attach_tiles3d(tileset, Arc::new(src));
+        session.upload(&engine).unwrap();
+        engine.update(320, 240).unwrap();
+        let frame = engine.update(320, 240).unwrap();
+        let pixels = session.render_offscreen(&engine, &frame).unwrap();
+
+        // 收集所有「灰色」像素（三通道接近），取中位数亮度。
+        let mut grays: Vec<u8> = pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| {
+                let (b, g, r) = (i32::from(px[0]), i32::from(px[1]), i32::from(px[2]));
+                (r - g).abs() < 8 && (g - b).abs() < 8 && r > 20
+            })
+            .map(|px| px[0])
+            .collect();
+        assert!(
+            grays.len() > 200,
+            "画面里应能看到中灰的贴图区域，实际 {} 像素",
+            grays.len()
+        );
+        grays.sort_unstable();
+        let median = grays[grays.len() / 2];
+
+        // 实测（128 的贴图 + 默认光照 + `Bgra8Unorm` 目标）：
+        //   * `Rgba8UnormSrgb` → 中位 94
+        //   * `Rgba8Unorm`     → 中位 139
+        // 阈值取 115：落在两者中间，留出 ±20 的平台差异余量，同时任何一端
+        // 的退化都会失败。**不能用「明显更亮」这种主观阈值（165 时变异
+        // 照样通过）**——这条测试存在的全部意义就是卡住这个格式。
+        assert!(
+            median < 115,
+            "贴图应按 sRGB 解码；读回中位亮度 {median} 说明被当成了线性值（应为 94 左右）"
+        );
+    }
+
+    /// 没有贴图的模型不能被贴图路径污染（颜色仍是 base_color）。
+    ///
+    /// 反向验证：把两条模型管线的分工搞混（例如全都走 `fs_model_textured`），
+    /// 无贴图的模型会被 1×1 白图乘一遍，base_color 被冲淡。
+    #[test]
+    fn 无贴图模型仍按base_color着色() {
+        let Some(mut session) = try_session() else {
+            println!("跳过：无可用 GPU");
+            return;
+        };
+        let mut engine = Engine::new(EngineConfig::desktop()).unwrap();
+        let e = earth_math::ellipsoid::Ellipsoid::WGS84;
+        let center = e.to_cartesian(
+            earth_math::ellipsoid::Cartographic::from_degrees(116.39, 39.91, 1.0e5).unwrap(),
+        );
+        let (tileset, src) = make_tiles3d_world(center, 2.0e6);
+        engine.attach_tiles3d(tileset, src);
+        session.upload(&engine).unwrap();
+        engine.update(320, 240).unwrap();
+        let frame = engine.update(320, 240).unwrap();
+        assert_eq!(
+            engine.tiles3d_textured_primitive_count(),
+            0,
+            "这个模板不该带贴图"
+        );
+        let pixels = session.render_offscreen(&engine, &frame).unwrap();
+        // 模板材质的 base_color 接近白色（`make_tiles3d_world` 用的是
+        // [0.8,0.8,0.8] 一类），被白图乘一遍几乎无变化；所以这里只
+        // 断言「模型被画出来了」，颜色一致性由上面的洋红测试保证。
+        const BG: [i32; 3] = [69, 48, 39];
+        let hits = pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| (0..3).map(|k| (px[k] as i32 - BG[k]).abs()).sum::<i32>() > 18)
+            .count();
+        assert!(hits > 300, "无贴图模型应正常画出，实际 {hits} 像素");
     }
 
     /// 造一个只含一个三角形的模型，便于测指纹。

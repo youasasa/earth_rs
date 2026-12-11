@@ -666,12 +666,14 @@ fn 模型瓦片各自带变换绘制到正确位置() {
             transform: translation_matrix(west),
             relative: west_rel,
             base_color: COLOR,
+            base_color_texture: None,
         },
         ModelDraw {
             mesh: &box_mesh,
             transform: translation_matrix(east),
             relative: east_rel,
             base_color: COLOR,
+            base_color_texture: None,
         },
     ];
     r.upload_models(&ctx, &models, COLOR).expect("上传应成功");
@@ -707,6 +709,7 @@ fn 单个模型放在视野中心时覆盖画面中心() {
         transform: translation_matrix(center),
         relative: rel,
         base_color: COLOR,
+        base_color_texture: None,
     }];
     r.upload_models(&ctx, &models, COLOR).expect("上传应成功");
     let pixels = render_pixels(&ctx, &r, &cam);
@@ -771,6 +774,7 @@ fn 模型管线不采地球影像且地球共存时都可见() {
         transform: translation_matrix(box_center),
         relative: model_rel,
         base_color: COLOR,
+        base_color_texture: None,
     }];
     r.upload_models_with_globe(&ctx, &draws, &[&globe], COLOR)
         .expect("上传应成功");
@@ -895,6 +899,7 @@ fn 两个模型各自用自己的材质色而不是共用同一个() {
             )
             .unwrap(),
             base_color: red,
+            base_color_texture: None,
         },
         ModelDraw {
             mesh: &box_mesh,
@@ -906,6 +911,7 @@ fn 两个模型各自用自己的材质色而不是共用同一个() {
             )
             .unwrap(),
             base_color: blue,
+            base_color_texture: None,
         },
     ];
     // 注意外层 color 故意给一个既不是红也不是蓝的值：若实现误用了它，
@@ -968,6 +974,7 @@ fn 相同颜色的两个模型与共用颜色结果一致() {
             )
             .unwrap(),
             base_color: white,
+            base_color_texture: None,
         },
         ModelDraw {
             mesh: &box_mesh,
@@ -979,6 +986,7 @@ fn 相同颜色的两个模型与共用颜色结果一致() {
             )
             .unwrap(),
             base_color: white,
+            base_color_texture: None,
         },
     ];
     r.upload_models(&ctx, &models, white).expect("上传应成功");
