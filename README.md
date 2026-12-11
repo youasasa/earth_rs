@@ -12,7 +12,9 @@
 >
 > 可选地形位移由全局量化高程图驱动，对标 Cesium `HeightmapTerrainData` 的 `heightScale` / `heightOffset` 语义，默认关闭。
 >
-> 尚未实现：点云渲染（`pnts` 已能解析，但渲染层只走三角形管线）、glTF 贴图采样（`baseColorTexture` 已能解码，尚未接进着色器）。**Android 后端已跑通**（Vulkan Surface + 60 fps，见下文「Android」一节）。地球本体仍是程序化经纬网格；在线瓦片既可由平台层 Python 脚本预取到磁盘（`EARTH_ONLINE=1`），也可由 Rust 原生异步下载（`EARTH_HTTP_FETCH=1`，见下文，**含 HTTPS**）。
+> 3D Tiles 已支持三类内容：`b3dm` 三角面模型（含 glTF `baseColorTexture` 采样）、`i3dm` 实例化模型、`pnts` 点云（独立的 `PointList` 管线）。**Android 后端已跑通**（Vulkan Surface + 60 fps，实测可显示真实卫星影像，见下文「Android」一节）。地球本体仍是程序化经纬网格；在线瓦片既可由平台层 Python 脚本预取到磁盘（`EARTH_ONLINE=1`），也可由 Rust 原生异步下载（`EARTH_HTTP_FETCH=1`，见下文，**含 HTTPS**）。
+>
+> 尚未实现（按对标 Cesium 的差距排序）：**大气散射**（地球边缘无蓝色辉光）、**抗锯齿**（`sample_count` 恒为 1，无 MSAA/FXAA，轮廓有锯齿）、**相机飞行动画**（无 `flyTo` 缓动，只能拖拽/滚轮）、**太阳位置与昼夜**（有方向光但无时间模型）、**天空盒与星空**、**地形夸张系数**的运行时可调接口。详见「能力清单与本轮缺口」一节。
 
 ---
 
@@ -784,6 +786,48 @@ EARTH_TILES3D=1 cargo run -q -p earth-viewer -- render 640 480 116.4 39.9
 已用探针文件验证该 lint 确实拦得住 `unsafe` 块，随后清理。
 
 ---
+
+## 能力清单与本轮缺口
+
+按对标 CesiumJS 1.146 的分类盘点。**已实现**的部分都做过端到端实测
+（原生 / Web / Android 三条路径之一以上），不是"能编译"就算。
+
+### 已实现
+
+| 分类 | 能力 | 验证方式 |
+|---|---|---|
+| 坐标 | WGS84 椭球、经纬高互转、相机相对渲染（f64→f32 RTC） | 精度测试 + 出图 |
+| 渲染 | Reverse-Z 深度、sRGB 编码补齐、Surface 格式分级降级 | 三平台实测 |
+| 地形 | 量化高程位移、逐瓦片 `TerrainProvider`、`waterMask` 水面着色 | 出图 + 拾取 |
+| LOD | 四叉树 SSE 选择、缓存预算与卸载、分块网格、视锥剔除 | bench 对照 |
+| 影像 | 整幅贴图、按瓦片图集、脏 slot 增量上传、在线瓦片（原生异步 + 预取） | 1313/1320 瓦片零失败 |
+| 3D Tiles | `b3dm` / `i3dm` / `pnts`、SSE 遍历、glTF `baseColorTexture` | 四种内容同屏出图 |
+| 点云 | 独立 `PointList` 管线、f64 减原点后降 f32、无颜色默认白 | 差分测试 + 变异验证 |
+| 交互 | 拖拽旋转、滚轮缩放、斜面平移、GPU ID 拾取 + 射线拾取 | 自动化拖拽校验 |
+| 平台 | 原生（Windows）、Web（WASM + WebGPU）、Android（Vulkan） | 三端实机截图 |
+
+### 未实现（按观感 / 能力影响排序）
+
+1. **大气散射** — 地球边缘无蓝色辉光与渐变，与 Cesium 观感差距最大的一处。
+   需要沿视线积分大气密度，或退而求其次做屏幕空间的边缘辉光。
+2. **抗锯齿** — `sample_count` 恒为 1，无 MSAA 也无 FXAA。地球轮廓、地形山脊、
+   3D Tiles 模型边缘都有明显锯齿。
+3. **相机飞行动画** — 无 `flyTo` / `zoomTo` 缓动，只有拖拽与滚轮到指定视角。
+   对比 Cesium 的 `Camera.flyTo` 是体验上的代差。
+4. **太阳位置与昼夜分界** — 有固定方向光，但没有基于时间/经纬度的太阳
+   位置模型，因此没有晨昏线与夜面城市灯光。
+5. **天空盒与星空** — 无背景环境，太空是纯清屏色。
+6. **地形夸张的运行时可调** — `exaggerate` 只在构造期设，无运行时接口。
+7. **矢量要素** — 无 billboard / label / polygon / clampToGround。
+   `label` 的搜索结果全部来自日志与文档字符串，不是实现。
+
+### 尚未验证
+
+- **点云与 glTF 贴图在 Android 上的实机观感**：逻辑与测试都覆盖了，但模拟器
+  上只验证到"真实卫星影像正常显示"，没有单独把带贴图 / 点云的 tileset
+  推进去看一遍。
+- **在线瓦片与 DEM 在 Android 上的组合**：Web 与原生都验过，Android 只验了
+  本地影像。
 
 ## 平台状态
 
