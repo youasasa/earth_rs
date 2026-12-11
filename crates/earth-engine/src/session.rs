@@ -123,6 +123,20 @@ impl RenderSession {
             return Ok(());
         }
 
+        if engine.tile_meshes().water_enabled() {
+            // 水印路径：36 字节顶点 + `vs_water` 入口。
+            let water_meshes = engine.tile_meshes().ordered_water(&frame.visible_tiles);
+            if water_meshes.is_empty() {
+                return Err(EngineError::InvalidConfig(
+                    "水印网格已启用但可见集为空，几何缓存状态不一致".into(),
+                ));
+            }
+            self.renderer
+                .upload_terrain_tiles(&self.ctx, &water_meshes, self.base_color)?;
+            self.tile_generation = engine.tile_generation();
+            return Ok(());
+        }
+
         let meshes = engine.tile_meshes().ordered(&frame.visible_tiles);
         if meshes.is_empty() {
             // 极端视角（例如相机被拉到行星内部）可能一个可见瓦片都没有，
@@ -251,11 +265,11 @@ impl RenderSession {
         let (mut terrain_position, mut terrain_cartographic) = (None, None);
         if engine.terrain_provider_enabled()
             && let Some(t) = tile
-            && let Some(mesh) = engine.tile_meshes().mesh_of(t)
+            && let Some(mesh) = engine.tile_meshes().mesh_for_pick(t)
             && let Some((origin, direction)) = frame.camera.pick_ray(fx, fy)
         {
             let limit = engine.config().tile_lod.segments.triangle_count();
-            if let Some((p, _)) = ray_mesh_intersection(origin, direction, mesh, limit) {
+            if let Some((p, _)) = ray_mesh_intersection(origin, direction, &mesh, limit) {
                 terrain_cartographic = e.from_cartesian(p);
                 terrain_position = Some(p);
             }

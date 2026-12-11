@@ -44,6 +44,11 @@ pub enum VertexLayout {
     PositionUv,
     /// 位置 + 颜色（点云、简易几何）。
     PositionColor,
+    /// 位置 + 法线 + UV + 水印（地形 provider 的水面着色）。
+    ///
+    /// 36 字节，前 32 字节与 [`Self::PositionNormalUv`] 逐位相同，
+    /// 所以拾取 pass 可以直接沿用 32 字节步长读取同一块缓冲。
+    PositionNormalUvWater,
     /// 位置 + 法线 + UV + 切线（法线贴图、PBR）。
     PositionNormalUvTangent,
 }
@@ -58,6 +63,7 @@ impl VertexLayout {
             Self::PositionNormalUv => 8 * 4,         // 3 + 3 + 2
             Self::PositionUv => 5 * 4,               // 3 + 2
             Self::PositionColor => 7 * 4,            // 3 + 4
+            Self::PositionNormalUvWater => 9 * 4,    // 3 + 3 + 2 + 1
             Self::PositionNormalUvTangent => 12 * 4, // 3 + 3 + 2 + 4
         }
     }
@@ -68,6 +74,7 @@ impl VertexLayout {
             Self::PositionNormalUv => 3,
             Self::PositionUv => 2,
             Self::PositionColor => 2,
+            Self::PositionNormalUvWater => 4,
             Self::PositionNormalUvTangent => 4,
         }
     }

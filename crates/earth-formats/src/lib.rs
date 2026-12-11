@@ -102,6 +102,115 @@ impl Vertex {
     }
 }
 
+/// 带水印通道的顶点（对标 Cesium `HeightmapTerrainData.waterMask` 的渲染侧）。
+///
+/// # 为什么要与 [`Vertex`] 分开
+///
+/// `Vertex` 是 32 字节、覆盖全项目的默认格式，几十处调用点都在用它。
+/// 为了把水面信息传进着色器而给它加一个字段，会让所有网格多付 4 字节/顶点，
+/// 还会让每个已有的绑定布局都要跟着改，属于「为了一个可选特性改动全局」。
+/// 这里保留 `Vertex` 逐字节不变，另立一个 36 字节的格式，只在
+/// 「地形 provider 且带 waterMask」这条路径上使用。
+///
+/// 前 8 个 f32 的偏移与 [`Vertex`] **完全一致**，因此拾取 pass 可以
+/// 继续用 32 字节步长读取同一块缓冲（它只读 position）。
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct TerrainVertex {
+    /// 位置。
+    pub position: [f32; 3],
+    /// 法线（单位向量）。
+    pub normal: [f32; 3],
+    /// 纹理坐标（`v` 0 在上，与影像行方向一致）。
+    pub uv: [f32; 2],
+    /// 水印：`0` = 陆地，`255` = 水面，中间值用于海岸渐进过渡。
+    ///
+    /// 放在独立的 f32 通道而不是塞进 `uv`（例如 `uv.x > 1` 当标志位），
+    /// 是为了不让「UV 越界」这种本来就会出错的状态同时表达两种含义。
+    pub water: f32,
+}
+
+impl TerrainVertex {
+    /// 顶点步长（字节）。
+    pub const STRIDE: u64 = std::mem::size_of::<Self>() as u64;
+
+    /// 构造顶点。
+    pub fn new(position: [f32; 3], normal: [f32; 3], uv: [f32; 2], water: f32) -> Self {
+        Self {
+            position,
+            normal,
+            uv,
+            water,
+        }
+    }
+
+    /// 去掉水印通道，回到默认格式。
+    pub fn to_vertex(self) -> Vertex {
+        Vertex::new(self.position, self.normal, self.uv)
+    }
+}
+
+/// 带水印的几何。
+#[derive(Debug, Clone, Default)]
+pub struct TerrainMesh {
+    /// 顶点数组。
+    pub vertices: Vec<TerrainVertex>,
+    /// 索引数组（三角形列表）。
+    pub indices: Vec<u32>,
+}
+
+impl TerrainMesh {
+    /// 顶点数。
+    pub fn vertex_count(&self) -> usize {
+        self.vertices.len()
+    }
+
+    /// 三角形数。
+    pub fn triangle_count(&self) -> usize {
+        self.indices.len() / 3
+    }
+
+    /// 索引越界校验（与 [`Mesh::validate`] 同语义）。
+    pub fn validate(&self) -> Result<(), FormatError> {
+        if !self.indices.len().is_multiple_of(3) {
+            return Err(FormatError::Malformed(format!(
+                "索引数 {} 不是 3 的倍数",
+                self.indices.len()
+            )));
+        }
+        let n = self.vertices.len() as u32;
+        for (i, &idx) in self.indices.iter().enumerate() {
+            if idx >= n {
+                return Err(FormatError::Malformed(format!(
+                    "索引[{i}] = {idx} 越界，顶点数仅 {n}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// 丢弃水印通道，降级成默认格式（渲染路径不支持时使用）。
+    ///
+    /// **只把顶点拍平成 32 字节，索引逐位不变**，所以切换两条路径
+    /// 不会造成任何几何差异——这一点由测试钉住。
+    pub fn to_mesh(&self) -> Mesh {
+        Mesh {
+            vertices: self.vertices.iter().map(|v| v.to_vertex()).collect(),
+            indices: self.indices.clone(),
+        }
+    }
+
+    /// 顶点字节视图。
+    pub fn vertex_bytes(&self) -> &[u8] {
+        bytemuck::cast_slice(&self.vertices)
+    }
+
+    /// 索引字节视图。
+    pub fn index_bytes(&self) -> &[u8] {
+        bytemuck::cast_slice(&self.indices)
+    }
+}
+
 /// 一段可直接上传 GPU 的几何。
 ///
 /// 索引用 `u32`：地球网格细分到一定程度后顶点数会超过 65535，

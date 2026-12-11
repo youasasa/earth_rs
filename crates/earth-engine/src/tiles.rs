@@ -29,13 +29,13 @@ use std::f64::consts::{FRAC_PI_2, PI, TAU};
 use std::sync::Arc;
 
 use earth_formats::{
-    FormatError, Mesh,
+    FormatError, Mesh, TerrainMesh,
     atlas::{AtlasConfig, AtlasRegion, TileAtlas, UvRect, UvTransform, remap_uv},
     imagery::RgbaImage,
     terrain::Heightmap,
     tile_mesh::{
-        GeoRect, TerrainMeshOptions, TileSegments, generate_terrain_tile_mesh, generate_tile_mesh,
-        generate_tile_mesh_with_terrain,
+        GeoRect, TerrainMeshOptions, TileSegments, generate_terrain_tile_mesh,
+        generate_terrain_tile_mesh_with_water, generate_tile_mesh, generate_tile_mesh_with_terrain,
     },
 };
 use earth_math::ellipsoid::Ellipsoid;
@@ -121,6 +121,16 @@ pub struct TileMeshCache {
     /// 可选的逐瓦片地形 provider（#29）。与 `terrain` 互斥：
     /// 每个瓦片用自己的高程图、裙边与夸张系数生成网格。
     terrain_provider: Option<Arc<dyn TerrainProvider>>,
+    /// provider 返回的瓦片是否带 `waterMask`，带则走 36 字节的水印网格。
+    ///
+    /// 缓存里两种网格并存很麻烦（`mesh_of` 的返回类型要变），所以
+    /// `TileMeshCache` 统一按「当前 provider 是否有任何瓦片带水印」决定
+    /// 整批网格的格式：一旦开启就全部 36 字节，渲染侧自动切 `vs_water`。
+    water_enabled: bool,
+    /// provider 路径下生成的带水印网格，与 `meshes` 一一对应。
+    ///
+    /// 两个 map 只会有其中一个非空，取决于 `water_enabled`。
+    water_meshes: HashMap<TileId, TerrainMesh>,
 }
 
 impl TileMeshCache {
@@ -137,6 +147,8 @@ impl TileMeshCache {
             generated_total: 0,
             terrain: None,
             terrain_provider: None,
+            water_enabled: false,
+            water_meshes: HashMap::new(),
         }
     }
 
@@ -189,6 +201,13 @@ impl TileMeshCache {
     /// 顶点位置、法线、以及带裙边的顶点数都变了，旧 GPU buffer 必须重建。
     pub fn enable_terrain_provider(&mut self, provider: Arc<dyn TerrainProvider>) {
         self.terrain = None;
+        // 先探测 level0 是否带水印，决定整批网格的顶点格式。
+        // 探测放在注册时而不是每瓦片：格式混用会让拾取、上传、绘制
+        // 三条路径都要分支，收益（省 4 字节/顶点）远小于复杂度。
+        self.water_enabled = provider
+            .request_tile_geometry(TileId::new(TilingScheme::Geographic, 0, 0, 0).unwrap())
+            .map(|t| t.data.has_water_mask())
+            .unwrap_or(false);
         self.terrain_provider = Some(provider);
         self.clear();
     }
@@ -196,6 +215,7 @@ impl TileMeshCache {
     /// 关闭逐瓦片 provider 并回到椭球面网格。
     pub fn disable_terrain_provider(&mut self) {
         self.terrain_provider = None;
+        self.water_enabled = false;
         self.clear();
     }
 
@@ -323,37 +343,84 @@ impl TileMeshCache {
         // 克隆 Arc 而不是借用 self 字段：循环里还要可变借用 self.meshes。
         let terrain = self.terrain.clone();
         let provider = self.terrain_provider.clone();
+        let water_enabled = self.water_enabled;
         let mut created = 0u64;
         for &id in ids {
             let target = self.transforms.get(&id).copied();
             // 缓存命中且 UV 变换没变，直接复用；否则重建并重映射。
-            if self.meshes.contains_key(&id) && self.mesh_transforms.get(&id).copied() == target {
+            let cached = if water_enabled {
+                self.water_meshes.contains_key(&id)
+            } else {
+                self.meshes.contains_key(&id)
+            };
+            if cached && self.mesh_transforms.get(&id).copied() == target {
                 continue;
             }
             let rect = geographic_rect(id)?;
-            let mut mesh = if let Some(p) = provider.as_deref() {
-                // 逐瓦片 provider：每个瓦片用自己的高程图生成带裙边网格。
-                // provider 返回 None 时安全回退椭球面，不整帧失败。
-                match p.request_tile_geometry(id) {
-                    Some(t) => generate_terrain_tile_mesh(
+            if water_enabled {
+                // 带水印路径：网格 36 字节，多一个 water 通道。
+                // provider 返回 None 时用空高程图兜底，几何与椭球面一致。
+                let mut wmesh = if let Some(p) = provider.as_deref() {
+                    match p.request_tile_geometry(id) {
+                        Some(t) => generate_terrain_tile_mesh_with_water(
+                            ellipsoid,
+                            rect,
+                            segments,
+                            &t.data,
+                            TerrainMeshOptions::new(p.skirt_height(), p.height_exaggeration())?,
+                        )?,
+                        None => {
+                            let flat = crate::terrain::flat_tile_data(segments);
+                            generate_terrain_tile_mesh_with_water(
+                                ellipsoid,
+                                rect,
+                                segments,
+                                &flat,
+                                TerrainMeshOptions::new(0.0, 1.0)?,
+                            )?
+                        }
+                    }
+                } else {
+                    let flat = crate::terrain::flat_tile_data(segments);
+                    generate_terrain_tile_mesh_with_water(
                         ellipsoid,
                         rect,
                         segments,
-                        &t.data,
-                        TerrainMeshOptions::new(p.skirt_height(), p.height_exaggeration())?,
-                    )?,
-                    None => generate_tile_mesh(ellipsoid, rect, segments)?,
+                        &flat,
+                        TerrainMeshOptions::new(0.0, 1.0)?,
+                    )?
+                };
+                if let Some(t) = target {
+                    remap_terrain_uv(&mut wmesh, UvRect::from_geo(rect), &t);
                 }
+                self.water_meshes.insert(id, wmesh);
+                self.meshes.remove(&id);
             } else {
-                match terrain.as_deref() {
-                    Some(hm) => generate_tile_mesh_with_terrain(ellipsoid, rect, segments, hm)?,
-                    None => generate_tile_mesh(ellipsoid, rect, segments)?,
+                let mut mesh = if let Some(p) = provider.as_deref() {
+                    // 逐瓦片 provider：每个瓦片用自己的高程图生成带裙边网格。
+                    // provider 返回 None 时安全回退椭球面，不整帧失败。
+                    match p.request_tile_geometry(id) {
+                        Some(t) => generate_terrain_tile_mesh(
+                            ellipsoid,
+                            rect,
+                            segments,
+                            &t.data,
+                            TerrainMeshOptions::new(p.skirt_height(), p.height_exaggeration())?,
+                        )?,
+                        None => generate_tile_mesh(ellipsoid, rect, segments)?,
+                    }
+                } else {
+                    match terrain.as_deref() {
+                        Some(hm) => generate_tile_mesh_with_terrain(ellipsoid, rect, segments, hm)?,
+                        None => generate_tile_mesh(ellipsoid, rect, segments)?,
+                    }
+                };
+                if let Some(t) = target {
+                    remap_uv(&mut mesh, UvRect::from_geo(rect), &t)?;
                 }
-            };
-            if let Some(t) = target {
-                remap_uv(&mut mesh, UvRect::from_geo(rect), &t)?;
+                self.meshes.insert(id, mesh);
+                self.water_meshes.remove(&id);
             }
-            self.meshes.insert(id, mesh);
             match target {
                 Some(t) => {
                     self.mesh_transforms.insert(id, t);
@@ -369,6 +436,7 @@ impl TileMeshCache {
         if self.meshes.len() > self.max_entries {
             let keep: HashSet<TileId> = ids.iter().copied().collect();
             self.meshes.retain(|k, _| keep.contains(k));
+            self.water_meshes.retain(|k, _| keep.contains(k));
             self.mesh_transforms.retain(|k, _| keep.contains(k));
         }
         Ok(created)
@@ -382,6 +450,18 @@ impl TileMeshCache {
         ids.iter().filter_map(|id| self.meshes.get(id)).collect()
     }
 
+    /// 按 `ids` 顺序取出**带水印**网格（`water_enabled` 时使用）。
+    pub fn ordered_water<'a>(&'a self, ids: &[TileId]) -> Vec<&'a TerrainMesh> {
+        ids.iter()
+            .filter_map(|id| self.water_meshes.get(id))
+            .collect()
+    }
+
+    /// 当前是否走 36 字节水印网格。
+    pub fn water_enabled(&self) -> bool {
+        self.water_enabled
+    }
+
     /// 按 `TileId` 取单个缓存网格，供地形射线拾取使用。
     ///
     /// 与 [`Self::ordered`] 的区别是保持 `id → mesh` 的对应关系：
@@ -391,6 +471,24 @@ impl TileMeshCache {
         self.meshes.get(&id)
     }
 
+    /// 按 `TileId` 取带水印网格（水印路径下拾取求交用）。
+    pub fn water_mesh_of(&self, id: TileId) -> Option<&TerrainMesh> {
+        self.water_meshes.get(&id)
+    }
+
+    /// 取任意格式的网格用于射线求交，返回 `&Mesh` 的借用视图。
+    ///
+    /// 水印网格与默认网格的前 32 字节逐位相同（位置/法线/UV），但
+    /// **stride 不同**，所以不能直接把 36 字节缓冲当 32 字节读。
+    /// 这里对水印网格降级成 `Mesh` 返回：拾取是每帧一次的独立操作，
+    /// 顶点量在几千级，复制一次远比维护两套求交代码划算。
+    pub fn mesh_for_pick(&self, id: TileId) -> Option<Mesh> {
+        if let Some(m) = self.meshes.get(&id) {
+            return Some(m.clone());
+        }
+        self.water_meshes.get(&id).map(|m| m.to_mesh())
+    }
+
     /// 当前可见集版本号。
     pub fn generation(&self) -> u64 {
         self.generation
@@ -398,12 +496,12 @@ impl TileMeshCache {
 
     /// 常驻网格数。
     pub fn len(&self) -> usize {
-        self.meshes.len()
+        self.meshes.len().max(self.water_meshes.len())
     }
 
     /// 是否为空。
     pub fn is_empty(&self) -> bool {
-        self.meshes.is_empty()
+        self.meshes.is_empty() && self.water_meshes.is_empty()
     }
 
     /// 累计生成的网格数（用于性能诊断）。
@@ -414,10 +512,32 @@ impl TileMeshCache {
     /// 清空缓存。
     pub fn clear(&mut self) {
         self.meshes.clear();
+        self.water_meshes.clear();
         self.transforms.clear();
         self.mesh_transforms.clear();
         self.last_ids.clear();
         self.generation = self.generation.wrapping_add(1);
+    }
+}
+
+/// 把带水印网格的 UV 重映射到图集 slot。
+///
+/// 与 [`remap_uv`] 同语义，只是作用在 36 字节顶点上。单独写一份而不是
+/// 泛型化，是因为 `remap_uv` 已经在 atlas 模块里被大量测试覆盖，
+/// 这里保持最直白的实现更容易对照。
+fn remap_terrain_uv(mesh: &mut TerrainMesh, rect: UvRect, t: &UvTransform) {
+    let du = rect.width();
+    let dv = rect.height();
+    for v in &mut mesh.vertices {
+        let mut u = f64::from(v.uv[0]);
+        // 与 `atlas::remap_uv` 逐字一致：跨 u 接缝时补 1，再局部归一化。
+        if u < rect.u0 - 1e-9 {
+            u += 1.0;
+        }
+        let tu = ((u - rect.u0) / du).clamp(0.0, 1.0);
+        let tv = ((f64::from(v.uv[1]) - rect.v0) / dv).clamp(0.0, 1.0);
+        let [au, av] = t.apply([tu, tv]);
+        v.uv = [au as f32, av as f32];
     }
 }
 
@@ -632,22 +752,55 @@ mod tests {
         assert_eq!(cache.terrain_skirt_height(), 1000.0);
         assert!(!cache.terrain_enabled(), "provider 与全局图互斥");
 
+        // `ProceduralTerrainProvider::desktop()` 带水印，因此走 36 字节网格。
+        assert!(
+            cache.water_enabled(),
+            "provider 带 waterMask 时应启用水印网格"
+        );
         let created = cache.ensure(&ids, &e(), seg).unwrap();
         assert_eq!(created, 32);
-        for m in cache.ordered(&ids) {
-            m.validate().unwrap();
-            assert_eq!(m.vertex_count(), v, "应含裙边顶点");
-            assert_eq!(m.triangle_count(), t, "应含裙边三角形");
-        }
+        let (wet, total, vertices) = {
+            let watered = cache.ordered_water(&ids);
+            assert_eq!(watered.len(), ids.len(), "水印路径下每瓦片都应有网格");
+            for m in &watered {
+                m.validate().unwrap();
+                assert_eq!(m.vertex_count(), v, "应含裙边顶点");
+                assert_eq!(m.triangle_count(), t, "应含裙边三角形");
+                assert!(m.vertices.iter().all(|x| (0.0..=1.0).contains(&x.water)));
+            }
+            let first = &watered[0];
+            (
+                first.vertices.iter().filter(|x| x.water > 0.5).count(),
+                first.vertices.len(),
+                v,
+            )
+        };
+        let _ = vertices;
+        assert!(
+            cache.ordered(&ids).is_empty(),
+            "水印路径下 32 字节缓存应为空"
+        );
         // 静态帧：可见集不变 → 零新增
         assert_eq!(cache.ensure(&ids, &e(), seg).unwrap(), 0);
-        let id = ids[5];
-        assert_eq!(cache.mesh_of(id).unwrap().vertex_count(), v);
-        assert!(
-            cache
-                .mesh_of(TileId::new(TilingScheme::Geographic, 9, 0, 0).unwrap())
-                .is_none()
-        );
+        // 水印网格必须真的带水（程序化 provider 按海平面生成陆海分布）
+        assert!(wet > 0 && wet < total, "瓦片内应同时有陆与海");
+    }
+
+    #[test]
+    fn 无水印provider走默认32字节网格() {
+        let mut cache = TileMeshCache::with_defaults();
+        let ids = l2_tiles();
+        let seg = TileSegments::new(4, 4).unwrap();
+        let p = crate::terrain::ProceduralTerrainProvider::new(
+            4, 32, 8000.0, 1.0, 1000.0, 1.0, false, // 关掉水印
+        )
+        .unwrap();
+        cache.enable_terrain_provider(Arc::new(p));
+        assert!(!cache.water_enabled());
+        cache.ensure(&ids, &e(), seg).unwrap();
+        assert_eq!(cache.ordered(&ids).len(), ids.len());
+        assert!(cache.ordered_water(&ids).is_empty());
+        assert!(cache.mesh_of(ids[3]).is_some());
     }
 
     #[test]
@@ -660,9 +813,14 @@ mod tests {
         ));
         cache.ensure(&ids, &e(), seg).unwrap();
         let (with_skirt_v, _) = earth_formats::tile_mesh::terrain_mesh_counts(seg, true);
-        assert_eq!(cache.mesh_of(ids[0]).unwrap().vertex_count(), with_skirt_v);
+        assert_eq!(
+            cache.ordered_water(&ids)[0].vertex_count(),
+            with_skirt_v,
+            "desktop provider 带水印，应生成 36 字节带裙边网格"
+        );
 
         cache.disable_terrain_provider();
+        assert!(!cache.water_enabled(), "关闭 provider 必须同时关掉水印格式");
         assert!(!cache.terrain_provider_enabled());
         assert!(cache.is_empty());
         cache.ensure(&ids, &e(), seg).unwrap();

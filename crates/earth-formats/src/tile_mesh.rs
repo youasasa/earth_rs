@@ -65,7 +65,7 @@ use earth_math::ellipsoid::Ellipsoid;
 use glam::DVec3;
 
 use crate::terrain::{Heightmap, HeightmapTerrainData};
-use crate::{FormatError, Mesh, Vertex};
+use crate::{FormatError, Mesh, TerrainMesh, TerrainVertex, Vertex};
 
 /// `GeoRect` 校验允许的浮点余量（弧度）。
 const RECT_EPS: f64 = 1e-9;
@@ -468,6 +468,35 @@ pub fn generate_terrain_tile_mesh(
     data: &HeightmapTerrainData,
     options: TerrainMeshOptions,
 ) -> Result<Mesh, FormatError> {
+    Ok(generate_terrain_tile_mesh_impl(ellipsoid, rect, segments, data, options, false)?.to_mesh())
+}
+
+/// 生成带水印通道的地形网格（对标 Cesium 把 `waterMask` 交给材质）。
+///
+/// 几何与 [`generate_terrain_tile_mesh`] **逐位相同**，唯一区别是多一个
+/// `water ∈ [0,1]` 顶点通道：`0` 陆地、`1` 水面。两者共用同一份实现，
+/// 所以「带水印」不会引入任何位置/UV/法线差异（测试钉住这一点）。
+///
+/// 无水印数据时该通道恒为 0，等价于「全陆地」，着色结果与旧路径一致。
+pub fn generate_terrain_tile_mesh_with_water(
+    ellipsoid: &Ellipsoid,
+    rect: GeoRect,
+    segments: TileSegments,
+    data: &HeightmapTerrainData,
+    options: TerrainMeshOptions,
+) -> Result<TerrainMesh, FormatError> {
+    generate_terrain_tile_mesh_impl(ellipsoid, rect, segments, data, options, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn generate_terrain_tile_mesh_impl(
+    ellipsoid: &Ellipsoid,
+    rect: GeoRect,
+    segments: TileSegments,
+    data: &HeightmapTerrainData,
+    options: TerrainMeshOptions,
+    with_water: bool,
+) -> Result<TerrainMesh, FormatError> {
     rect.validate()?;
     TileSegments::new(segments.lon, segments.lat)?;
     TerrainMeshOptions::new(options.skirt_height, options.height_exaggeration)?;
@@ -549,10 +578,19 @@ pub fn generate_terrain_tile_mesh(
         let p = positions[i];
         let n = normals[i];
         let [u, v] = global_uv(lon, lat);
-        vertices.push(Vertex::new(
+        let water = if with_water {
+            // 局部 u/v：rect 已经保证不跨 0° 接缝，直接线性映射即可。
+            let lu = (lon - rect.west) / rect.width();
+            let lv = (rect.north - lat) / rect.height();
+            f32::from(data.water_at(lu, lv)) / 255.0
+        } else {
+            0.0
+        };
+        vertices.push(TerrainVertex::new(
             [p.x as f32, p.y as f32, p.z as f32],
             [n.x as f32, n.y as f32, n.z as f32],
             [u as f32, v as f32],
+            water,
         ));
     }
 
@@ -583,10 +621,13 @@ pub fn generate_terrain_tile_mesh(
                 let p = positions[src as usize];
                 let n = analytic[src as usize];
                 let skirt_p = p - n * options.skirt_height;
-                vertices.push(Vertex::new(
+                // 裙边继承边界顶点的水印：裙边用来遮相邻瓦片的高程缝隙，
+                // 若它突然变「陆地」，海岸线上会出现一圈亮边。
+                vertices.push(TerrainVertex::new(
                     [skirt_p.x as f32, skirt_p.y as f32, skirt_p.z as f32],
                     v.normal,
                     v.uv,
+                    v.water,
                 ));
             }
             for j in 0..edge.len() - 1 {
@@ -600,7 +641,7 @@ pub fn generate_terrain_tile_mesh(
         }
     }
 
-    let mesh = Mesh { vertices, indices };
+    let mesh = TerrainMesh { vertices, indices };
     mesh.validate()?;
     debug_assert_eq!(mesh.vertex_count(), expected_vertices);
     debug_assert_eq!(mesh.triangle_count(), expected_triangles);
@@ -619,6 +660,58 @@ mod tests {
     fn eq_rect() -> GeoRect {
         // 东半球、赤道以北，避开 0° 接缝
         GeoRect::new(0.0, 0.0, FRAC_PI_2, FRAC_PI_2).unwrap()
+    }
+
+    #[test]
+    fn 水印网格与无水平面逐位一致() {
+        use crate::heightmap_terrain::HeightmapTerrainData;
+        let rect = GeoRect::new(0.0, 0.0, 0.5, 0.5).unwrap();
+        let seg = TileSegments::new(4, 4).unwrap();
+        let data = HeightmapTerrainData::new(5, 5, vec![0; 25], Default::default()).unwrap();
+        let opts = TerrainMeshOptions::new(500.0, 1.0).unwrap();
+
+        let plain = generate_terrain_tile_mesh(&Ellipsoid::WGS84, rect, seg, &data, opts).unwrap();
+        let watered =
+            generate_terrain_tile_mesh_with_water(&Ellipsoid::WGS84, rect, seg, &data, opts)
+                .unwrap();
+
+        // 几何必须逐位相同：位置、法线、UV、索引
+        assert_eq!(plain.vertices.len(), watered.vertices.len());
+        for (a, b) in plain.vertices.iter().zip(&watered.vertices) {
+            assert_eq!(a.position, b.position);
+            assert_eq!(a.normal, b.normal);
+            assert_eq!(a.uv, b.uv);
+        }
+        assert_eq!(plain.indices, watered.indices);
+        // 无水印数据时 water 通道恒为 0
+        assert!(watered.vertices.iter().all(|v| v.water == 0.0));
+        // 降级回默认格式后与无水平面完全相同
+        let degraded = watered.to_mesh();
+        assert_eq!(degraded.vertices, plain.vertices);
+        assert_eq!(degraded.indices, plain.indices);
+    }
+
+    #[test]
+    fn 水印通道按局部uv采样且裙边继承() {
+        use crate::heightmap_terrain::HeightmapTerrainData;
+        let rect = GeoRect::new(0.0, 0.0, 0.5, 0.5).unwrap();
+        let seg = TileSegments::new(2, 2).unwrap();
+        // 2×2 水印：西半水、东半陆（行优先，北→南）
+        let mask = vec![255, 0, 255, 0];
+        let data = HeightmapTerrainData::new(3, 3, vec![0; 9], Default::default())
+            .unwrap()
+            .with_water_mask(mask)
+            .unwrap();
+        let opts = TerrainMeshOptions::new(100.0, 1.0).unwrap();
+        let mesh = generate_terrain_tile_mesh_with_water(&Ellipsoid::WGS84, rect, seg, &data, opts)
+            .unwrap();
+
+        let wet = mesh.vertices.iter().filter(|v| v.water > 0.5).count();
+        assert!(wet > 0, "西半应有水面顶点");
+        assert!(wet < mesh.vertices.len(), "东半应有陆地顶点");
+        // 裙边顶点数与主体不同但水印必须落在 [0,1]
+        assert!(mesh.vertices.iter().all(|v| (0.0..=1.0).contains(&v.water)));
+        assert_eq!(TerrainVertex::STRIDE, 36);
     }
 
     #[test]

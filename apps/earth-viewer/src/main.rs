@@ -127,6 +127,8 @@ fn print_usage() {
     println!("  EARTH_ONLINE=1     接入按瓦片在线影像（Esri World Imagery）");
     println!("  EARTH_TERRAIN=1    启用单张全局程序化高程图（分块 LOD 下生效）");
     println!("  EARTH_TERRAIN_PROVIDER=1  启用逐瓦片 TerrainProvider（裙边/上采样/水印）");
+    println!("  EARTH_NO_WATER=1   关闭 provider 的 waterMask（水面着色 A/B 用）");
+    println!("  EARTH_TILES3D=1    预留：3D Tiles 内容渲染（当前仅 tiles3d 子命令做遍历）");
     println!("  EARTH_ZOOM=0.3     出图前按倍率拉近视角（<1 拉近，用于近景检查）");
     println!();
     println!("可选：python tools/fetch_imagery.py 从在线 GIS 获取真实卫星影像，");
@@ -193,7 +195,14 @@ fn apply_env_overrides(config: EngineConfig) -> EngineConfig {
         // 对标 Cesium TerrainProvider + HeightmapTerrainData：
         // 每个瓦片自己的高程图、childTileMask 上采样链、水印与裙边。
         // 与上面的全局高程图互斥（with_terrain_provider 会清掉它）。
-        let p = ProceduralTerrainProvider::desktop();
+        // EARTH_NO_WATER=1 关掉水印，用于水面着色的像素级 A/B。
+        let water = std::env::var_os("EARTH_NO_WATER").is_none();
+        let p = if water {
+            ProceduralTerrainProvider::desktop()
+        } else {
+            ProceduralTerrainProvider::new(4, 32, 8000.0, 1.0, 1000.0, 1.0, false)
+                .expect("关闭水印的默认参数必然合法")
+        };
         println!(
             "  地形：逐瓦片 provider（{}），每瓦片 {}×{} 格点，L{} 以上上采样，裙边 {:.0} m，水印 {}",
             p.name(),

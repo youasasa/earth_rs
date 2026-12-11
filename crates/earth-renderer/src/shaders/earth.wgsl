@@ -56,6 +56,17 @@ struct Object {
 @group(2) @binding(0) var earth_texture: texture_2d<f32>;
 @group(2) @binding(1) var earth_sampler: sampler;
 
+// 顶点输入。
+//
+// 只声明前三个属性（position / normal / uv，32 字节）。
+// 水印（`water`）**不能**放进这个结构体：WGSL 的 `@location(N)` 只要在
+// 被使用的入口里声明，就必须在管线布局中提供，否则该输入是未定义的，
+// 实测结果是整幅画面被丢弃（全黑且不报错）。因此水印用两条入口分开：
+//
+//   `vs_main`  —— 32 字节布局（全项目默认），water 恒为 0
+//   `vs_water` —— 36 字节布局，多读一个 `water` 属性
+//
+// 两个入口共用 `vertex_common`，变换链只有一份实现。
 struct VsIn {
     @location(0) position: vec3<f32>,
     @location(1) normal: vec3<f32>,
@@ -67,23 +78,43 @@ struct VsOut {
     @location(0) normal: vec3<f32>,
     @location(1) uv: vec2<f32>,
     @location(2) eye_position: vec3<f32>,
+    @location(3) water: f32,
 };
 
-@vertex
-fn vs_main(in: VsIn) -> VsOut {
+/// 顶点变换：两个入口共用的唯一实现。
+fn vertex_common(pos: vec3<f32>, normal: vec3<f32>, uv: vec2<f32>, water: f32) -> VsOut {
     // 先做线性部分（含旋转），再加已旋转的平移。
     // 顺序不能颠倒，否则 translation 会被多旋转一次。
-    let rotated = object.linear * vec4<f32>(in.position, 1.0);
+    let rotated = object.linear * vec4<f32>(pos, 1.0);
     let eye_pos = rotated.xyz + object.translation.xyz;
 
     var out: VsOut;
     out.clip_position = camera.projection * vec4<f32>(eye_pos, 1.0);
     // 法线只受旋转影响，用 linear 的 3×3 部分变换。
     // 当前资产无缩放，故不需要逆转置；有非均匀缩放时必须改为逆转置。
-    out.normal = (object.linear * vec4<f32>(in.normal, 0.0)).xyz;
-    out.uv = in.uv;
+    out.normal = (object.linear * vec4<f32>(normal, 0.0)).xyz;
+    out.uv = uv;
     out.eye_position = eye_pos;
+    out.water = water;
     return out;
+}
+
+@vertex
+fn vs_main(in: VsIn) -> VsOut {
+    return vertex_common(in.position, in.normal, in.uv, 0.0);
+}
+
+/// 带水印的顶点入口（36 字节布局）。
+struct VsInWater {
+    @location(0) position: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(3) water: f32,
+};
+
+@vertex
+fn vs_water(in: VsInWater) -> VsOut {
+    return vertex_common(in.position, in.normal, in.uv, in.water);
 }
 
 @fragment
@@ -122,6 +153,28 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let grid_strength = 0.3 * (1.0 - has_imagery);
     let grid_mask = 1.0 - (1.0 - line_u * line_v) * grid_strength;
 
-    let color = albedo * shade * grid_mask;
+    var color = albedo * shade;
+
+    // 水面着色（对标 Cesium 用 waterMask 驱动海水颜色与高光）。
+    //
+    // 三项叠加，陆地像素不受影响（water = 0 时 mix 结果就是原色）：
+    //  1. 色偏：海水吸收红光，影像里的水偏青蓝；乘一个偏蓝的色调。
+    //  2. 高光：镜面反射由光线方向与视线方向决定，让海洋一眼区别于
+    //     同样深蓝的森林/湖泊边缘。
+    //
+    // `water` 在顶点通道里已做过三角形插值，海岸线因此是渐变的，
+    // 不会出现锯齿状硬边。
+    let water = clamp(in.water, 0.0, 1.0);
+    if water > 0.0 {
+        let water_tint = vec3<f32>(0.55, 0.78, 1.0);
+        let water_base = albedo * mix(vec3<f32>(1.0), water_tint, 0.75);
+        let view_dir = normalize(-in.eye_position);
+        let half_dir = normalize(light_dir + view_dir);
+        let spec = pow(max(dot(n, half_dir), 0.0), 96.0);
+        let water_shaded = water_base * shade + vec3<f32>(spec * 0.55);
+        color = mix(color, water_shaded, water);
+    }
+
+    color *= grid_mask;
     return vec4<f32>(color, 1.0);
 }

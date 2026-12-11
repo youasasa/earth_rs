@@ -33,7 +33,7 @@
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
-use earth_formats::{Mesh, atlas::AtlasRegion, imagery::RgbaImage};
+use earth_formats::{Mesh, TerrainMesh, atlas::AtlasRegion, imagery::RgbaImage};
 use wgpu::util::DeviceExt;
 
 use crate::context::RenderContext;
@@ -45,6 +45,33 @@ use crate::error::RenderError;
 /// 非均匀分布。`Depth24Plus` 是定点格式，Reverse-Z 在它上面
 /// 几乎不带来改善。
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+
+/// 带水印顶点的属性描述（36 字节，position + normal + uv + water）。
+///
+/// `water` 用独立的 `Float32`（不是塞进 `uv.w`）：顶点缓冲里 x 分量相邻，
+/// 采样插值按三角形线性，和普通标量属性完全一样，不需要任何特殊处理。
+const WATER_VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 4] = [
+    wgpu::VertexAttribute {
+        offset: 0,
+        shader_location: 0,
+        format: wgpu::VertexFormat::Float32x3,
+    },
+    wgpu::VertexAttribute {
+        offset: 12,
+        shader_location: 1,
+        format: wgpu::VertexFormat::Float32x3,
+    },
+    wgpu::VertexAttribute {
+        offset: 24,
+        shader_location: 2,
+        format: wgpu::VertexFormat::Float32x2,
+    },
+    wgpu::VertexAttribute {
+        offset: 32,
+        shader_location: 3,
+        format: wgpu::VertexFormat::Float32,
+    },
+];
 
 /// 颜色格式。sRGB 保证 Gamma 正确。
 /// 渲染管线的颜色目标格式。
@@ -100,6 +127,12 @@ struct GpuMesh {
     vertex_buffer: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
     index_count: u32,
+    /// 顶点是否带水印通道（36 字节 / `PositionNormalUvWater`）。
+    ///
+    /// 每段几何单独记录而不是整个 session 一个开关：地形 provider 下
+    /// 某些瓦片可能没有 `waterMask`，降到 32 字节能省一点带宽；混用两种
+    /// 布局时只需在绘制前 `set_pipeline` 切换，不影响其它瓦片。
+    water: bool,
 }
 
 /// 拾取目标格式：`u32` 直接写物体 ID，不做 RGBA8 编解码。
@@ -323,6 +356,12 @@ fn make_id_buffer(
 /// 因此已有调用点与测试逐字节兼容。
 pub struct GlobeRenderer {
     pipeline: wgpu::RenderPipeline,
+    /// 带水印通道（36 字节顶点）的同款管线。
+    ///
+    /// 两套管线的着色器、绑定组、深度状态完全一致，只差顶点布局。
+    /// 放在这里而不是临时创建，是因为 `create_render_pipeline` 会编译
+    /// 着色器，每帧调用就是几百毫秒的卡顿。
+    water_pipeline: wgpu::RenderPipeline,
     camera_uniform: wgpu::Buffer,
     camera_bind_group: wgpu::BindGroup,
     object_uniform: wgpu::Buffer,
@@ -551,10 +590,65 @@ impl GlobeRenderer {
             }],
         });
 
+        // 同一份着色器、同一组绑定，只把顶点布局换成 36 字节（含 water 通道）。
+        // 单独建一条管线而不是用可选的着色器变体，是为了让
+        // 「有没有水印」只影响顶点流，不影响着色逻辑本身。
+        let water_pipeline = {
+            let vertex_buffers = [Some(wgpu::VertexBufferLayout {
+                array_stride: earth_formats::TerrainVertex::STRIDE,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &WATER_VERTEX_ATTRIBUTES,
+            })];
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("earth pipeline (water)"),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    // 带水印的入口才会读 @location(3)。
+                    entry_point: Some("vs_water"),
+                    buffers: &vertex_buffers,
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: COLOR_FORMAT,
+                        // 必须与主管线一致：`BlendMode::None` 对应
+                        // `replace`。写 `ALPHA_BLENDING` 会让片元的 rgb
+                        // 与 alpha=1 相乘后混到清屏色上，整幅画面变成
+                        // 纯背景色——而且不报错，只有像素级测试能发现。
+                        blend: Some(wgpu::BlendState::REPLACE),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    // wgpu 31 这两项是 Option：None 表示沿用默认（写深度 / Less），
+                    // 本项目必须显式给 Some，否则 Reverse-Z 会静默退回普通 Z。
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::Greater),
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+
         let pick = PickPass::new(ctx, &camera_bgl, &object_bgl)?;
 
         let mut renderer = Self {
             pipeline,
+            water_pipeline,
             camera_uniform,
             camera_bind_group,
             object_uniform,
@@ -630,9 +724,65 @@ impl GlobeRenderer {
                 vertex_buffer,
                 index_buffer,
                 index_count,
+                water: false,
             });
         }
+        self.commit_tiles(ctx, tiles, total_indices, color);
+        Ok(())
+    }
 
+    /// 用一批**带水印**的地形网格整体替换当前几何。
+    ///
+    /// 与 [`Self::upload_tiles`] 的唯一区别是顶点步长 36 字节并多一个
+    /// `water` 属性；绘制时会自动切到 `water_pipeline`。
+    /// 与默认格式混用是允许的：`GpuMesh.water` 逐段记录，绘制前按需要
+    /// `set_pipeline` 切换（同 key 的连续瓦片只切一次）。
+    pub fn upload_terrain_tiles(
+        &mut self,
+        ctx: &RenderContext,
+        meshes: &[&TerrainMesh],
+        color: [f32; 4],
+    ) -> Result<(), RenderError> {
+        for (i, m) in meshes.iter().enumerate() {
+            m.validate()
+                .map_err(|e| RenderError::Upload(format!("地形瓦片[{i}] 网格非法：{e}")))?;
+        }
+
+        let device = ctx.device();
+        let mut tiles = Vec::with_capacity(meshes.len());
+        let mut total_indices = 0u64;
+        for m in meshes {
+            let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("terrain tile vertices"),
+                contents: m.vertex_bytes(),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+            let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("terrain tile indices"),
+                contents: m.index_bytes(),
+                usage: wgpu::BufferUsages::INDEX,
+            });
+            let index_count = m.indices.len() as u32;
+            total_indices += u64::from(index_count);
+            tiles.push(GpuMesh {
+                vertex_buffer,
+                index_buffer,
+                index_count,
+                water: true,
+            });
+        }
+        self.commit_tiles(ctx, tiles, total_indices, color);
+        Ok(())
+    }
+
+    /// 把已建好的 GPU 几何与物体 uniform 一起提交。
+    fn commit_tiles(
+        &mut self,
+        ctx: &RenderContext,
+        tiles: Vec<GpuMesh>,
+        total_indices: u64,
+        color: [f32; 4],
+    ) {
         let object_data = ObjectUniform {
             linear: [
                 [1.0, 0.0, 0.0, 0.0],
@@ -648,7 +798,6 @@ impl GlobeRenderer {
 
         self.tiles = tiles;
         self.total_indices = total_indices;
-        Ok(())
     }
 
     /// 当前瓦片（几何段）数量，也就是一帧里的 draw call 数。
@@ -908,7 +1057,19 @@ impl GlobeRenderer {
             pass.set_bind_group(2, &self.imagery_bind_group, &[]);
             // 分块 LOD：每段几何一次 draw call。三组绑定只设一次，
             // 每瓦片仅切换 vertex/index buffer，状态切换成本最低。
+            //
+            // 带水印的地形瓦片用另一条管线（36 字节顶点）。按需切换而不是
+            // 「每瓦片都设一次」：同一批瓦片布局通常一致，连续同类只切一次。
+            let mut pipeline_is_water = false;
             for mesh in &self.tiles {
+                if mesh.water != pipeline_is_water {
+                    if mesh.water {
+                        pass.set_pipeline(&self.water_pipeline);
+                    } else {
+                        pass.set_pipeline(&self.pipeline);
+                    }
+                    pipeline_is_water = mesh.water;
+                }
                 pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
                 pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..mesh.index_count, 0, 0..1);

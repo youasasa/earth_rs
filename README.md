@@ -4,7 +4,7 @@
 
 对标基线：**CesiumJS 1.146**（commit `b8d3a36`）。
 
-> **项目状态：端到端链路已打通，贴上真实卫星影像，实现分块 LOD 四叉树渲染、按瓦片影像图集、按瓦片的在线影像加载与脏 slot 增量上传、完整逐瓦片 `TerrainProvider`（`childTileMask` 上采样 / 水印 / 裙边 / 地形夸张）、Cesium 式 GPU ID 拾取 + 椭球射线拾取 + 地形高程拾取，以及 **3D Tiles 树遍历**（包围体 / `ADD`·`REPLACE` 细化 / `skipLevelOfDetail` / 缓存预算与 `tileset.json` 解析）。** 9 个 crate 全部落地，能离屏渲染出带真实地表纹理的地球，并能打开原生交互窗口（左键拖拽旋转地球、右键调倾角、滚轮缩放、Esc 退出）。**506 个测试通过**，clippy 零警告，fmt 干净，`wasm32-unknown-unknown` 全 workspace 编译通过。
+> **项目状态：端到端链路已打通，贴上真实卫星影像，实现分块 LOD 四叉树渲染、按瓦片影像图集、按瓦片的在线影像加载与脏 slot 增量上传、完整逐瓦片 `TerrainProvider`（`childTileMask` 上采样 / **水印驱动的水面着色** / 裙边 / 地形夸张）、Cesium 式 GPU ID 拾取 + 椭球射线拾取 + 地形高程拾取，以及 **3D Tiles 树遍历**（包围体 / `ADD`·`REPLACE` 细化 / `skipLevelOfDetail` / 缓存预算与 `tileset.json` 解析）。** 9 个 crate 全部落地，能离屏渲染出带真实地表纹理的地球，并能打开原生交互窗口（左键拖拽旋转地球、右键调倾角、滚轮缩放、Esc 退出）。**509 个测试通过**，clippy 零警告，fmt 干净，`wasm32-unknown-unknown` 全 workspace 编译通过。
 >
 > 影像有两条来源：① `tools/fetch_imagery.py` 从 Esri World Imagery `export` 一次请求取整幅等距圆柱影像；② `EARTH_ONLINE=1` 走 `tools/fetch_tiles.py` 按瓦片下载 ArcGIS `MapServer/tile` 的 Web Mercator 瓦片，经重投影写入图集。没有数据文件时自动回退到程序化离线底图，CI 与无网环境不受影响。
 >
@@ -21,7 +21,7 @@
 需要 Rust 1.90+。
 
 ```bash
-cargo test --workspace                        # 506 个测试
+cargo test --workspace                        # 509 个测试
 cargo run -p earth-viewer                     # 自检（无 GPU 也能跑）
 cargo run -p earth-viewer -- render 800 600   # 离屏渲染 → earth_render.ppm
 cargo run -p earth-viewer -- render 800 600 0 40   # 指定视线中心经纬度（度）
@@ -352,6 +352,25 @@ p  = p0 + n · h
 
 ---
 
+### 水印驱动的水面着色（`EARTH_TERRAIN_PROVIDER=1`）
+
+`waterMask` 之前只存在数据层，没有参与渲染。现在它经顶点通道送进着色器：
+
+| 层 | 改动 |
+|---|---|
+| `earth-formats` | 新增 36 字节 `TerrainVertex`（position/normal/uv/**water**）与 `TerrainMesh`；`generate_terrain_tile_mesh_with_water` 按瓦片局部 UV 采样 `water_at`，裙边继承边界水印 |
+| `earth-renderer` | 新增 `VertexLayout::PositionNormalUvWater`、`water_pipeline`（入口 `vs_water`）与 `upload_terrain_tiles`；绘制时按 `GpuMesh.water` 切换管线 |
+| `earth-engine` | `TileMeshCache.water_enabled` 在注册 provider 时探测 level0 是否带水印，整批网格统一走 36 字节；拾取用 `mesh_for_pick` 降级成 32 字节后求交 |
+| WGSL | 顶点入参拆成 `vs_main`（32 字节，water 恒 0）与 `vs_water`（多读 `@location(3)`），共用 `vertex_common` |
+
+着色本身三项叠加：色偏（海水吸收红光，偏青蓝）、高光（视线与光线的半程向量，指数 96）、`mix` 按插值后的 `water` 过渡，海岸线因此是渐变的而不是硬边。`water = 0` 时 `mix` 结果就是原色，所以**陆地像素逐位不变**。
+
+像素级 A/B（900×600、近景 `EARTH_ZOOM=0.35`、`EARTH_NO_WATER=1` 作为对照）：135000 个采样点里中位数差异 **0.0**（陆地完全一致）、平均 2.78、p95 12.0、p99 48.7、最大 119.0，差异集中在海域；差值 >12 的像素占 4.91%，全部落在海面。
+
+> **踩过的坑**：第一版把 `@location(3) water` 直接写进 `VsIn`，默认 32 字节管线没有绑定该属性，WGSL 里它是未定义值——实测结果是**整幅画面全黑且没有任何报错**（`wgpu` 甚至不报校验错误）。必须拆成两个顶点入口，让不提供该属性的管线走不声明它的入口。这条比"颜色算错"更难查，因为从像素到日志都只有一片黑。
+
+---
+
 ## GPU 拾取与射线拾取
 
 `cargo run -p earth-viewer -- pick [X] [Y] [W] [H]` 把 Cesium 的两条拾取通道合成一次调用：
@@ -512,6 +531,7 @@ cargo run -q -p earth-viewer -- tiles3d assets/tileset_demo/tileset.json --write
 | 地形误差 | `getEstimatedLevelZeroGeometricErrorForAHeightmap`，level0 / `2^level` | 同公式，L0 = 626172 m（32 格点、quality=1.0） |
 | 裙边 / 水印 | `createMesh` 的 `skirtHeight` + `waterMask` | `skirt_height=1000 m`、方形 `Vec<u8>` 水印 |
 | 地形拾取 | `Globe.pick` 与地形网格求交 | `ray_mesh_intersection`（Möller–Trumbore），返回真实高程 |
+| 水面着色 | `waterMask` 交给材质，`Globe` 里按 `waterMask` 混水色 | 顶点 `water` 通道 + 色偏/高光 `mix`，陆地逐像素不变 |
 | 3D Tiles 遍历 | `Cesium3DTilesetBaseTraversal` / `SkipTraversal` | `tiles3d::select_tiles_3d`，两套策略同名同语义 |
 | 3D Tiles 解析 | `Cesium3DTile` 递归 + `defaultValue` 继承 | `tiles3d_json::parse_tileset_json`，`transform` / `geometricError` / `refine` 逐项对齐 |
 
@@ -580,7 +600,7 @@ cargo run -q -p earth-viewer -- tiles3d assets/tileset_demo/tileset.json --write
 
 ## 测试与 CI
 
-**506 个测试**：core 11 / math 50（含 4 个拾取视锥与椭球拾取单测）/ formats 98（含 17 个图集单测、9 个全局高程图单测、9 个逐瓦片高程数据单测、6 个地形网格单测、6 个裙边网格单测、**10 个 `tileset.json` 解析单测**）/ streaming 136（含 13 个影像 URL 模板单测、**33 个 3D Tiles 遍历单测**）/ renderer 28 + 3 影像集成 + 7 离屏集成 + 8 多瓦片绘制（含 2 个 GPU ID 拾取测试）/ scene 37 / engine 99（含 13 个 TerrainProvider / 射线求交单测、3 个 provider 缓存单测、2 个拾取会话测试）+ 1 doctest / platform 28（含 5 个瓦片磁盘缓存单测）。
+**509 个测试**：core 11 / math 50（含 4 个拾取视锥与椭球拾取单测）/ formats 98（含 17 个图集单测、9 个全局高程图单测、9 个逐瓦片高程数据单测、6 个地形网格单测、6 个裙边网格单测、**10 个 `tileset.json` 解析单测**）/ streaming 136（含 13 个影像 URL 模板单测、**33 个 3D Tiles 遍历单测**）/ renderer 28 + 3 影像集成 + 7 离屏集成 + 8 多瓦片绘制（含 2 个 GPU ID 拾取测试）/ scene 37 / engine 99（含 13 个 TerrainProvider / 射线求交单测、3 个 provider 缓存单测、2 个拾取会话测试）+ 1 doctest / platform 28（含 5 个瓦片磁盘缓存单测）。
 
 真实 GPU 相关的测试用「有设备才跑」的条件跳过（`try_ctx()` 返回 `None` 时打印跳过而不是失败），所以无显卡的 CI 也能绿。集成测试覆盖真实绘制、Reverse-Z 遮挡、读回字节序、引擎端到端出图（断言非背景像素数），以及影像上传前后的画面差异、非 256 对齐宽度、纯色纹理确实参与着色、清除影像后恢复初始帧。
 

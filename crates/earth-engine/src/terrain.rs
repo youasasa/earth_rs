@@ -38,7 +38,7 @@ use earth_formats::Mesh;
 use earth_formats::terrain::{
     CHILD_TILE_MASK_ALL, CHILD_TILE_MASK_NONE, HeightmapStructure, HeightmapTerrainData,
 };
-use earth_formats::tile_mesh::GeoRect;
+use earth_formats::tile_mesh::{GeoRect, TileSegments};
 use earth_math::ellipsoid::Ellipsoid;
 use earth_streaming::{MAX_LEVEL, TileId, TilingScheme};
 use glam::DVec3;
@@ -563,6 +563,24 @@ pub fn ray_mesh_intersection(
         }
     }
     best.map(|(t, p)| (p, t))
+}
+
+/// 一张全零高程图，用于「provider 没有某个瓦片的数据」时兜底。
+///
+/// 为什么不用 `generate_tile_mesh`：水印路径下顶点必须是 36 字节，
+/// 两种格式混进同一个顶点缓冲会让 stride 对不上，GPU 读到错位的顶点。
+/// 用零高程图生成的水印网格，位置与椭球面逐位一致、`water` 恒为 0，
+/// 视觉上等同于椭球面网格。
+pub(crate) fn flat_tile_data(segments: TileSegments) -> HeightmapTerrainData {
+    let w = segments.lon + 1;
+    let h = segments.lat + 1;
+    HeightmapTerrainData::new(
+        w,
+        h,
+        vec![0; (w * h) as usize],
+        HeightmapStructure::default(),
+    )
+    .expect("全零高程图的尺寸恒合法")
 }
 
 #[cfg(test)]
