@@ -137,6 +137,12 @@ pub struct Tiles3dModelCache {
     failures: HashMap<u32, String>,
     /// 解析次数（诊断用）。
     parse_count: u64,
+    /// 已成功解析的点云（tile id → 点云）。
+    ///
+    /// 单列一个表而不是塞进 `loaded`：点云没有 `TileModel`（渲染层只走
+    /// 三角形管线），若混在 `loaded` 里用 `None` 表示，会跟「这个 tile
+    /// 没有内容」混淆——用户看到「加载成功但没画东西」却查不到原因。
+    point_clouds: HashMap<u32, Arc<earth_formats::pnts::Pnts>>,
     /// 已就绪的 tile。遍历器需要知道哪些节点的内容已到位（`REPLACE`
     /// 必须等所有可见子就绪才让位），所以这里维护一份并回填给树的克隆。
     ready: std::collections::HashSet<u32>,
@@ -205,6 +211,25 @@ impl Tiles3dModelCache {
         self.parse_count
     }
 
+    /// 已解析的点云数量。
+    ///
+    /// 点云目前不参与绘制（渲染层只走三角形管线），但解析成功与否要能
+    /// 查到——否则用户看到「加载完成但画面没东西」无从判断是数据坏、
+    /// 还是功能未接。
+    pub fn point_cloud_count(&self) -> usize {
+        self.point_clouds.len()
+    }
+
+    /// 所有已解析点云的总点数。
+    pub fn total_point_count(&self) -> usize {
+        self.point_clouds.values().map(|p| p.len()).sum()
+    }
+
+    /// 取某个 tile 的点云（诊断/将来接渲染用）。
+    pub fn point_cloud(&self, tile_id: u32) -> Option<&Arc<earth_formats::pnts::Pnts>> {
+        self.point_clouds.get(&tile_id)
+    }
+
     /// 加载并缓存一个 tile，返回其模型（无内容时返回 `None`）。
     ///
     /// 同一个 tile 只会解析一次；失败也会被缓存，避免每帧重复尝试。
@@ -241,13 +266,22 @@ impl Tiles3dModelCache {
             // 内容还没到：**不要**缓存失败，下一帧还要再试。
             return Ok(None);
         };
-        match build_tile_model(&bytes, tileset, tile_id) {
-            Ok(model) => {
-                let model = Arc::new(model);
+        match parse_tile_content(&bytes, tileset, tile_id) {
+            Ok(TileContent::Model(model)) => {
                 self.loaded.insert(tile_id, Some(Arc::clone(&model)));
                 self.ready.insert(tile_id);
                 self.marked = None; // 就绪集合变了，下一次取树时重建
                 Ok(Some(model))
+            }
+            Ok(TileContent::PointCloud(p)) => {
+                // 点云：解析成功、内容可用，但渲染层暂不画。
+                // 仍然标记为「就绪」——它确实加载完了，不该让遍历器
+                // 一直把它当成 pending（那会让父节点永远不 REPLACE）。
+                self.point_clouds.insert(tile_id, p);
+                self.loaded.insert(tile_id, None);
+                self.ready.insert(tile_id);
+                self.marked = None;
+                Ok(None)
             }
             Err(e) => {
                 let msg = e.to_string();
@@ -292,14 +326,158 @@ impl Tiles3dModelCache {
     pub fn clear(&mut self) {
         self.loaded.clear();
         self.failures.clear();
+        self.point_clouds.clear();
     }
 }
 
-/// 把一段内容字节解析成 [`TileModel`]。
+/// 3D Tiles 内容解析结果。
 ///
-/// 只支持 b3dm：`.glb` 在 3D Tiles 1.0 里也可以作为 `content.uri`，
-/// 但真实 tileset 的叶子几乎都是 b3dm（带 batch table）。遇到 GLB 直接
-/// 按 b3dm 解析会得到「魔数错误」，错误信息足够明确指出问题。
+/// 3D Tiles 1.0 的 `content.uri` 可以指向三种格式，靠**前 4 字节魔数**
+/// 区分（不是靠扩展名——很多服务端把 b3dm 存成 `.bin`）：
+///
+/// | 魔数 | 格式 | 内容 |
+/// |---|---|---|
+/// | `b3dm` | Batched 3D Model | 内嵌 glTF 几何 |
+/// | `pnts` | Point Cloud | 点位置 + 颜色 |
+/// | `i3dm` | Instanced 3D Model | glTF 模板 + 多个实例变换 |
+#[derive(Debug, Clone)]
+pub enum TileContent {
+    /// 三角面模型（b3dm，或 i3dm 展开后的实例）。
+    Model(Arc<TileModel>),
+    /// 点云（pnts）。
+    ///
+    /// 当前渲染层只走三角形管线，点云暂时不画——但**解析成功**必须与
+    /// 「解析失败」区分开：前者说明数据是好的、只是还没接渲染，后者
+    /// 说明文件坏了。混为一谈会让用户以为自己的点云数据有问题。
+    PointCloud(Arc<earth_formats::pnts::Pnts>),
+}
+
+impl TileContent {
+    /// 三角形总数（点云为 0）。
+    pub fn triangles(&self) -> usize {
+        match self {
+            Self::Model(m) => m.triangles,
+            Self::PointCloud(_) => 0,
+        }
+    }
+
+    /// 点云点数（模型为 0）。
+    pub fn point_count(&self) -> usize {
+        match self {
+            Self::Model(_) => 0,
+            Self::PointCloud(p) => p.len(),
+        }
+    }
+}
+
+/// 把一段内容字节解析成 [`TileContent`]。
+///
+/// 按魔数分派，对未知魔数给出明确错误（列出前 4 字节），而不是笼统的
+/// 「b3dm 魔数错误」——后者会让人以为文件就是 b3dm，白白走错方向。
+pub fn parse_tile_content(
+    bytes: &[u8],
+    tileset: &TilesetJson,
+    tile_id: u32,
+) -> Result<TileContent, EngineError> {
+    if bytes.len() < 4 {
+        return Err(EngineError::InvalidConfig(format!(
+            "tile {tile_id} 的内容只有 {} 字节，不足 4 字节魔数",
+            bytes.len()
+        )));
+    }
+    match &bytes[0..4] {
+        b"b3dm" => {
+            build_tile_model(bytes, tileset, tile_id).map(|m| TileContent::Model(Arc::new(m)))
+        }
+        b"pnts" => {
+            // 点云不依赖 tile 的 transform（位置已是 ECEF 或带 RTC_CENTER），
+            // 但仍校验 tile 存在，保证 id 用错时能明确报出来。
+            tileset
+                .tileset
+                .tiles
+                .get(tile_id as usize)
+                .ok_or_else(|| EngineError::InvalidConfig(format!("tile {tile_id} 不存在")))?;
+            let p = earth_formats::pnts::parse_pnts(bytes).map_err(content_err)?;
+            Ok(TileContent::PointCloud(Arc::new(p)))
+        }
+        b"i3dm" => {
+            build_instanced_model(bytes, tileset, tile_id).map(|m| TileContent::Model(Arc::new(m)))
+        }
+        other => Err(EngineError::InvalidConfig(format!(
+            "tile {tile_id} 的内容魔数 {} 不支持（支持 b3dm / pnts / i3dm）",
+            String::from_utf8_lossy(other)
+        ))),
+    }
+}
+
+/// 把 i3dm 展开成 [`TileModel`]：模板几何 × 每个实例的变换。
+///
+/// # 为什么在解析期就展开
+///
+/// 渲染层的 `ModelPrimitive` 是「几何 + 局部→ECEF 矩阵」的一对一映射，
+/// 没有「同一份几何画 N 次」的表达。展开成 N 个 primitive 后，每实例
+/// 一次 draw call——对「几百个实例」的量级足够；真要几十万个实例，
+/// 应该给渲染层加 GPU instancing，那时再改回「模板 + 实例数组」。
+///
+/// 展开的代价是几何数据被复制 N 份（顶点的局部坐标相同，只是矩阵不同）。
+/// 真实 tileset 的 i3dm 实例通常不超过几百个，可接受。
+fn build_instanced_model(
+    bytes: &[u8],
+    tileset: &TilesetJson,
+    tile_id: u32,
+) -> Result<TileModel, EngineError> {
+    let i3dm: earth_formats::i3dm::I3dm =
+        earth_formats::i3dm::parse_i3dm(bytes).map_err(content_err)?;
+    tileset
+        .tileset
+        .tiles
+        .get(tile_id as usize)
+        .ok_or_else(|| EngineError::InvalidConfig(format!("tile {tile_id} 不存在")))?;
+    let glb = i3dm.glb.as_ref().ok_or_else(|| {
+        EngineError::InvalidConfig(format!(
+            "tile {tile_id} 的 i3dm 使用外部 glTF（{}），暂时不支持——\
+             需要另外下载模板文件",
+            i3dm.gltf_uri.as_deref().unwrap_or("?")
+        ))
+    })?;
+
+    let tile_transform = tile_transform_matrix(tileset, tile_id);
+    let origin = [tile_transform[12], tile_transform[13], tile_transform[14]];
+    let rtc = i3dm.rtc_center.unwrap_or([0.0, 0.0, 0.0]);
+
+    let mut primitives = Vec::with_capacity(glb.primitives.len() * i3dm.instances.len());
+    let mut triangles = 0usize;
+    for inst in &i3dm.instances {
+        // 实例矩阵把局部坐标 → tile 坐标。RTC_CENTER 作为平移加进去。
+        let mut inst_m = inst.matrix;
+        inst_m[12] += rtc[0];
+        inst_m[13] += rtc[1];
+        inst_m[14] += rtc[2];
+        // tile 变换 · 实例变换 · 节点世界矩阵
+        let tile_inst = earth_formats::glb::mat4_mul(tile_transform, inst_m);
+        for prim in &glb.primitives {
+            triangles += prim.mesh.triangle_count();
+            primitives.push(ModelPrimitive {
+                mesh: prim.mesh.clone(),
+                local_to_ecef: earth_formats::glb::mat4_mul(tile_inst, prim.world),
+                base_color: prim
+                    .material
+                    .map(|m| m.base_color)
+                    .unwrap_or(earth_formats::glb::GlbMaterial::DEFAULT_BASE_COLOR),
+            });
+        }
+    }
+    Ok(TileModel {
+        primitives,
+        origin,
+        triangles,
+    })
+}
+
+/// 把一段内容字节解析成 [`TileModel`]（只处理 b3dm）。
+///
+/// 保留这个入口是因为它的错误信息对 b3dm 更具体；上层一般应该用
+/// [`parse_tile_content`]，它会按魔数分派到 pnts / i3dm。
 pub fn build_tile_model(
     bytes: &[u8],
     tileset: &TilesetJson,
@@ -537,7 +715,10 @@ mod tests {
         let mut cache = Tiles3dModelCache::new();
         cache.attach(tileset, Arc::new(src));
         let err = cache.ensure(0).unwrap_err();
-        assert!(err.to_string().contains("3D Tiles"), "{err}");
+        // 按魔数分派后，全 0 字节的错误是「魔数  不支持（支持 b3dm / pnts / i3dm）」。
+        // 断言不再绑定格式名，只要求「明确指出内容不支持」这个不变量。
+        let msg = err.to_string();
+        assert!(msg.contains("不支持") || msg.contains("3D Tiles"), "{msg}");
         // 第二次调用应直接报同样的错，且不重新解析
         let before = cache.parse_count();
         assert!(cache.ensure(0).is_err());
@@ -682,5 +863,196 @@ mod tests {
         let b = cache.ensure(2).unwrap().expect("tile 2 应有模型");
         assert_eq!(a.primitives[0].base_color, [0.9, 0.1, 0.1, 1.0]);
         assert_eq!(b.primitives[0].base_color, [0.1, 0.1, 0.95, 1.0]);
+    }
+
+    // --- 三种内容格式的分派 ----------------------------------------------
+
+    /// 单 tile 的 tileset，内容 uri 由调用方指定。
+    fn one_tile_tileset(uri: &str) -> Arc<TilesetJson> {
+        let r = 6_378_137.0_f64;
+        let text = format!(
+            r#"{{"asset":{{"version":"1.0"}},"geometricError":1000,
+              "root":{{"boundingVolume":{{"box":[{r},0,0, 1000,0,0, 0,1000,0, 0,0,1000]}},
+                       "geometricError":1000,
+                       "transform":[1,0,0,0, 0,1,0,0, 0,0,1,0, {r},0,0,1],
+                       "content":{{"uri":"{uri}"}}}}}}"#
+        );
+        Arc::new(parse_tileset_json(&text).unwrap())
+    }
+
+    /// 拼一个最小 pnts（3 个点）。
+    fn three_point_pnts() -> Vec<u8> {
+        let json = r#"{"POINTS_LENGTH":3,"POSITION":{"byteOffset":0,"componentType":5126}}"#;
+        let mut j = json.as_bytes().to_vec();
+        while !j.len().is_multiple_of(8) {
+            j.push(b' ');
+        }
+        let mut bin = Vec::new();
+        for v in [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0] {
+            bin.extend_from_slice(&v.to_le_bytes());
+        }
+        while !bin.len().is_multiple_of(8) {
+            bin.push(0);
+        }
+        let total = 28 + j.len() + bin.len();
+        let mut out = Vec::new();
+        out.extend_from_slice(b"pnts");
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&(total as u32).to_le_bytes());
+        out.extend_from_slice(&(j.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&j);
+        out.extend_from_slice(&bin);
+        out
+    }
+
+    #[test]
+    fn 按魔数分派b3dm为模型() {
+        let tileset = one_tile_tileset("L0.b3dm");
+        let mut src = MemoryContentSource::new();
+        src.insert(
+            "L0.b3dm",
+            earth_formats::b3dm::build_b3dm(&cube_glb([0.0; 3], 200.0), 1, &[]),
+        );
+        let raw = src.fetch("L0.b3dm").unwrap();
+        let c = parse_tile_content(&raw, &tileset, 0).unwrap();
+        match c {
+            TileContent::Model(m) => assert_eq!(m.triangles, 12),
+            TileContent::PointCloud(_) => panic!("b3dm 不该解析成点云"),
+        }
+    }
+
+    #[test]
+    fn 按魔数分派pnts为点云() {
+        let tileset = one_tile_tileset("p.pnts");
+        let c = parse_tile_content(&three_point_pnts(), &tileset, 0).unwrap();
+        match c {
+            TileContent::PointCloud(p) => {
+                assert_eq!(p.len(), 3);
+                assert_eq!(p.positions[0].x, 1.0);
+            }
+            TileContent::Model(_) => panic!("pnts 不该解析成模型"),
+        }
+    }
+
+    #[test]
+    fn 未知魔数给出明确错误() {
+        let tileset = one_tile_tileset("x.bin");
+        let err = parse_tile_content(b"glTF\x00\x00\x00\x00", &tileset, 0).unwrap_err();
+        let msg = format!("{err}");
+        // 错误里要带上实际魔数，否则用户会以为文件是 b3dm 而反复检查 b3dm 代码。
+        assert!(msg.contains("glTF"), "错误应包含实际魔数：{msg}");
+        assert!(msg.contains("不支持"), "{msg}");
+    }
+
+    #[test]
+    fn 过短内容给出明确错误而不是越界() {
+        let tileset = one_tile_tileset("x");
+        let err = parse_tile_content(b"pn", &tileset, 0).unwrap_err();
+        assert!(
+            format!("{err}").contains("4 字节") || format!("{err}").contains("不足"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn 点云在缓存里被记录且不参与三角形统计() {
+        let tileset = one_tile_tileset("p.pnts");
+        let mut src = MemoryContentSource::new();
+        src.insert("p.pnts", three_point_pnts());
+        let mut cache = Tiles3dModelCache::new();
+        cache.attach(tileset, Arc::new(src));
+        // ensure 返回 None（没有可画的模型）
+        assert!(cache.ensure(0).unwrap().is_none(), "点云不该产出 TileModel");
+        // 但确实被记录成点云
+        assert_eq!(cache.point_cloud_count(), 1);
+        assert_eq!(cache.total_point_count(), 3);
+        assert!(cache.point_cloud(0).is_some());
+        // 且不算加载失败
+        assert_eq!(cache.parse_count(), 1);
+    }
+
+    #[test]
+    fn 点云解析成功后不会被重复解析() {
+        let tileset = one_tile_tileset("p.pnts");
+        let mut src = MemoryContentSource::new();
+        src.insert("p.pnts", three_point_pnts());
+        let mut cache = Tiles3dModelCache::new();
+        cache.attach(tileset, Arc::new(src));
+        cache.ensure(0).unwrap();
+        cache.ensure(0).unwrap();
+        assert_eq!(cache.parse_count(), 1, "已缓存的点云不该重复解析");
+    }
+
+    #[test]
+    fn 清空缓存会一并清掉点云() {
+        let tileset = one_tile_tileset("p.pnts");
+        let mut src = MemoryContentSource::new();
+        src.insert("p.pnts", three_point_pnts());
+        let mut cache = Tiles3dModelCache::new();
+        cache.attach(tileset, Arc::new(src));
+        cache.ensure(0).unwrap();
+        assert_eq!(cache.point_cloud_count(), 1);
+        cache.clear();
+        assert_eq!(cache.point_cloud_count(), 0);
+        assert_eq!(cache.total_point_count(), 0);
+    }
+
+    #[test]
+    fn i3dm展开成多个实例基元() {
+        // 用两个实例的 i3dm，验证展开后基元数是「模板基元数 × 实例数」。
+        let mut j =
+            br#"{"INSTANCES_LENGTH":2,"POSITION":{"byteOffset":0,"componentType":5126}}"#.to_vec();
+        while !j.len().is_multiple_of(8) {
+            j.push(b' ');
+        }
+        let mut bin = Vec::new();
+        for v in [10.0f32, 0.0, 0.0, 0.0, 20.0, 0.0] {
+            bin.extend_from_slice(&v.to_le_bytes());
+        }
+        while !bin.len().is_multiple_of(8) {
+            bin.push(0);
+        }
+        let glb = cube_glb([0.0; 3], 200.0);
+        let total = 32 + j.len() + bin.len() + glb.len();
+        let mut out = Vec::new();
+        out.extend_from_slice(b"i3dm");
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&(total as u32).to_le_bytes());
+        out.extend_from_slice(&(j.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes()); // gltfFormat = 0 内嵌
+        out.extend_from_slice(&j);
+        out.extend_from_slice(&bin);
+        out.extend_from_slice(&glb);
+
+        let tileset = one_tile_tileset("i.i3dm");
+        let c = parse_tile_content(&out, &tileset, 0).unwrap();
+        match c {
+            TileContent::Model(m) => {
+                assert_eq!(m.primitives.len(), 2, "2 个实例 → 2 个基元");
+                assert_eq!(m.triangles, 24, "12 三角形 × 2 实例");
+                // 两个实例的平移列必须不同：实例 0 是 (10,0,0)、实例 1 是 (0,20,0)，
+                // 经 tile 变换后 X 差 10、Y 差 20。间距只有十几米（不是千米），
+                // 断言用 1e-6 的容差即可——写「差 > 1000」会误判成失败。
+                let t0 = m.primitives[0].local_to_ecef;
+                let t1 = m.primitives[1].local_to_ecef;
+                assert!(
+                    (t1[12] - t0[12]).abs() > 1.0 || (t1[13] - t0[13]).abs() > 1.0,
+                    "两个实例应有不同的平移，实际 t0=({}, {}, {}) t1=({}, {}, {})",
+                    t0[12],
+                    t0[13],
+                    t0[14],
+                    t1[12],
+                    t1[13],
+                    t1[14]
+                );
+            }
+            TileContent::PointCloud(_) => panic!("i3dm 不该解析成点云"),
+        }
     }
 }

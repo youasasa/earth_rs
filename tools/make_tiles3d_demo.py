@@ -163,6 +163,90 @@ def make_b3dm(glb: bytes) -> bytes:
     return header + ft_json + glb
 
 
+def make_pnts(center, n_per_axis: int = 8, spread: float = 6.0e5) -> bytes:
+    """生成一个立方栅格点云（pnts）。
+
+    位置用 **RTC_CENTER + 局部偏移**：点云动辄几十万点，把绝对 ECEF
+    （6.4e6 量级）存成 f32 只剩约 0.5 m 精度。RTC_CENTER 是 f64 精度
+    的基准，各点只存相对偏移——这是 3D Tiles 的标准做法。
+    """
+    pts = []
+    for i in range(n_per_axis):
+        for j in range(n_per_axis):
+            for k in range(n_per_axis):
+                t = lambda v: (v / (n_per_axis - 1) - 0.5) * spread
+                pts.append((t(i), t(j), t(k)))
+
+    positions = b"".join(struct.pack("<fff", *p) for p in pts)
+    # 每点一个颜色：按位置映射到彩虹色，便于确认解析出的颜色是对的。
+    colors = bytearray()
+    for (x, y, z) in pts:
+        u = (x / spread + 0.5)
+        v = (y / spread + 0.5)
+        w = (z / spread + 0.5)
+        colors += bytes((int(u * 255), int(v * 255), int(w * 255), 255))
+
+    ft_json = json.dumps(
+        {
+            "POINTS_LENGTH": len(pts),
+            "RTC_CENTER": [center[0], center[1], center[2]],
+            "POSITION": {"byteOffset": 0, "componentType": 5126},
+            "RGBA": {"byteOffset": len(positions), "componentType": 5121},
+        },
+        separators=(",", ":"),
+    ).encode()
+    while len(ft_json) % 8:
+        ft_json += b" "
+    ft_bin = positions + bytes(colors)
+    while len(ft_bin) % 8:
+        ft_bin += b"\x00"
+
+    total = 28 + len(ft_json) + len(ft_bin)
+    header = (
+        b"pnts"
+        + struct.pack("<I", 1)
+        + struct.pack("<I", total)
+        + struct.pack("<I", len(ft_json))
+        + struct.pack("<I", len(ft_bin))
+        + struct.pack("<I", 0)   # batchTableJSON 长度
+        + struct.pack("<I", 0)   # batchTableBinary 长度
+    )
+    return header + ft_json + ft_bin
+
+
+def make_i3dm(glb: bytes, centers) -> bytes:
+    """把同一个 GLB 复制到多个位置（i3dm，32 字节头）。
+
+    注意头部是 **32 字节**而不是 28：多一个 `gltfFormat` 字段。
+    """
+    positions = b"".join(struct.pack("<fff", *c) for c in centers)
+    ft_json = json.dumps(
+        {
+            "INSTANCES_LENGTH": len(centers),
+            "POSITION": {"byteOffset": 0, "componentType": 5126},
+        },
+        separators=(",", ":"),
+    ).encode()
+    while len(ft_json) % 8:
+        ft_json += b" "
+    ft_bin = positions
+    while len(ft_bin) % 8:
+        ft_bin += b"\x00"
+
+    total = 32 + len(ft_json) + len(ft_bin) + len(glb)
+    header = (
+        b"i3dm"
+        + struct.pack("<I", 1)
+        + struct.pack("<I", total)
+        + struct.pack("<I", len(ft_json))
+        + struct.pack("<I", len(ft_bin))
+        + struct.pack("<I", 0)   # batchTableJSON
+        + struct.pack("<I", 0)   # batchTableBinary
+        + struct.pack("<I", 0)   # gltfFormat = 0 内嵌 GLB
+    )
+    return header + ft_json + ft_bin + glb
+
+
 # --- tileset 构造 ----------------------------------------------------------
 
 def ecef(lon_deg: float, lat_deg: float, height: float) -> tuple[float, float, float]:
@@ -222,6 +306,43 @@ def main() -> int:
             "content": {"uri": name},
         })
         print(f"  {name}: {len(b3dm)} 字节，ECEF ({c[0]:.0f}, {c[1]:.0f}, {c[2]:.0f})")
+
+    # --- 点云（pnts）：验证魔数分派与 RTC_CENTER -------------------------
+    pc_center = ecef(-40.0, 20.0, 8.0e5)
+    pnts = make_pnts(pc_center)
+    (content_dir / "cloud.pnts").write_bytes(pnts)
+    h = 6.0e5
+    children.append({
+        "boundingVolume": {
+            "box": [pc_center[0], pc_center[1], pc_center[2], h, 0, 0, 0, h, 0, 0, 0, h]
+        },
+        "geometricError": 0,
+        "content": {"uri": "cloud.pnts"},
+    })
+    print(f"  cloud.pnts: {len(pnts)} 字节，512 个点")
+
+    # --- 实例化模型（i3dm）：同一份 GLB 摆在三个位置 ---------------------
+    # 用最小的盒子当模板，三个实例沿经度方向排开。
+    inst_glb = make_box_glb((0.0, 0.0, 0.0), 6.0e5, (0.95, 0.6, 0.1))
+    inst_centers = [
+        ecef(-100.0, -30.0, 8.0e5),
+        ecef(-95.0, -30.0, 8.0e5),
+        ecef(-90.0, -30.0, 8.0e5),
+    ]
+    i3dm = make_i3dm(inst_glb, inst_centers)
+    (content_dir / "instanced.i3dm").write_bytes(i3dm)
+    for idx, ic in enumerate(inst_centers):
+        children.append({
+            "boundingVolume": {
+                "box": [ic[0], ic[1], ic[2], 4.5e5, 0, 0, 0, 4.5e5, 0, 0, 0, 4.5e5]
+            },
+            "geometricError": 0,
+            # 三个实例由**同一个** i3dm 内容展开，这里用 meta 区分
+            # （真实 tileset 通常是三个不同 tile 各指向不同 uri）。
+            "content": {"uri": "instanced.i3dm"},
+            "extras": {"instance": idx},
+        })
+    print(f"  instanced.i3dm: {len(i3dm)} 字节，3 个实例")
 
     tileset = {
         "asset": {"version": "1.0", "generator": "earth_rs demo"},
