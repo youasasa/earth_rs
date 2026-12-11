@@ -29,7 +29,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use earth_core::Diagnostic;
+use earth_core::{Diagnostic, DiagnosticLevel};
 use earth_formats::{
     Mesh,
     atlas::AtlasRegion,
@@ -38,6 +38,7 @@ use earth_formats::{
     terrain::Heightmap,
 };
 use earth_math::bounds::BoundingSphere;
+use earth_math::ellipsoid::Cartographic;
 use earth_math::relative::RelativeTransform;
 use earth_renderer::{CommandGraph, PipelineId, ResourceId};
 use earth_scene::record::{RecordConfig, record_commands};
@@ -56,6 +57,7 @@ use crate::{
     online_tiles::{TileDataSource, extent_from_rect},
     orbit::OrbitCamera,
     tiles::{TileMeshCache, geographic_rect},
+    tiles3d_content::{TileModel, Tiles3dContentSource, Tiles3dModelCache},
 };
 
 /// 逻辑资源槽位。
@@ -132,6 +134,27 @@ pub struct Engine {
     record_config: RecordConfig,
     frame: u64,
     diagnostics: Vec<Diagnostic>,
+    /// 3D Tiles 模型内容缓存（与地球瓦片完全独立的一条渲染线）。
+    tiles3d_models: Tiles3dModelCache,
+    /// 本帧 3D Tiles 需要绘制的 tile 及其模型。
+    visible_models: Vec<(u32, Arc<TileModel>)>,
+    /// 本帧 3D Tiles 的选择统计。
+    tiles3d_stats: Tiles3dStats,
+}
+
+/// 一帧的 3D Tiles 统计。
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Tiles3dStats {
+    /// 树里被访问的节点数。
+    pub visited: usize,
+    /// 选中绘制的 tile 数。
+    pub selected: usize,
+    /// 内容仍在等待/加载中的 tile 数。
+    pub pending: usize,
+    /// 本帧新解析的 tile 数。
+    pub parsed: u64,
+    /// 选中 tile 的三角形总数。
+    pub triangles: usize,
 }
 
 impl Engine {
@@ -196,7 +219,147 @@ impl Engine {
             record_config,
             frame: 0,
             diagnostics,
+            tiles3d_models: Tiles3dModelCache::new(),
+            visible_models: Vec::new(),
+            tiles3d_stats: Tiles3dStats::default(),
         })
+    }
+
+    /// 挂载一个 3D Tiles tileset 与内容源。
+    ///
+    /// 重复调用会替换现有的 tileset 并清空模型缓存。
+    pub fn attach_tiles3d(
+        &mut self,
+        tileset: Arc<earth_formats::tiles3d_json::TilesetJson>,
+        source: Arc<dyn Tiles3dContentSource>,
+    ) {
+        self.tiles3d_models.attach(tileset, source);
+        self.visible_models.clear();
+        self.tiles3d_stats = Tiles3dStats::default();
+    }
+
+    /// 卸载 3D Tiles。
+    pub fn detach_tiles3d(&mut self) {
+        self.tiles3d_models.detach();
+        self.visible_models.clear();
+        self.tiles3d_stats = Tiles3dStats::default();
+    }
+
+    /// 是否已挂载 3D Tiles。
+    pub fn tiles3d_active(&self) -> bool {
+        self.tiles3d_models.is_active()
+    }
+
+    /// 已解析的 3D Tiles 内容数。
+    pub fn tiles3d_loaded_count(&self) -> usize {
+        self.tiles3d_models.loaded_count()
+    }
+
+    /// 本帧 3D Tiles 统计。
+    pub fn tiles3d_stats(&self) -> Tiles3dStats {
+        self.tiles3d_stats
+    }
+
+    /// 本帧要绘制的 3D Tiles 模型（tile id 与模型）。
+    pub fn visible_models(&self) -> &[(u32, Arc<TileModel>)] {
+        &self.visible_models
+    }
+
+    /// 3D Tiles 的一帧：遍历选瓦片 → 加载内容 → 收集模型。
+    ///
+    /// 相机参数来自地球的同一套 `Camera`，只是转成 `TraversalView`
+    /// 需要的纯数值形式（`earth-streaming` 不依赖 `earth-math`）。
+    fn update_tiles3d(
+        &mut self,
+        eye: DVec3,
+        width: u32,
+        height: u32,
+    ) -> Result<Tiles3dStats, EngineError> {
+        // 取「已回填 content_ready」的树：遍历器靠它判断 REPLACE 能否细化。
+        let Some(tileset) = self.tiles3d_models.marked_tileset() else {
+            return Ok(Tiles3dStats::default());
+        };
+        // 朝向：看向地球中心附近的最深 tile 包围球中心，避免相机倾斜时
+        // 误剔除。用「地心」会让水平视线也带上向下的分量，所以取
+        // tileset 根包围球中心作为注视点更稳。
+        let root_sphere = tileset
+            .tileset
+            .tiles
+            .first()
+            .map(|t| {
+                t.bounding_volume
+                    .bounding_sphere(self.config.ellipsoid.semi_minor)
+            })
+            .transpose()
+            .map_err(|e| EngineError::InvalidConfig(format!("3D Tiles 根包围体非法：{e}")))?;
+        let target = root_sphere.map_or(DVec3::ZERO, |s| DVec3::from_array(s.center));
+        let forward = (target - eye).normalize_or_zero();
+        if forward.length_squared() <= 0.0 {
+            return Ok(Tiles3dStats::default());
+        }
+        let up = self.config.ellipsoid.surface_normal_at(
+            self.config
+                .ellipsoid
+                .from_cartesian(eye)
+                .unwrap_or_else(|| Cartographic::from_degrees(0.0, 0.0, 0.0).unwrap()),
+        );
+
+        let view = earth_streaming::TraversalView {
+            camera_position: [eye.x, eye.y, eye.z],
+            camera_forward: [forward.x, forward.y, forward.z],
+            camera_up: [up.x, up.y, up.z],
+            vertical_fov: earth_math::camera::Camera::cesium_fov(width, height),
+            viewport_height: height,
+            viewport_width: width,
+            planet_radius: self.config.ellipsoid.semi_minor,
+        };
+        let config = earth_streaming::TraversalConfig::cesium_defaults();
+        let selection = earth_streaming::select_tiles_3d(&tileset.tileset, &view, &config)
+            .map_err(|e| EngineError::InvalidConfig(format!("3D Tiles 遍历失败：{e}")))?;
+
+        let before = self.tiles3d_models.parse_count();
+        let mut stats = Tiles3dStats {
+            visited: selection.visited,
+            selected: selection.selected.len(),
+            ..Tiles3dStats::default()
+        };
+        // 先加载 `requested`（内容未到的节点），再处理 `selected`（可画的）。
+        // 只遍历 `selected` 会永远等不到内容：选中只发生在「已加载」之后，
+        // 而加载正是由 `requested` 驱动的——这是 3D Tiles 遍历与本地内容
+        // 之间最容易漏掉的一环。
+        for &id in &selection.requested {
+            match self.tiles3d_models.ensure(id) {
+                Ok(Some(_)) => {} // 本帧刚到，下一帧会进 selected
+                Ok(None) => stats.pending += 1,
+                Err(e) => {
+                    self.diagnostics.push(Diagnostic::new(
+                        DiagnosticLevel::Warning,
+                        format!("3D Tiles tile {id} 加载失败：{e}"),
+                    ));
+                }
+            }
+        }
+        // 加载后重新取一次模型：同一帧里请求到位的节点可以直接画，
+        // 避免「内容到了还要多等一帧」的闪烁。
+        for &id in &selection.selected {
+            match self.tiles3d_models.ensure(id) {
+                Ok(Some(model)) => {
+                    stats.triangles += model.triangles;
+                    self.visible_models.push((id, model));
+                }
+                Ok(None) => stats.pending += 1,
+                Err(e) => {
+                    // 单个 tile 解析失败不该让整帧失败：记录下来，
+                    // 继续画其余的。失败已被缓存，不会每帧重复。
+                    self.diagnostics.push(Diagnostic::new(
+                        DiagnosticLevel::Warning,
+                        format!("3D Tiles tile {id} 加载失败：{e}"),
+                    ));
+                }
+            }
+        }
+        stats.parsed = self.tiles3d_models.parse_count() - before;
+        Ok(stats)
     }
 
     /// 用桌面默认配置装配。
@@ -400,6 +563,20 @@ impl Engine {
         let relative =
             RelativeTransform::compute(DMat4::IDENTITY, camera.eye, camera.camera_to_ecef)?;
 
+        // 3D Tiles 必须在 `cull_tree` **之前**更新：`cull` 会借用
+        // `self.scene`，之后再调 `&mut self` 方法会冲突。
+        // --- 3D Tiles：遍历树 → 加载内容 → 收集本帧要画的模型 ---
+        //
+        // 与地球瓦片是两条平行的渲染线：地球走 `tile_meshes` + 图集，
+        // 3D Tiles 走 `tiles3d_models` + 独立 object uniform 槽位。
+        // 两者共用同一个相机与相机相对变换链，所以模型与地表严丝合缝。
+        self.visible_models.clear();
+        self.tiles3d_stats = Tiles3dStats::default();
+        if self.tiles3d_models.is_active() {
+            let stats = self.update_tiles3d(camera.eye, width, height)?;
+            self.tiles3d_stats = stats;
+        }
+
         let cull = cull_tree(&self.scene, &camera);
         let (opaque, pick) = record_commands(
             &cull,
@@ -565,6 +742,8 @@ impl Engine {
             commands,
             visible_tiles,
             dirty_atlas_regions,
+            visible_models: std::mem::take(&mut self.visible_models),
+            tiles3d: self.tiles3d_stats,
             stats,
         })
     }

@@ -117,6 +117,27 @@ fn vs_water(in: VsInWater) -> VsOut {
     return vertex_common(in.position, in.normal, in.uv, in.water);
 }
 
+/// 只按 base_color + 光照着色（3D Tiles 模型用）。
+///
+/// **不能复用 `fs_main`**：那里会用 `textureDimensions` 判定「有没有地球影像」，
+/// 图集上传后恒为「有」，于是模型会被采样成地球纹理的某个像素——
+/// 模型本身没有正确的 UV，结果是一片黑或乱色，且完全不报错。
+/// 模型没有材质系统，光照 + 底色就是它能拿到的最合理结果。
+@fragment
+fn fs_model(in: VsOut) -> @location(0) vec4<f32> {
+    let light_dir = normalize(vec3<f32>(-0.4, 0.6, 0.7));
+    let n = normalize(in.normal);
+    let ndotl = max(dot(n, light_dir), 0.0);
+    // 环境光略高于地球：模型（建筑/雕塑）背光面也要能看清轮廓。
+    let shade = 0.35 + 0.65 * ndotl;
+    // 双面光照：glTF 的 `doubleSided` 模型很多，背面用翻转法线，
+    // 否则从内侧看会整片黑（本项目管线 `cull_mode: None`）。
+    let ndotl_back = max(dot(-n, light_dir), 0.0);
+    let shade2 = 0.35 + 0.65 * ndotl_back;
+    let lit = select(shade, shade2, dot(n, -in.eye_position) < 0.0);
+    return vec4<f32>(object.base_color.rgb * lit, 1.0);
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // 方向光：从左上前方照来。目的是让球体看起来是立体的，

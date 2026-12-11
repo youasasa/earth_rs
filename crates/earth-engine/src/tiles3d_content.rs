@@ -1,0 +1,554 @@
+//! 3D Tiles 模型内容缓存：把解析出的 b3dm 变成可上传的几何。
+//!
+//! # 分层位置
+//!
+//! `earth-streaming::tiles3d` 决定「画哪些 tile」，`earth-formats` 把
+//! `.b3dm` 解成 `Mesh`，本模块负责：
+//!
+//! 1. 把 `TilesetJson.content_uris` 变成可加载的内容（内存 / 磁盘）；
+//! 2. 缓存解析结果（一个 b3dm 会被同一 tile 的多个帧反复用）；
+//! 3. 把每个 primitive 的局部矩阵与 tile 的 `transform` 相乘，
+//!    产出渲染层直接可用的 `ModelDraw` 参数。
+//!
+//! # 为什么模型坐标保留局部值
+//!
+//! tile 的 `transform` 平移分量在 ECEF 下是 6.4e6 量级。若在 CPU 侧乘进顶点
+//! 再转 `f32`，精度只剩约 0.5 m，模型细节直接消失。所以顶点保持局部坐标，
+//! 变换放在 `f64` 里算完再降 `f32` 送 GPU——与地球本体同一条相机相对链。
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use earth_formats::FormatError;
+use earth_formats::b3dm::parse_b3dm;
+use earth_formats::glb::GlbPrimitive;
+use earth_formats::tiles3d_json::TilesetJson;
+use earth_formats::{Mesh, b3dm::B3dm};
+
+use crate::EngineError;
+
+/// 一个 tile 内容源：给定 `content.uri` 返回原始字节。
+///
+/// 与 `TileDataSource`（影像）分开：影像源返回的是解码好的像素，
+/// 这里返回的是原始容器字节，解码由 [`Tiles3dModelCache`] 负责。
+/// 这样网络/磁盘实现只需要做「按 uri 取字节」，不需要懂 b3dm。
+pub trait Tiles3dContentSource: Send + Sync {
+    /// 取内容字节；不存在时返回 `None`（不视为错误）。
+    fn fetch(&self, uri: &str) -> Option<Vec<u8>>;
+
+    /// 数据源指纹，用于配置比较与诊断。
+    fn fingerprint(&self) -> u64;
+
+    /// 人类可读名称。
+    fn name(&self) -> &str {
+        "tiles3d-content"
+    }
+}
+
+/// 内存内容源：`uri → 字节`。
+///
+/// 测试与演示用。真实部署会用磁盘或网络实现同一个 trait。
+#[derive(Debug, Clone, Default)]
+pub struct MemoryContentSource {
+    entries: HashMap<String, Vec<u8>>,
+}
+
+impl MemoryContentSource {
+    /// 空源。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 注册一份内容。
+    pub fn insert(&mut self, uri: impl Into<String>, bytes: Vec<u8>) {
+        self.entries.insert(uri.into(), bytes);
+    }
+
+    /// 条目数。
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// 是否为空。
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+impl Tiles3dContentSource for MemoryContentSource {
+    fn fetch(&self, uri: &str) -> Option<Vec<u8>> {
+        self.entries.get(uri).cloned()
+    }
+
+    fn fingerprint(&self) -> u64 {
+        // 对 uri 做顺序无关的折叠，避免依赖 HashMap 迭代顺序。
+        let mut keys: Vec<&String> = self.entries.keys().collect();
+        keys.sort();
+        let mut h = 0xcbf2_9ce4_8422_2325_u64;
+        for k in keys {
+            for b in k.as_bytes() {
+                h ^= u64::from(*b);
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+        h
+    }
+
+    fn name(&self) -> &str {
+        "memory-content"
+    }
+}
+
+/// 一个 tile 的全部可绘制基元（已经乘上 tile 的 `transform`）。
+#[derive(Debug, Clone)]
+pub struct TileModel {
+    /// 每个基元的几何 + 局部→ECEF 矩阵。
+    pub primitives: Vec<ModelPrimitive>,
+    /// 该 tile 的包围球中心（ECEF，米），用于相机相对原点的选取。
+    pub origin: [f64; 3],
+    /// 三角形总数。
+    pub triangles: usize,
+}
+
+/// 一个可绘制基元。
+#[derive(Debug, Clone)]
+pub struct ModelPrimitive {
+    /// 几何（局部坐标）。
+    pub mesh: Mesh,
+    /// 基元自身节点矩阵与 tile `transform` 相乘后的局部→ECEF 矩阵。
+    ///
+    /// 注意这里**不含**相机相对变换：那是每帧变化的，放在渲染层算。
+    pub local_to_ecef: [f64; 16],
+}
+
+/// 3D Tiles 模型内容缓存。
+#[derive(Default)]
+pub struct Tiles3dModelCache {
+    source: Option<Arc<dyn Tiles3dContentSource>>,
+    tileset: Option<Arc<TilesetJson>>,
+    /// `tile id → 解析结果`。`None` 表示该 tile 没有内容或加载失败。
+    loaded: HashMap<u32, Option<Arc<TileModel>>>,
+    /// 加载失败的 tile → 错误信息（不重复重试，避免每帧刷日志）。
+    failures: HashMap<u32, String>,
+    /// 解析次数（诊断用）。
+    parse_count: u64,
+    /// 已就绪的 tile。遍历器需要知道哪些节点的内容已到位（`REPLACE`
+    /// 必须等所有可见子就绪才让位），所以这里维护一份并回填给树的克隆。
+    ready: std::collections::HashSet<u32>,
+    /// 最近一次回填后的树（含 `content_ready` 与 `content_bytes`）。
+    marked: Option<Arc<TilesetJson>>,
+}
+
+impl std::fmt::Debug for Tiles3dModelCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Tiles3dModelCache")
+            .field("source", &self.source.as_ref().map(|s| s.name()))
+            .field(
+                "tileset",
+                &self.tileset.as_ref().map(|t| t.tileset.tiles.len()),
+            )
+            .field("loaded", &self.loaded.len())
+            .field("parse_count", &self.parse_count)
+            .finish()
+    }
+}
+
+impl Tiles3dModelCache {
+    /// 空缓存（不启用 3D Tiles）。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 挂载一个 tileset 与内容源，清空已有缓存。
+    pub fn attach(&mut self, tileset: Arc<TilesetJson>, source: Arc<dyn Tiles3dContentSource>) {
+        self.tileset = Some(tileset);
+        self.source = Some(source);
+        self.loaded.clear();
+        self.failures.clear();
+        self.parse_count = 0;
+        self.ready.clear();
+        self.marked = None;
+    }
+
+    /// 卸载。
+    pub fn detach(&mut self) {
+        self.tileset = None;
+        self.source = None;
+        self.loaded.clear();
+        self.failures.clear();
+        self.ready.clear();
+        self.marked = None;
+    }
+
+    /// 是否已挂载。
+    pub fn is_active(&self) -> bool {
+        self.tileset.is_some() && self.source.is_some()
+    }
+
+    /// 挂载的 tree（供遍历器使用）。
+    pub fn tileset(&self) -> Option<&Arc<TilesetJson>> {
+        self.tileset.as_ref()
+    }
+
+    /// 已解析的 tile 数（含解析失败后缓存为 `None` 的）。
+    pub fn loaded_count(&self) -> usize {
+        self.loaded.len()
+    }
+
+    /// 解析次数。
+    pub fn parse_count(&self) -> u64 {
+        self.parse_count
+    }
+
+    /// 加载并缓存一个 tile，返回其模型（无内容时返回 `None`）。
+    ///
+    /// 同一个 tile 只会解析一次；失败也会被缓存，避免每帧重复尝试。
+    pub fn ensure(&mut self, tile_id: u32) -> Result<Option<Arc<TileModel>>, EngineError> {
+        // 先查失败缓存，再查成功缓存：失败项在 `loaded` 里也有 `None`，
+        // 顺序反了会把「曾经失败」当成「tile 无内容」静默返回 Ok(None)。
+        if let Some(hit) = self.loaded.get(&tile_id)
+            && !self.failures.contains_key(&tile_id)
+        {
+            return Ok(hit.clone());
+        }
+        if let Some(msg) = self.failures.get(&tile_id) {
+            // 失败已被缓存：直接返回同一个错误，不重新解析。
+            // 语义必须与首次调用一致（都是 `Err`），否则上层「是否成功」
+            // 的判断会随调用次数变化，属于最难查的那类状态相关 bug。
+            return Err(EngineError::InvalidConfig(format!(
+                "3D Tiles 内容 {tile_id} 之前解析失败（已缓存，不再重试）：{msg}"
+            )));
+        }
+        let (Some(tileset), Some(source)) = (self.tileset.as_ref(), self.source.as_ref()) else {
+            return Ok(None);
+        };
+        let uri = tileset
+            .content_uris
+            .get(tile_id as usize)
+            .and_then(|u| u.as_deref());
+        let Some(uri) = uri else {
+            self.loaded.insert(tile_id, None);
+            return Ok(None);
+        };
+
+        self.parse_count += 1;
+        let Some(bytes) = source.fetch(uri) else {
+            // 内容还没到：**不要**缓存失败，下一帧还要再试。
+            return Ok(None);
+        };
+        match build_tile_model(&bytes, tileset, tile_id) {
+            Ok(model) => {
+                let model = Arc::new(model);
+                self.loaded.insert(tile_id, Some(Arc::clone(&model)));
+                self.ready.insert(tile_id);
+                self.marked = None; // 就绪集合变了，下一次取树时重建
+                Ok(Some(model))
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                self.failures.insert(tile_id, msg.clone());
+                self.loaded.insert(tile_id, None);
+                Err(e)
+            }
+        }
+    }
+
+    /// 取一份「已回填 `content_ready` / `content_bytes`」的树，供遍历器使用。
+    ///
+    /// 遍历器是纯数值的、不持有状态，所以每次就绪集合变化都要重新标记。
+    /// 用 `Arc` 缓存结果，稳态帧（没有新内容到达）不会重复克隆整棵树。
+    pub fn marked_tileset(&mut self) -> Option<Arc<TilesetJson>> {
+        if let Some(m) = &self.marked {
+            return Some(Arc::clone(m));
+        }
+        let base = self.tileset.as_ref()?;
+        let mut copy = (**base).clone();
+        for id in 0..copy.tileset.tiles.len() as u32 {
+            let has_model = self
+                .loaded
+                .get(&id)
+                .and_then(|v| v.as_ref())
+                .map(|m| m.triangles > 0 || !m.primitives.is_empty())
+                .unwrap_or(false);
+            if has_model {
+                copy.tileset.tiles[id as usize].content_ready = true;
+                // 字节数未知时给一个非零估计值，让缓存预算不至于恒为 0。
+                if copy.tileset.tiles[id as usize].content_bytes == 0 {
+                    copy.tileset.tiles[id as usize].content_bytes = 1 << 20;
+                }
+            }
+        }
+        let arc = Arc::new(copy);
+        self.marked = Some(Arc::clone(&arc));
+        Some(arc)
+    }
+
+    /// 清空已解析缓存（内容源变更时调用）。
+    pub fn clear(&mut self) {
+        self.loaded.clear();
+        self.failures.clear();
+    }
+}
+
+/// 把一段内容字节解析成 [`TileModel`]。
+///
+/// 只支持 b3dm：`.glb` 在 3D Tiles 1.0 里也可以作为 `content.uri`，
+/// 但真实 tileset 的叶子几乎都是 b3dm（带 batch table）。遇到 GLB 直接
+/// 按 b3dm 解析会得到「魔数错误」，错误信息足够明确指出问题。
+pub fn build_tile_model(
+    bytes: &[u8],
+    tileset: &TilesetJson,
+    tile_id: u32,
+) -> Result<TileModel, EngineError> {
+    let b3dm: B3dm = parse_b3dm(bytes).map_err(content_err)?;
+    // 校验 tile 存在（顺带给出明确错误，而不是静默返回空模型）。
+    tileset
+        .tileset
+        .tiles
+        .get(tile_id as usize)
+        .ok_or_else(|| EngineError::InvalidConfig(format!("tile {tile_id} 不存在")))?;
+    let tile_transform = tile_transform_matrix(tileset, tile_id);
+    let origin = [tile_transform[12], tile_transform[13], tile_transform[14]];
+
+    let mut primitives = Vec::with_capacity(b3dm.glb.primitives.len());
+    let mut triangles = 0usize;
+    for prim in &b3dm.glb.primitives {
+        triangles += prim.mesh.triangle_count();
+        primitives.push(ModelPrimitive {
+            mesh: prim.mesh.clone(),
+            local_to_ecef: compose(prim, tile_transform),
+        });
+    }
+    Ok(TileModel {
+        primitives,
+        origin,
+        triangles,
+    })
+}
+
+fn content_err(e: FormatError) -> EngineError {
+    EngineError::InvalidConfig(format!("3D Tiles 内容解析失败：{e}"))
+}
+
+/// 基元的最终矩阵 = tile `transform` · 节点世界矩阵。
+fn compose(prim: &GlbPrimitive, tile: [f64; 16]) -> [f64; 16] {
+    earth_formats::glb::mat4_mul(tile, prim.world)
+}
+
+/// 取 tile 在树中的累积 `transform`（含所有祖先）。
+///
+/// `TilesetJson` 解析时已经把每个节点的包围体变换到了世界坐标，
+/// 但**没有保留**矩阵本身。这里沿父链重新求积：节点数的立方级别
+/// 开销在「每 tile 一次」的调用频率下完全可接受（深度通常 < 10）。
+fn tile_transform_matrix(tileset: &TilesetJson, tile_id: u32) -> [f64; 16] {
+    let mut m = identity();
+    let mut chain = Vec::new();
+    let mut cur = Some(tile_id);
+    while let Some(id) = cur {
+        chain.push(id);
+        cur = tileset
+            .tileset
+            .tiles
+            .get(id as usize)
+            .and_then(|t| t.parent);
+    }
+    // 根 → 叶的顺序累乘。
+    for &id in chain.iter().rev() {
+        if let Some(t) = tileset.content_transforms.get(id as usize).and_then(|v| *v) {
+            m = earth_formats::glb::mat4_mul(m, t);
+        }
+    }
+    m
+}
+
+fn identity() -> [f64; 16] {
+    let mut m = [0.0; 16];
+    m[0] = 1.0;
+    m[5] = 1.0;
+    m[10] = 1.0;
+    m[15] = 1.0;
+    m
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use earth_formats::tiles3d_json::parse_tileset_json;
+
+    #[test]
+    fn 空缓存不活动且查询返回空() {
+        let mut c = Tiles3dModelCache::new();
+        assert!(!c.is_active());
+        assert!(c.ensure(0).unwrap().is_none());
+        assert_eq!(c.loaded_count(), 0);
+    }
+
+    #[test]
+    fn 内存源指纹与插入顺序无关() {
+        let mut a = MemoryContentSource::new();
+        a.insert("x.b3dm", vec![1]);
+        a.insert("y.b3dm", vec![2]);
+        let mut b = MemoryContentSource::new();
+        b.insert("y.b3dm", vec![2]);
+        b.insert("x.b3dm", vec![1]);
+        assert_eq!(a.fingerprint(), b.fingerprint());
+        let mut c = MemoryContentSource::new();
+        c.insert("z.b3dm", vec![1]);
+        assert_ne!(a.fingerprint(), c.fingerprint());
+    }
+
+    /// 构造一个位于 `center`、边长 `size` 的立方体 GLB。
+    fn cube_glb(center: [f32; 3], size: f32) -> Vec<u8> {
+        let h = size * 0.5;
+        let faces = [
+            ([1.0f32, 0.0, 0.0], [0.0f32, 1.0, 0.0], [0.0f32, 0.0, 1.0]),
+            ([-1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),
+            ([0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]),
+            ([0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+            ([0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+            ([0.0, 0.0, -1.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]),
+        ];
+        let mut pos: Vec<f32> = Vec::new();
+        let mut idx: Vec<u16> = Vec::new();
+        for (n, u, v) in faces {
+            let base = (pos.len() / 3) as u16;
+            for (su, sv) in [(-1.0f32, -1.0f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+                pos.push(center[0] + (n[0] + u[0] * su + v[0] * sv) * h);
+                pos.push(center[1] + (n[1] + u[1] * su + v[1] * sv) * h);
+                pos.push(center[2] + (n[2] + u[2] * su + v[2] * sv) * h);
+            }
+            idx.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        }
+        let mut bin = Vec::new();
+        for c in &pos {
+            bin.extend_from_slice(&c.to_le_bytes());
+        }
+        let idx_off = bin.len();
+        for i in &idx {
+            bin.extend_from_slice(&i.to_le_bytes());
+        }
+        let pos_len = pos.len() * 4;
+        let idx_len = idx.len() * 2;
+        let n_vert = pos.len() / 3;
+        let json = format!(
+            r#"{{"asset":{{"version":"2.0"}},"scenes":[{{"nodes":[0]}}],"scene":0,
+            "nodes":[{{"mesh":0}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}},"indices":1}}]}}],
+            "accessors":[
+              {{"bufferView":0,"componentType":5126,"count":{n_vert},"type":"VEC3"}},
+              {{"bufferView":1,"componentType":5123,"count":{idx_n},"type":"SCALAR"}}
+            ],
+            "bufferViews":[
+              {{"buffer":0,"byteOffset":0,"byteLength":{pos_len}}},
+              {{"buffer":0,"byteOffset":{idx_off},"byteLength":{idx_len}}}
+            ],
+            "buffers":[{{"byteLength":{total}}}]}}"#,
+            idx_n = idx.len(),
+            total = bin.len()
+        );
+        let mut jb = json.into_bytes();
+        while jb.len() % 4 != 0 {
+            jb.push(b' ');
+        }
+        while bin.len() % 4 != 0 {
+            bin.push(0);
+        }
+        let total = 12 + 8 + jb.len() + 8 + bin.len();
+        let mut out = Vec::new();
+        out.extend_from_slice(&earth_formats::glb::GLB_MAGIC.to_le_bytes());
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&(total as u32).to_le_bytes());
+        out.extend_from_slice(&(jb.len() as u32).to_le_bytes());
+        out.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+        out.extend_from_slice(&jb);
+        out.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        out.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+        out.extend_from_slice(&bin);
+        out
+    }
+
+    fn 构造b3dm世界() -> (Arc<TilesetJson>, MemoryContentSource) {
+        // tileset：根把整个模型平移到 (R, 0, 0)，叶子带内容。
+        let r = 6_378_137.0_f64;
+        let text = format!(
+            r#"{{"asset":{{"version":"1.0"}},"geometricError":1000,
+              "root":{{"boundingVolume":{{"box":[{r},0,0, 1000,0,0, 0,1000,0, 0,0,1000]}},
+                       "geometricError":1000,
+                       "transform":[1,0,0,0, 0,1,0,0, 0,0,1,0, {r},0,0,1],
+                       "content":{{"uri":"L0.b3dm"}}}}}}"#
+        );
+        let tileset = Arc::new(parse_tileset_json(&text).unwrap());
+        let mut src = MemoryContentSource::new();
+        let glb = cube_glb([0.0, 0.0, 0.0], 200.0);
+        let b3dm = earth_formats::b3dm::build_b3dm(&glb, 1, &[]);
+        src.insert("L0.b3dm", b3dm);
+        (tileset, src)
+    }
+
+    #[test]
+    fn 从b3dm构造模型并乘上tile变换() {
+        let (tileset, src) = 构造b3dm世界();
+        let mut cache = Tiles3dModelCache::new();
+        cache.attach(Arc::clone(&tileset), Arc::new(src));
+        let model = cache.ensure(0).unwrap().expect("应解析出模型");
+        assert_eq!(model.primitives.len(), 1);
+        assert_eq!(model.triangles, 12, "立方体应有 12 个三角形");
+        // tile transform 的平移是 (R, 0, 0)，模型基元的局部矩阵应继承它。
+        assert!(
+            (model.origin[0] - 6_378_137.0).abs() < 1e-6,
+            "原点 {:?}",
+            model.origin
+        );
+        assert!(model.origin[1].abs() < 1e-9);
+        let m = &model.primitives[0].local_to_ecef;
+        assert!((m[12] - 6_378_137.0).abs() < 1e-6);
+        assert_eq!(cache.parse_count(), 1);
+        // 重复 ensure 不应重复解析
+        cache.ensure(0).unwrap();
+        assert_eq!(cache.parse_count(), 1, "已缓存的 tile 不应重复解析");
+    }
+
+    #[test]
+    fn 内容缺失时返回空且不缓存失败() {
+        let (tileset, _) = 构造b3dm世界();
+        // 故意给一个空内容源：tile 有 uri 但取不到字节。
+        let src = MemoryContentSource::new();
+        let mut cache = Tiles3dModelCache::new();
+        cache.attach(tileset, Arc::new(src));
+        assert!(cache.ensure(0).unwrap().is_none(), "内容未到时应返回 None");
+        assert_eq!(cache.loaded_count(), 0, "缺失不是失败，不应写入缓存");
+    }
+
+    #[test]
+    fn 损坏内容报错并缓存失败不重复尝试() {
+        let (tileset, _) = 构造b3dm世界();
+        let mut src = MemoryContentSource::new();
+        src.insert("L0.b3dm", vec![0u8; 40]);
+        let mut cache = Tiles3dModelCache::new();
+        cache.attach(tileset, Arc::new(src));
+        let err = cache.ensure(0).unwrap_err();
+        assert!(err.to_string().contains("3D Tiles"), "{err}");
+        // 第二次调用应直接报同样的错，且不重新解析
+        let before = cache.parse_count();
+        assert!(cache.ensure(0).is_err());
+        assert_eq!(cache.parse_count(), before, "失败后不应重复解析");
+    }
+
+    #[test]
+    fn 无内容的tile返回空() {
+        let text = r#"{"asset":{"version":"1.0"},"geometricError":10,
+          "root":{"boundingVolume":{"sphere":[0,0,0,100]},"geometricError":10}}"#;
+        let tileset = Arc::new(parse_tileset_json(text).unwrap());
+        let mut cache = Tiles3dModelCache::new();
+        cache.attach(tileset, Arc::new(MemoryContentSource::new()));
+        assert!(cache.ensure(0).unwrap().is_none());
+    }
+
+    #[test]
+    fn 单位阵拼接保持原矩阵() {
+        let m = [
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 5.0, 6.0, 7.0, 1.0,
+        ];
+        assert_eq!(earth_formats::glb::mat4_mul(identity(), m), m);
+        assert_eq!(earth_formats::glb::mat4_mul(m, identity()), m);
+    }
+}

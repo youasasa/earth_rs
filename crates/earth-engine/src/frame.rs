@@ -87,6 +87,13 @@ pub struct FrameState {
     /// `RenderSession` 只对这几个矩形发 `write_texture`，而不是整张
     /// 19 MB 图集重传。静态帧为空，零纹理上传。
     pub dirty_atlas_regions: Vec<AtlasRegion>,
+    /// 本帧 3D Tiles 要绘制的模型（tile id 与已解析几何）。
+    ///
+    /// 与 `visible_tiles` 完全独立：地球瓦片是程序化网格，这里是
+    /// 从 b3dm 解出来的任意几何，各自带 `transform`。
+    pub visible_models: Vec<(u32, std::sync::Arc<crate::tiles3d_content::TileModel>)>,
+    /// 本帧 3D Tiles 统计。
+    pub tiles3d: crate::engine::Tiles3dStats,
     /// 统计。
     pub stats: FrameStats,
 }
@@ -181,7 +188,7 @@ impl FrameState {
 
     /// 可读摘要，用于自检输出与性能面板。
     pub fn summary(&self) -> String {
-        format!(
+        let mut out = format!(
             "帧 {} | {}×{} | 可见 {} / 遍历 {} / 剔除 {} | 命令 {} | 派发请求 {} | 瓦片 {} (L{}, 绘制 {}, 新生成 {}) | 在线瓦片 {} / 脏区 {}",
             self.frame,
             self.viewport.0,
@@ -197,7 +204,17 @@ impl FrameState {
             self.stats.tiles_generated,
             self.stats.online_tiles_delivered,
             self.stats.dirty_atlas_regions,
-        )
+        );
+        if self.tiles3d.selected > 0 || self.tiles3d.pending > 0 {
+            out.push_str(&format!(
+                " | 3D Tiles 选中 {} / 待加载 {} / 三角形 {} / 新解析 {}",
+                self.tiles3d.selected,
+                self.tiles3d.pending,
+                self.tiles3d.triangles,
+                self.tiles3d.parsed
+            ));
+        }
+        out
     }
 }
 
@@ -235,6 +252,8 @@ mod tests {
             commands: CommandGraph::new(),
             visible_tiles: vec![],
             dirty_atlas_regions: vec![],
+            visible_models: vec![],
+            tiles3d: crate::engine::Tiles3dStats::default(),
             stats: FrameStats::default(),
         };
         assert!(state.is_empty());
@@ -305,6 +324,8 @@ mod tests {
             commands: CommandGraph::new(),
             visible_tiles: vec![],
             dirty_atlas_regions: vec![],
+            visible_models: vec![],
+            tiles3d: crate::engine::Tiles3dStats::default(),
             stats: s,
         };
         let text = state.summary();

@@ -117,6 +117,65 @@ struct ObjectUniform {
     base_color: [f32; 4],
 }
 
+impl ObjectUniform {
+    /// 单位变换 + 给定颜色。
+    fn identity(color: [f32; 4]) -> Self {
+        Self {
+            linear: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+            translation: [0.0, 0.0, 0.0, 0.0],
+            base_color: color,
+        }
+    }
+
+    /// 构造「资产局部矩阵 A + 相机相对变换」对应的 uniform。
+    ///
+    /// # 为什么用 `R·A` 而不是 `A·R`
+    ///
+    /// 顶点变换链是 `eye = R·(A·p + O − C)`，展开成
+    /// `eye = (R·A)·p + R·(O−C)`。所以 `linear = R·A`，
+    /// `translation = R·(O−C)`（已乘 R）。**translation 不能再乘一次 A**，
+    /// 否则平移会被旋转两次——这是首版踩过的坑。
+    /// # 唯一正确的调用约定
+    ///
+    /// `relative` 必须由 **`A`（含平移的完整局部→世界矩阵）与相机**算出，
+    /// 即 `RelativeTransform::compute(A, eye, camera_to_ecef)`。
+    /// 此时顶点 `p` 的眼空间位置是 `R·A·p + R·(O−C)`：顶点保持局部坐标、
+    /// `linear = R·A`、`translation = R·(O−C)`，与地球本体完全同一条链。
+    ///
+    /// **不要把 `relative` 算成「单位阵 + 相机」再在这里补 `A`**：
+    /// 那样 `translation` 里少了 `R·(A·0 + O−C)` 中的 `O−C` 会被
+    /// `A` 的平移抵消两次，模型整体飞到一个与地表无关的位置，
+    /// 而且不报任何错。
+    fn with_asset(
+        _asset: [f64; 16],
+        relative: &earth_math::relative::RelativeTransform,
+        color: [f32; 4],
+    ) -> Self {
+        // `relative` 已经由 `RelativeTransform::compute(A, eye, camera_to_ecef)`
+        // 算出了 `R·A` 与 `R·(O−C)`，这里**直接照抄**，不能再乘一次 `A`。
+        // 首版在这里又乘了一遍 A，模型整体落到错误位置且完全静默。
+        let r = relative.linear;
+        let mut linear = [[0.0f32; 4]; 4];
+        for col in 0..3 {
+            for row in 0..3 {
+                linear[col][row] = r[col][row];
+            }
+        }
+        linear[3][3] = 1.0;
+        let t = relative.translation;
+        Self {
+            linear,
+            translation: [t[0], t[1], t[2], 0.0],
+            base_color: color,
+        }
+    }
+}
+
 /// 上传到 GPU 的**一段**几何。
 ///
 /// 分块 LOD 下每帧有几十个这样的对象。它们共享同一个 object uniform
@@ -127,6 +186,13 @@ struct GpuMesh {
     vertex_buffer: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
     index_count: u32,
+    /// 该瓦片在物体 uniform 缓冲里的动态偏移（字节，256 对齐）。
+    ///
+    /// 地球瓦片全部是 0；3D Tiles 的每个 tile 各占一个槽，
+    /// 携带自己的 `transform`。
+    object_offset: u32,
+    /// 是否为 3D Tiles 模型（用 `fs_model` 着色，不采地球影像）。
+    is_model: bool,
     /// 顶点是否带水印通道（36 字节 / `PositionNormalUvWater`）。
     ///
     /// 每段几何单独记录而不是整个 session 一个开关：地形 provider 下
@@ -140,6 +206,29 @@ pub const PICK_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Uint;
 
 /// 拾取 ID uniform 的字节数，必须与 `pick.wgsl` 的 `PickId` 一致。
 const PICK_ID_BYTES: u64 = 16;
+
+/// 一次模型绘制的输入：几何 + 它自己的局部变换 + 相机相对变换。
+pub struct ModelDraw<'a> {
+    /// 几何（局部坐标）。
+    pub mesh: &'a Mesh,
+    /// 局部 → ECEF 的列主序 4×4，通常来自 3D Tiles 的 `transform`。
+    pub transform: [f64; 16],
+    /// 相机相对变换（`R` 与 `R·(O−C)`）。
+    ///
+    /// 注意这里的 `O` 应当是**该 tile 的平移原点**，不是地球中心：
+    /// 用地球中心会算出一个百万米级的平移，再降 f32 就有米级误差。
+    pub relative: earth_math::relative::RelativeTransform,
+}
+
+/// 单个物体 uniform 的字节数（`ObjectUniform` 是 96 字节，见下）。
+///
+/// 动态偏移的步长必须是 `BINDING_ALIGNMENT`（256）的整数倍，
+/// 所以槽位按 256 字节对齐，末尾补零。
+const OBJECT_UNIFORM_BYTES: u64 = std::mem::size_of::<ObjectUniform>() as u64;
+/// 动态偏移的步长对齐（wgpu 保证的最小 uniform 偏移对齐值）。
+const BINDING_ALIGNMENT: u64 = 256;
+/// 初始槽位数；瓦片数超过时按需翻倍扩容。
+const INITIAL_OBJECT_SLOTS: usize = 64;
 
 /// Cesium 式 1×1 拾取 pass 的全部资源。
 ///
@@ -362,10 +451,17 @@ pub struct GlobeRenderer {
     /// 放在这里而不是临时创建，是因为 `create_render_pipeline` 会编译
     /// 着色器，每帧调用就是几百毫秒的卡顿。
     water_pipeline: wgpu::RenderPipeline,
+    /// 3D Tiles 模型的管线：32 字节顶点、片元入口 `fs_model`（不用地球影像）。
+    model_pipeline: wgpu::RenderPipeline,
     camera_uniform: wgpu::Buffer,
     camera_bind_group: wgpu::BindGroup,
+    /// 物体 uniform 缓冲：`slots` 个 256 字节槽位，瓦片 i 用偏移 i*256。
     object_uniform: wgpu::Buffer,
     object_bind_group: wgpu::BindGroup,
+    /// 物体绑定组布局，扩容时重建绑定组要用。
+    object_bgl: wgpu::BindGroupLayout,
+    /// 当前缓冲里的槽位数（不含未扩容的余量）。
+    object_slots: usize,
     tiles: Vec<GpuMesh>,
     total_indices: u64,
     depth_view: Option<wgpu::TextureView>,
@@ -414,6 +510,13 @@ impl GlobeRenderer {
             }],
         });
 
+        // 物体 uniform 用**动态偏移**：每个瓦片一个 256 字节对齐的槽位。
+        //
+        // 地球瓦片共享同一个变换，看似没必要；但 3D Tiles 的每个 tile 自带
+        // `transform`，一旦要渲染模型就必须能在同一次 render pass 里逐瓦片
+        // 换变换。而 `queue.write_buffer` 在提交点执行，pass 内多次写同一个
+        // uniform 只会让所有绘制读到最后一个值——这是本项目在 pick pass 上
+        // 已经踩过一次的静默 bug。动态偏移是唯一的正解，所以从一开始就按它设计。
         let object_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("object bgl"),
             entries: &[wgpu::BindGroupLayoutEntry {
@@ -421,8 +524,8 @@ impl GlobeRenderer {
                 visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
+                    has_dynamic_offset: true,
+                    min_binding_size: std::num::NonZeroU64::new(OBJECT_UNIFORM_BYTES),
                 },
                 count: None,
             }],
@@ -561,34 +664,18 @@ impl GlobeRenderer {
             }],
         });
 
-        // --- 物体 uniform：所有瓦片共享一份 ---
+        // --- 物体 uniform：按瓦片分槽 ---
         //
-        // 地球本体是一个刚体，R·A 与 R·(O−C) 对每个瓦片都相同。
-        // 把 uniform 提到渲染器级别后，group 1 在整个 render pass 里
-        // 只需 set 一次；瓦片数从 1 涨到几百也不会多出绑定组。
-        let object_data = ObjectUniform {
-            linear: [
-                [1.0, 0.0, 0.0, 0.0],
-                [0.0, 1.0, 0.0, 0.0],
-                [0.0, 0.0, 1.0, 0.0],
-                [0.0, 0.0, 0.0, 1.0],
-            ],
-            translation: [0.0, 0.0, 0.0, 0.0],
-            base_color: [1.0, 1.0, 1.0, 1.0],
-        };
-        let object_uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("object uniform"),
-            contents: bytemuck::bytes_of(&object_data),
+        // 地球瓦片的变换相同，但 3D Tiles 的每个 tile 自带 transform，
+        // 所以从一开始就用「一瓦片一槽 + 动态偏移」的结构：绘制时
+        // `set_bind_group(1, ..., &[offset])`，无需在 pass 里写缓冲。
+        let object_uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("object uniform slots"),
+            size: BINDING_ALIGNMENT * INITIAL_OBJECT_SLOTS as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
         });
-        let object_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("object bind group"),
-            layout: &object_bgl,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: object_uniform.as_entire_binding(),
-            }],
-        });
+        let object_bind_group = make_object_bind_group(device, &object_bgl, &object_uniform);
 
         // 同一份着色器、同一组绑定，只把顶点布局换成 36 字节（含 water 通道）。
         // 单独建一条管线而不是用可选的着色器变体，是为了让
@@ -644,15 +731,77 @@ impl GlobeRenderer {
             })
         };
 
+        // 3D Tiles 模型管线：同样的 32 字节顶点，但片元入口换成 `fs_model`
+        // （不采样地球影像图集）。绑定组布局保持一致，绘制时只需换管线。
+        let model_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("model pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: earth_formats::Vertex::STRIDE,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &[
+                        wgpu::VertexAttribute {
+                            offset: 0,
+                            shader_location: 0,
+                            format: wgpu::VertexFormat::Float32x3,
+                        },
+                        wgpu::VertexAttribute {
+                            offset: 12,
+                            shader_location: 1,
+                            format: wgpu::VertexFormat::Float32x3,
+                        },
+                        wgpu::VertexAttribute {
+                            offset: 24,
+                            shader_location: 2,
+                            format: wgpu::VertexFormat::Float32x2,
+                        },
+                    ],
+                })],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_model"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: COLOR_FORMAT,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Greater),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
         let pick = PickPass::new(ctx, &camera_bgl, &object_bgl)?;
 
         let mut renderer = Self {
             pipeline,
             water_pipeline,
+            model_pipeline,
             camera_uniform,
             camera_bind_group,
             object_uniform,
             object_bind_group,
+            object_bgl,
+            object_slots: INITIAL_OBJECT_SLOTS,
             tiles: Vec::new(),
             total_indices: 0,
             depth_view: None,
@@ -724,6 +873,8 @@ impl GlobeRenderer {
                 vertex_buffer,
                 index_buffer,
                 index_count,
+                object_offset: 0,
+                is_model: false,
                 water: false,
             });
         }
@@ -768,6 +919,8 @@ impl GlobeRenderer {
                 vertex_buffer,
                 index_buffer,
                 index_count,
+                object_offset: 0,
+                is_model: false,
                 water: true,
             });
         }
@@ -783,21 +936,161 @@ impl GlobeRenderer {
         total_indices: u64,
         color: [f32; 4],
     ) {
-        let object_data = ObjectUniform {
-            linear: [
-                [1.0, 0.0, 0.0, 0.0],
-                [0.0, 1.0, 0.0, 0.0],
-                [0.0, 0.0, 1.0, 0.0],
-                [0.0, 0.0, 0.0, 1.0],
-            ],
-            translation: [0.0, 0.0, 0.0, 0.0],
-            base_color: color,
-        };
+        // 地球瓦片共享同一变换：只写第 0 个槽，所有瓦片都用偏移 0。
+        let object_data = ObjectUniform::identity(color);
+        self.ensure_object_slots(ctx, 1);
         ctx.queue()
             .write_buffer(&self.object_uniform, 0, bytemuck::bytes_of(&object_data));
 
         self.tiles = tiles;
         self.total_indices = total_indices;
+    }
+
+    /// 上传一批**各自带变换**的模型几何（3D Tiles tile 内容）。
+    ///
+    /// 与 [`Self::upload_tiles`] 的区别：每个 `ModelDraw` 有自己的
+    /// `transform`（列主序 4×4，局部 → ECEF），会写进**独立的物体 uniform
+    /// 槽位**并在绘制时用动态偏移切换。地球瓦片全部用槽 0，两者可以混画。
+    ///
+    /// # 为什么用 f64 → f32 的相机相对链
+    ///
+    /// `transform` 的平移分量在 ECEF 下是 6.4e6 量级，直接转 f32 就丢精度。
+    /// 这里先在 f64 里算 `R·(O − C)`（原点取 transform 的平移列，C 是相机眼点），
+    /// 再降 f32 上传——与地球本体走同一条相机相对渲染链路，模型与地表
+    /// 才能严丝合缝地贴合。
+    pub fn upload_models(
+        &mut self,
+        ctx: &RenderContext,
+        models: &[ModelDraw<'_>],
+        color: [f32; 4],
+    ) -> Result<(), RenderError> {
+        self.upload_models_with_globe(ctx, models, &[], color)
+    }
+
+    /// 上传模型，同时保留一批地球瓦片（地表 + 3D Tiles 共存）。
+    ///
+    /// `globe` 里每段几何都用 `RelativeTransform::IDENTITY` 之外的「地球本体」
+    /// 变换：它们共用物体槽 0，与 [`Self::upload_tiles`] 完全一致。
+    /// 顺序上先放地球、再放模型，这样模型总是覆盖在地表之上绘制，
+    /// 深度测试（Reverse-Z + Greater）负责正确遮挡。
+    pub fn upload_models_with_globe(
+        &mut self,
+        ctx: &RenderContext,
+        models: &[ModelDraw<'_>],
+        globe: &[&Mesh],
+        color: [f32; 4],
+    ) -> Result<(), RenderError> {
+        for (i, m) in globe.iter().enumerate() {
+            m.validate()
+                .map_err(|e| RenderError::Upload(format!("地球瓦片[{i}] 网格非法：{e}")))?;
+        }
+        for (i, m) in models.iter().enumerate() {
+            m.mesh
+                .validate()
+                .map_err(|e| RenderError::Upload(format!("模型[{i}] 网格非法：{e}")))?;
+        }
+        let device = ctx.device();
+        let mut tiles = Vec::with_capacity(models.len() + globe.len());
+        let mut total_indices = 0u64;
+        // 先放地球瓦片（共用槽 0）。
+        for g in globe {
+            let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("globe vertices"),
+                contents: g.vertex_bytes(),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+            let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("globe indices"),
+                contents: g.index_bytes(),
+                usage: wgpu::BufferUsages::INDEX,
+            });
+            let index_count = g.indices.len() as u32;
+            total_indices += u64::from(index_count);
+            tiles.push(GpuMesh {
+                vertex_buffer,
+                index_buffer,
+                index_count,
+                object_offset: 0,
+                is_model: false,
+                water: false,
+            });
+        }
+        for m in models {
+            let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("model vertices"),
+                contents: m.mesh.vertex_bytes(),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+            let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("model indices"),
+                contents: m.mesh.index_bytes(),
+                usage: wgpu::BufferUsages::INDEX,
+            });
+            let index_count = m.mesh.indices.len() as u32;
+            total_indices += u64::from(index_count);
+            tiles.push(GpuMesh {
+                vertex_buffer,
+                index_buffer,
+                index_count,
+                object_offset: 0, // 下面统一按下标分配
+                is_model: true,
+                water: false,
+            });
+        }
+
+        // 每个模型一个槽位：**槽 0 留给地球本体**（`set_object` 会写它），
+        // 模型从槽 1 开始。若模型也用槽 0，随后的 `set_object` 会把
+        // 第一个模型的变换覆盖成地球的——画面不报错，只是模型位置错。
+        // 这个偏移量是全文件唯一的「谁用哪个槽」的约定，必须显式写死。
+        let slot_base = 1usize;
+        let needed_slots = models.len() + slot_base;
+        self.ensure_object_slots(ctx, needed_slots);
+        let mut data = vec![0u8; (BINDING_ALIGNMENT as usize) * needed_slots];
+        // 槽 0 = 地球本体（单位变换）。留空会让地球瓦片读到全 0 的矩阵，
+        // 顶点被塌到原点，表现为「地表消失但模型正常」。
+        let globe_u = ObjectUniform::identity(color);
+        let globe_bytes = bytemuck::bytes_of(&globe_u);
+        data[..globe_bytes.len()].copy_from_slice(globe_bytes);
+        for (i, m) in models.iter().enumerate() {
+            let slot = slot_base + i;
+            let idx = globe.len() + i;
+            tiles[idx].object_offset = (slot as u32) * BINDING_ALIGNMENT as u32;
+            let u = ObjectUniform::with_asset(m.transform, &m.relative, color);
+            let bytes = bytemuck::bytes_of(&u);
+            let at = slot * BINDING_ALIGNMENT as usize;
+            data[at..at + bytes.len()].copy_from_slice(bytes);
+        }
+        let _ = &data;
+        ctx.queue().write_buffer(&self.object_uniform, 0, &data);
+
+        self.tiles = tiles;
+        self.total_indices = total_indices;
+        Ok(())
+    }
+
+    /// 保证物体 uniform 至少有 `needed` 个槽位，不够就翻倍扩容。
+    ///
+    /// 扩容会重建缓冲与绑定组；已有的槽位内容会丢失，所以调用方在
+    /// 扩容后必须重新写入要用的槽（本项目每次上传都是整体替换，天然满足）。
+    fn ensure_object_slots(&mut self, ctx: &RenderContext, needed: usize) {
+        if needed <= self.object_slots {
+            return;
+        }
+        let mut slots = self.object_slots;
+        while slots < needed {
+            slots *= 2;
+        }
+        let device = ctx.device();
+        let object_uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("object uniform slots (grown)"),
+            size: BINDING_ALIGNMENT * slots as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        // 绑定组布局没变，但缓冲换了，必须重建绑定组。
+        self.object_bind_group = make_object_bind_group(device, &self.object_bgl, &object_uniform);
+        self.object_uniform = object_uniform;
+        self.object_slots = slots;
     }
 
     /// 当前瓦片（几何段）数量，也就是一帧里的 draw call 数。
@@ -895,7 +1188,7 @@ impl GlobeRenderer {
             ],
             base_color: color,
         };
-        // 所有瓦片共享这一份 uniform，写一次即可。
+        // 地球瓦片共享第 0 个槽。
         ctx.queue()
             .write_buffer(&self.object_uniform, 0, bytemuck::bytes_of(&data));
     }
@@ -1053,22 +1346,41 @@ impl GlobeRenderer {
 
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &self.camera_bind_group, &[]);
-            pass.set_bind_group(1, &self.object_bind_group, &[]);
+            // 动态偏移：地球瓦片全部用槽 0（每瓦片偏移在下面的循环里设）。
+            pass.set_bind_group(
+                1,
+                &self.object_bind_group,
+                &[self.tiles.first().map_or(0, |t| t.object_offset)],
+            );
             pass.set_bind_group(2, &self.imagery_bind_group, &[]);
             // 分块 LOD：每段几何一次 draw call。三组绑定只设一次，
             // 每瓦片仅切换 vertex/index buffer，状态切换成本最低。
             //
             // 带水印的地形瓦片用另一条管线（36 字节顶点）。按需切换而不是
             // 「每瓦片都设一次」：同一批瓦片布局通常一致，连续同类只切一次。
-            let mut pipeline_is_water = false;
+            // 三种管线（模型 / 水印 / 普通）按需切换：
+            // 模型用 `fs_model` 只吃 base_color，不能被地球影像覆盖。
+            let mut current = 0u8; // 0=普通 1=水印 2=模型
+            let mut last_offset = self.tiles.first().map_or(0, |t| t.object_offset);
             for mesh in &self.tiles {
-                if mesh.water != pipeline_is_water {
-                    if mesh.water {
-                        pass.set_pipeline(&self.water_pipeline);
-                    } else {
-                        pass.set_pipeline(&self.pipeline);
+                let want = if mesh.is_model {
+                    2
+                } else if mesh.water {
+                    1
+                } else {
+                    0
+                };
+                if want != current {
+                    match want {
+                        2 => pass.set_pipeline(&self.model_pipeline),
+                        1 => pass.set_pipeline(&self.water_pipeline),
+                        _ => pass.set_pipeline(&self.pipeline),
                     }
-                    pipeline_is_water = mesh.water;
+                    current = want;
+                }
+                if mesh.object_offset != last_offset {
+                    pass.set_bind_group(1, &self.object_bind_group, &[mesh.object_offset]);
+                    last_offset = mesh.object_offset;
                 }
                 pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
                 pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
@@ -1173,8 +1485,14 @@ impl GlobeRenderer {
 
             pass.set_pipeline(&pick.pipeline);
             pass.set_bind_group(0, &pick.camera_bind_group, &[]);
-            pass.set_bind_group(1, object_bg, &[]);
+            // 物体 uniform 现在是动态偏移：每瓦片按自己的槽位绑定，
+            // 否则拾取 pass 会读到最后一个瓦片的变换（静默画面错位）。
+            let mut last_obj = u32::MAX;
             for (i, mesh) in tiles.iter().enumerate() {
+                if mesh.object_offset != last_obj {
+                    pass.set_bind_group(1, object_bg, &[mesh.object_offset]);
+                    last_obj = mesh.object_offset;
+                }
                 let offset = (i as u32).saturating_mul(pick.stride);
                 pass.set_bind_group(2, &pick.id_bind_group, &[offset]);
                 pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
@@ -1258,6 +1576,27 @@ impl GlobeRenderer {
 }
 
 /// 创建一张可作为采样源 + 拷贝目标的 sRGB 纹理。
+/// 创建 object 动态偏移绑定组。
+fn make_object_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    buffer: &wgpu::Buffer,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("object bind group (dynamic)"),
+        layout,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer,
+                offset: 0,
+                // 单槽大小；实际读取范围由动态偏移决定。
+                size: std::num::NonZeroU64::new(OBJECT_UNIFORM_BYTES),
+            }),
+        }],
+    })
+}
+
 fn create_imagery_texture(
     ctx: &RenderContext,
     width: u32,

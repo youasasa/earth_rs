@@ -128,7 +128,7 @@ fn print_usage() {
     println!("  EARTH_TERRAIN=1    启用单张全局程序化高程图（分块 LOD 下生效）");
     println!("  EARTH_TERRAIN_PROVIDER=1  启用逐瓦片 TerrainProvider（裙边/上采样/水印）");
     println!("  EARTH_NO_WATER=1   关闭 provider 的 waterMask（水面着色 A/B 用）");
-    println!("  EARTH_TILES3D=1    预留：3D Tiles 内容渲染（当前仅 tiles3d 子命令做遍历）");
+    println!("  EARTH_TILES3D=1    渲染 3D Tiles 演示内容（b3dm，北京上空一个立方体）");
     println!("  EARTH_ZOOM=0.3     出图前按倍率拉近视角（<1 拉近，用于近景检查）");
     println!();
     println!("可选：python tools/fetch_imagery.py 从在线 GIS 获取真实卫星影像，");
@@ -249,7 +249,109 @@ fn build_engine(
     if let Some(s) = source {
         engine = engine.with_tile_source(s.clone());
     }
+    if std::env::var_os("EARTH_TILES3D").is_some() {
+        attach_demo_tiles3d(&mut engine)?;
+    }
     Ok(engine)
+}
+
+/// 给引擎挂一个内置的 3D Tiles 演示：北京上空的一栋「楼」，由 b3dm 提供。
+///
+/// 与 `tiles3d` 子命令的区别：那个子命令只跑**遍历**并打印统计；
+/// 这里把 b3dm 真正解成几何并渲染出来，用来验证「选中的 tile 真的画了」。
+fn attach_demo_tiles3d(engine: &mut Engine) -> Result<(), Box<dyn std::error::Error>> {
+    let e = Ellipsoid::WGS84;
+    // 北京上空 500 km 处放一个 3000 km 的立方体：
+    // 20000 km 的全球视图下约 100 px，足够一眼看见。
+    let center = e.to_cartesian(Cartographic::from_degrees(116.4, 39.9, 5.0e5)?);
+    let size = 3.0e6_f32;
+    let h = size * 0.5;
+    // 每个面给 (法线, 世界轴 u, 世界轴 v)，且 **u × v == 法线**。
+    // 绕序必须满足这一点，否则面法线朝内：glTF 没有 NORMAL 时由几何算
+    // 法线，内法线会让整个立方体在光照下变成纯黑球（不报错，
+    // 只有像素测试或肉眼能发现）。
+    let faces = [
+        ([1.0f32, 0.0, 0.0], [0.0f32, 1.0, 0.0], [0.0f32, 0.0, -1.0]),
+        ([-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
+        ([0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0]),
+        ([0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+        ([0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+        ([0.0, 0.0, -1.0], [1.0, 0.0, 0.0], [0.0, -1.0, 0.0]),
+    ];
+    let mut pos: Vec<f32> = Vec::new();
+    let mut idx: Vec<u16> = Vec::new();
+    for (n, u, v) in faces {
+        let base = (pos.len() / 3) as u16;
+        for (su, sv) in [(-1.0f32, -1.0f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+            pos.push((n[0] + u[0] * su + v[0] * sv) * h);
+            pos.push((n[1] + u[1] * su + v[1] * sv) * h);
+            pos.push((n[2] + u[2] * su + v[2] * sv) * h);
+        }
+        idx.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+    let mut bin = Vec::new();
+    for c in &pos {
+        bin.extend_from_slice(&c.to_le_bytes());
+    }
+    let idx_off = bin.len();
+    for i in &idx {
+        bin.extend_from_slice(&i.to_le_bytes());
+    }
+    let nv = pos.len() / 3;
+    let json = format!(
+        r#"{{"asset":{{"version":"2.0","generator":"earth_rs demo"}},"scenes":[{{"nodes":[0]}}],"scene":0,
+        "nodes":[{{"mesh":0}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}},"indices":1}}]}}],
+        "accessors":[{{"bufferView":0,"componentType":5126,"count":{nv},"type":"VEC3"}},
+                     {{"bufferView":1,"componentType":5123,"count":{ni},"type":"SCALAR"}}],
+        "bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":{pl}}},
+                       {{"buffer":0,"byteOffset":{idx_off},"byteLength":{il}}}],
+        "buffers":[{{"byteLength":{total}}}]}}"#,
+        ni = idx.len(),
+        pl = pos.len() * 4,
+        il = idx.len() * 2,
+        total = bin.len()
+    );
+    let mut jb = json.into_bytes();
+    while jb.len() % 4 != 0 {
+        jb.push(b' ');
+    }
+    while bin.len() % 4 != 0 {
+        bin.push(0);
+    }
+    let glb_len = 12 + 8 + jb.len() + 8 + bin.len();
+    let mut glb = Vec::new();
+    glb.extend_from_slice(&earth_formats::glb::GLB_MAGIC.to_le_bytes());
+    glb.extend_from_slice(&2u32.to_le_bytes());
+    glb.extend_from_slice(&(glb_len as u32).to_le_bytes());
+    glb.extend_from_slice(&(jb.len() as u32).to_le_bytes());
+    glb.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+    glb.extend_from_slice(&jb);
+    glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+    glb.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+    glb.extend_from_slice(&bin);
+    let b3dm = earth_formats::b3dm::build_b3dm(&glb, 1, &["demo-building".to_string()]);
+
+    let text = format!(
+        r#"{{"asset":{{"version":"1.0","generator":"earth_rs demo"}},"geometricError":5000000,
+          "root":{{"boundingVolume":{{"sphere":[{x},{y},{z},{r}]}},
+                   "geometricError":5000000,
+                   "transform":[1,0,0,0, 0,1,0,0, 0,0,1,0, {x},{y},{z},1],
+                   "content":{{"uri":"building.b3dm"}}}}}}"#,
+        x = center.x,
+        y = center.y,
+        z = center.z,
+        r = f64::from(size)
+    );
+    let tileset = Arc::new(earth_formats::tiles3d_json::parse_tileset_json(&text)?);
+    let mut src = earth_engine::tiles3d_content::MemoryContentSource::new();
+    src.insert("building.b3dm", b3dm);
+    println!(
+        "  3D Tiles：{} 个节点，内嵌 b3dm 立方体（{} km）",
+        tileset.tileset.tiles.len(),
+        size / 1e3
+    );
+    engine.attach_tiles3d(tileset, Arc::new(src));
+    Ok(())
 }
 
 /// 按当前帧的可见瓦片批量预取缺失的 Mercator 瓦片。
@@ -631,6 +733,18 @@ fn render_to_file(
         println!(
             "  在线瓦片：已装配 {} 个可见瓦片（渐次加载完成）",
             engine.delivered_tile_count()
+        );
+    }
+    // 3D Tiles 的内容在第一帧才解析（遍历发现未加载 → 请求 → 解出），
+    // 第二帧才会进入 selected。这里多推进几帧，与 Cesium
+    // `requestTileGeometry` 的跨帧时序一致。
+    if engine.tiles3d_active() {
+        for _ in 0..3 {
+            engine.update(width, height)?;
+        }
+        println!(
+            "  3D Tiles：已解析 {} 个内容",
+            engine.tiles3d_loaded_count()
         );
     }
     let frame = engine.update(width, height)?;

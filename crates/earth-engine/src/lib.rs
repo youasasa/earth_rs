@@ -76,6 +76,7 @@ pub mod orbit;
 pub mod session;
 pub mod terrain;
 pub mod tiles;
+pub mod tiles3d_content;
 
 pub use config::{EngineConfig, TileLodConfig};
 pub use engine::Engine;

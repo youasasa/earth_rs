@@ -27,7 +27,7 @@ use earth_math::camera::Camera;
 use earth_math::ellipsoid::{Cartographic, Ellipsoid};
 use earth_math::relative::RelativeTransform;
 use earth_renderer::globe::OffscreenTarget;
-use earth_renderer::{CapabilityTier, GlobeRenderer, RenderContext};
+use earth_renderer::{CapabilityTier, GlobeRenderer, ModelDraw, RenderContext};
 use glam::{DMat4, DVec3};
 
 const W: u32 = 320;
@@ -552,4 +552,253 @@ fn 拾取id数量不匹配被拒绝且超过初始容量可扩容() {
         (1..=many.len() as u32).contains(&id),
         "扩容后 ID 非法：{id}"
     );
+}
+
+/// 构造一个边长为 `size` 米、围绕原点的单位立方体（12 个三角形）。
+fn unit_box(size: f64) -> Mesh {
+    let h = size * 0.5;
+    let faces = [
+        ([-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
+        ([1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),
+        ([0.0, -1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]),
+        ([0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+        ([0.0, 0.0, -1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+        ([0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]),
+    ];
+    let mut vertices = Vec::new();
+    let mut indices = Vec::new();
+    for (n, u, v) in faces {
+        let base = vertices.len() as u32;
+        for (su, sv) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+            let p = [
+                ((n[0] + u[0] * su + v[0] * sv) * h) as f32,
+                ((n[1] + u[1] * su + v[1] * sv) * h) as f32,
+                ((n[2] + u[2] * su + v[2] * sv) * h) as f32,
+            ];
+            let nf = [n[0] as f32, n[1] as f32, n[2] as f32];
+            let uv = [((su + 1.0) * 0.5) as f32, ((sv + 1.0) * 0.5) as f32];
+            vertices.push(earth_formats::Vertex::new(p, nf, uv));
+        }
+        // 两个三角形。-Z 面绕序相反，所以统一用双面剔除关掉（管线本来就是 cull None）。
+        indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+    Mesh { vertices, indices }
+}
+
+/// 平移矩阵（列主序）→ `DMat4`。
+fn translation_dmat(t: DVec3) -> DMat4 {
+    DMat4::from_translation(t)
+}
+
+/// 平移矩阵（列主序）。
+fn translation_matrix(t: DVec3) -> [f64; 16] {
+    let mut m = [0.0; 16];
+    m[0] = 1.0;
+    m[5] = 1.0;
+    m[10] = 1.0;
+    m[15] = 1.0;
+    m[12] = t.x;
+    m[13] = t.y;
+    m[14] = t.z;
+    m
+}
+
+#[test]
+fn 模型瓦片各自带变换绘制到正确位置() {
+    let Some(ctx) = try_ctx() else {
+        println!("跳过：无可用 GPU");
+        return;
+    };
+    let mut r = GlobeRenderer::new(&ctx, W, H).expect("渲染器应可创建");
+    // 用贴近地表的相机：20000 km 高空下 400 km 的偏移只有 0.011 NDC，
+    // 两个盒子会在屏幕上重合，测不出「各自位置」。
+    let cam = Camera::look_at(
+        Ellipsoid::WGS84.to_cartesian(Cartographic::from_degrees(116.39, 39.91, 1.2e6).unwrap()),
+        Ellipsoid::WGS84.to_cartesian(Cartographic::from_degrees(116.39, 39.91, 0.0).unwrap()),
+        DVec3::Z,
+        60.0_f64.to_radians(),
+        W,
+        H,
+    )
+    .expect("相机应可创建");
+    setup(&r, &ctx, &cam);
+    // 相机正下方（北京上空）的地表点，沿**当地东向**左右各偏 400 km。
+    // 不能用世界 +Y/-Y：那个方向在 40°N 处与地表东向差 40° 的经线切向，
+    // 偏移 400 km 后模型会跑到视线之外（实测只画出 4 个像素）。
+    let e = Ellipsoid::WGS84;
+    let carto = Cartographic::from_degrees(116.39, 39.91, 0.0).unwrap();
+    let center = e.to_cartesian(carto);
+    let west_dir = e.east_north_up_rotation(carto) * DVec3::new(-1.0, 0.0, 0.0);
+    let east_dir = e.east_north_up_rotation(carto) * DVec3::new(1.0, 0.0, 0.0);
+    // 1.2e6 高度、60° 垂直视场下，画面半宽约 700 km；
+    // 偏移 4e5 m 落在 ±0.35 NDC 左右，两块清晰分离。
+    let offset = 4.0e5;
+    let box_mesh = unit_box(2.5e5);
+    let west = center + west_dir * offset;
+    let east = center + east_dir * offset;
+
+    // 只画这两个模型（不画地球），背景应占多数、两块各占一部分。
+    // 每个模型的相对变换必须用它**自己的**原点（transform 的平移列）。
+    let west_rel =
+        RelativeTransform::compute(translation_dmat(west), cam.eye, cam.camera_to_ecef).unwrap();
+    let east_rel =
+        RelativeTransform::compute(translation_dmat(east), cam.eye, cam.camera_to_ecef).unwrap();
+    let models = [
+        ModelDraw {
+            mesh: &box_mesh,
+            transform: translation_matrix(west),
+            relative: west_rel,
+        },
+        ModelDraw {
+            mesh: &box_mesh,
+            transform: translation_matrix(east),
+            relative: east_rel,
+        },
+    ];
+    r.upload_models(&ctx, &models, COLOR).expect("上传应成功");
+    assert_eq!(r.tile_count(), 2);
+
+    let pixels = render_pixels(&ctx, &r, &cam);
+    let covered = non_background(&pixels);
+    assert!(covered > 200, "两个立方体应画出可观像素，实际 {covered}");
+
+    // 左右两半分别统计：两个模型必须**各自**出现在自己的那一侧。
+    // 若动态偏移没生效（都读最后一个槽位），两个盒子会重叠在同一处，
+    // 其中一侧会完全空着——这正是要抓的静默 bug。
+    let (left, right) = half_coverage(&pixels);
+    assert!(left > 50, "左侧应包含西边的立方体，实际 {left}");
+    assert!(right > 50, "右侧应包含东边的立方体，实际 {right}");
+}
+
+#[test]
+fn 单个模型放在视野中心时覆盖画面中心() {
+    let Some(ctx) = try_ctx() else {
+        println!("跳过：无可用 GPU");
+        return;
+    };
+    let mut r = GlobeRenderer::new(&ctx, W, H).expect("渲染器应可创建");
+    let cam = camera_over_earth();
+    setup(&r, &ctx, &cam);
+    let rel = RelativeTransform::compute(DMat4::IDENTITY, cam.eye, cam.camera_to_ecef).unwrap();
+    let e = Ellipsoid::WGS84;
+    let center = e.to_cartesian(Cartographic::from_degrees(116.39, 39.91, 0.0).unwrap());
+    let box_mesh = unit_box(4.0e5);
+    let models = [ModelDraw {
+        mesh: &box_mesh,
+        transform: translation_matrix(center),
+        relative: rel,
+    }];
+    r.upload_models(&ctx, &models, COLOR).expect("上传应成功");
+    let pixels = render_pixels(&ctx, &r, &cam);
+    // 画面中心 (W/2, H/2) 附近必须被模型覆盖。
+    let idx = ((H / 2) * W + W / 2) as usize * 4;
+    let px = &pixels[idx..idx + 4];
+    let bg = [69u8, 48, 39];
+    let d: i32 = (0..3).map(|k| (px[k] as i32 - bg[k] as i32).abs()).sum();
+    assert!(d > 20, "画面中心应被模型覆盖，实际像素 {px:?}");
+}
+
+#[test]
+fn 模型管线不采地球影像且地球共存时都可见() {
+    let Some(ctx) = try_ctx() else {
+        println!("跳过：无可用 GPU");
+        return;
+    };
+    let mut r = GlobeRenderer::new(&ctx, W, H).expect("渲染器应可创建");
+    // 拉近到地表上方 1500 km：20000 km 高空下 300 km 的盒子不到 10 px，
+    // 测不出「模型用自己的底色」。
+    let cam = Camera::look_at(
+        Ellipsoid::WGS84.to_cartesian(Cartographic::from_degrees(116.39, 39.91, 1.5e6).unwrap()),
+        Ellipsoid::WGS84.to_cartesian(Cartographic::from_degrees(116.39, 39.91, 0.0).unwrap()),
+        DVec3::Z,
+        60.0_f64.to_radians(),
+        W,
+        H,
+    )
+    .expect("相机应可创建");
+    setup(&r, &ctx, &cam);
+    let _rel = RelativeTransform::compute(DMat4::IDENTITY, cam.eye, cam.camera_to_ecef).unwrap();
+
+    // 先给地球一张纯绿贴图：若模型误用主管线采样它，模型也会变绿。
+    let mut data = vec![0u8; 4 * 4 * 4];
+    for px in data.as_chunks_mut::<4>().0 {
+        px[0] = 0;
+        px[1] = 255;
+        px[2] = 0;
+        px[3] = 255;
+    }
+    let img = RgbaImage::new(4, 4, data).unwrap();
+    r.set_imagery(&ctx, &img).expect("贴图上传应成功");
+
+    let e = Ellipsoid::WGS84;
+    let carto = Cartographic::from_degrees(116.39, 39.91, 0.0).unwrap();
+    let center = e.to_cartesian(carto);
+    let up = e.surface_normal_at(carto);
+    let box_center = center + up * 3.0e5;
+    let box_mesh = unit_box(6.0e5);
+    let model_rel =
+        RelativeTransform::compute(translation_dmat(box_center), cam.eye, cam.camera_to_ecef)
+            .unwrap();
+
+    // 地球瓦片（一个整球网格）+ 模型共存。
+    let globe = sphere::generate_ellipsoid(
+        &e,
+        earth_formats::sphere::SphereSegments::new(64, 32).unwrap(),
+    )
+    .unwrap();
+    let draws = [ModelDraw {
+        mesh: &box_mesh,
+        transform: translation_matrix(box_center),
+        relative: model_rel,
+    }];
+    r.upload_models_with_globe(&ctx, &draws, &[&globe], COLOR)
+        .expect("上传应成功");
+    assert_eq!(r.tile_count(), 2, "应有 1 段地球 + 1 段模型");
+
+    let pixels = render_pixels(&ctx, &r, &cam);
+    const BG: [i32; 3] = [69, 48, 39];
+    // 统计「像模型底色」和「像绿色贴图」的像素。
+    let mut model_like = 0;
+    let mut green_like = 0;
+    for px in pixels.as_chunks::<4>().0.iter() {
+        let d: i32 = (0..3).map(|k| (px[k] as i32 - BG[k]).abs()).sum();
+        if d <= 18 {
+            continue;
+        }
+        let (b, g, rr) = (px[0] as i32, px[1] as i32, px[2] as i32);
+        if g > rr + 40 && g > b + 40 {
+            green_like += 1;
+        } else if (rr as f64 - b as f64).abs() < 80.0 && g > 100 {
+            model_like += 1;
+        }
+    }
+    assert!(green_like > 200, "地球应显示绿色贴图，实际 {green_like}");
+    assert!(
+        model_like > 100,
+        "模型应显示自己的底色而不是地球贴图，实际 {model_like}"
+    );
+    // 模型像素不应该是绿的：那是「误采样了地球影像」的典型症状。
+    let ratio = model_like as f64 / (model_like + green_like) as f64;
+    assert!(
+        ratio > 0.05,
+        "模型像素占比过低（{ratio:.3}），可能被贴图覆盖"
+    );
+}
+
+/// 左右两半的非背景像素数。
+fn half_coverage(pixels: &[u8]) -> (usize, usize) {
+    const BG: [i32; 3] = [69, 48, 39];
+    let mut left = 0;
+    let mut right = 0;
+    for (i, px) in pixels.as_chunks::<4>().0.iter().enumerate() {
+        let d: i32 = (0..3).map(|k| (px[k] as i32 - BG[k]).abs()).sum();
+        if d > 18 {
+            if (i as u32) % W < W / 2 {
+                left += 1;
+            } else {
+                right += 1;
+            }
+        }
+    }
+    (left, right)
 }

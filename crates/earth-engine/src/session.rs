@@ -19,8 +19,10 @@
 //! 从而得到 `'static` 生命周期，全程无需 unsafe。
 
 use earth_math::ellipsoid::Ellipsoid;
+use earth_math::relative::RelativeTransform;
 use earth_renderer::{GlobeRenderer, OffscreenTarget, RenderContext};
 use earth_streaming::TileId;
+use glam::DMat4;
 
 use crate::terrain::ray_mesh_intersection;
 use crate::{Engine, EngineConfig, EngineError, FrameState, PickResult};
@@ -89,32 +91,21 @@ impl RenderSession {
     ///
     /// 关闭分块 LOD 时什么都不做，`upload` 上传的整球网格保持不变。
     pub fn sync_tiles(&mut self, engine: &Engine, frame: &FrameState) -> Result<(), EngineError> {
-        // 影像同步必须**独立于**几何同步：在线瓦片可能在可见集完全不变
-        // 时到达。若把这段放在 `tile_generation` 判断之后，会出现
-        // 「瓦片数据到了但画面一直不更新」的静默 bug。
-        if self.imagery_generation != engine.atlas_generation() {
-            // 按版本回溯，而不是直接用 `frame.dirty_atlas_regions`：
-            // 连续多帧 update 却不渲染（在线瓦片渐次加载）时，帧快照
-            // 里的「本帧脏区」会丢掉中间帧的内容。`dirty_since` 把
-            // 上次上传之后的所有写入合并成一组矩形，一次传完。
-            match engine.atlas_dirty_since(self.imagery_generation) {
-                Some(regions) => {
-                    // 空列表也要走一次：函数会先检查尺寸，尺寸变了就
-                    // 全量重建（例如从整幅贴图切回图集）。
-                    self.renderer.update_imagery_regions(
-                        &self.ctx,
-                        engine.active_imagery(),
-                        &regions,
-                    )?;
-                }
-                None => {
-                    // 历史被截断 / 未启用图集：安全降级为整张重传。
-                    self.renderer
-                        .update_imagery(&self.ctx, engine.active_imagery())?;
-                }
-            }
-            self.imagery_generation = engine.atlas_generation();
+        // --- 3D Tiles 模型：与地球瓦片同一批 draw，但各占自己的物体槽位 ---
+        //
+        // 走同一套相机 uniform 与深度缓冲：地球用槽 0（单位变换），
+        // 每个模型 tile 用自己的 `transform` 算 `R·A` 与 `R·(O−C)`，
+        // 深度测试（Reverse-Z + Greater）负责正确遮挡。
+        if !frame.visible_models.is_empty() {
+            // 影像同步不能因为走模型分支就跳过：地球瓦片仍在画，
+            // 纹理没上传时 `has_imagery` 为 0，地表会退化成纯色
+            // （本片变黑就是因为漏了这一步）。
+            self.sync_imagery(engine)?;
+            self.upload_models(engine, frame)?;
+            return Ok(());
         }
+
+        self.sync_imagery(engine)?;
 
         if !engine.config().tile_lod.enabled {
             return Ok(());
@@ -153,6 +144,88 @@ impl RenderSession {
             self.renderer
                 .upload_tiles(&self.ctx, &meshes, self.base_color)?;
         }
+        self.tile_generation = engine.tile_generation();
+        Ok(())
+    }
+
+    /// 同步影像纹理（可独立于几何调用）。
+    ///
+    /// **必须独立**：在线瓦片可能在可见集完全不变时到达。若把这段放进
+    /// `tile_generation` 判断之后，会出现「瓦片数据到了但画面一直不更新」
+    /// 的静默 bug。3D Tiles 分支（地球瓦片仍要画）也要调用它，
+    /// 否则地表没有纹理、退化成纯色。
+    fn sync_imagery(&mut self, engine: &Engine) -> Result<(), EngineError> {
+        // 影像同步必须**独立于**几何同步：在线瓦片可能在可见集完全不变
+        // 时到达。若把这段放在 `tile_generation` 判断之后，会出现
+        // 「瓦片数据到了但画面一直不更新」的静默 bug。
+        if self.imagery_generation != engine.atlas_generation() {
+            // 按版本回溯，而不是直接用 `frame.dirty_atlas_regions`：
+            // 连续多帧 update 却不渲染（在线瓦片渐次加载）时，帧快照
+            // 里的「本帧脏区」会丢掉中间帧的内容。`dirty_since` 把
+            // 上次上传之后的所有写入合并成一组矩形，一次传完。
+            match engine.atlas_dirty_since(self.imagery_generation) {
+                Some(regions) => {
+                    // 空列表也要走一次：函数会先检查尺寸，尺寸变了就
+                    // 全量重建（例如从整幅贴图切回图集）。
+                    self.renderer.update_imagery_regions(
+                        &self.ctx,
+                        engine.active_imagery(),
+                        &regions,
+                    )?;
+                }
+                None => {
+                    // 历史被截断 / 未启用图集：安全降级为整张重传。
+                    self.renderer
+                        .update_imagery(&self.ctx, engine.active_imagery())?;
+                }
+            }
+            self.imagery_generation = engine.atlas_generation();
+        }
+
+        Ok(())
+    }
+
+    /// 上传本帧的 3D Tiles 模型。
+    ///
+    /// 关键点：每个模型的相机相对变换用它**自己的**原点（tile transform 的
+    /// 平移列）去算 `R·(O−C)`，而不是地球中心。用地球中心会得到百万米级
+    /// 平移，降 f32 后模型整体偏移数米到数百米——与地表对不上，且不报错。
+    fn upload_models(&mut self, engine: &Engine, frame: &FrameState) -> Result<(), EngineError> {
+        let camera = &frame.camera;
+        let mut draws: Vec<earth_renderer::ModelDraw<'_>> = Vec::new();
+        let mut meshes = Vec::new();
+        // 先把 mesh 全部收集出来：`ModelDraw` 借用它，必须先有稳定的存储。
+        for (_, model) in &frame.visible_models {
+            for prim in &model.primitives {
+                meshes.push(&prim.mesh);
+            }
+        }
+        let mut cursor = 0usize;
+        for (_, model) in &frame.visible_models {
+            for prim in &model.primitives {
+                let local_to_ecef = DMat4::from_cols_array(&prim.local_to_ecef);
+                let relative =
+                    RelativeTransform::compute(local_to_ecef, camera.eye, camera.camera_to_ecef)?;
+                draws.push(earth_renderer::ModelDraw {
+                    mesh: meshes[cursor],
+                    transform: prim.local_to_ecef,
+                    relative,
+                });
+                cursor += 1;
+            }
+        }
+        if draws.is_empty() {
+            return Ok(());
+        }
+        // 地球瓦片与模型共存：同一批 draw，地球用槽 0，模型用槽 1..N。
+        // 两者共用相机 uniform 与深度缓冲，深度测试负责正确遮挡。
+        let globe_meshes = engine.tile_meshes().ordered(&frame.visible_tiles);
+        self.renderer.upload_models_with_globe(
+            &self.ctx,
+            &draws,
+            &globe_meshes,
+            self.base_color,
+        )?;
         self.tile_generation = engine.tile_generation();
         Ok(())
     }
@@ -329,6 +402,8 @@ impl RenderSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use glam::DVec3;
+    use std::sync::Arc;
 
     /// 无 GPU 的环境（CI）返回 None，测试跳过而不是失败。
     fn try_session() -> Option<RenderSession> {
@@ -515,6 +590,167 @@ mod tests {
             }
         }
         assert!(non_bg > 1000, "拾取后主画面异常，实际 {non_bg}");
+    }
+
+    /// 在指定 ECEF 位置生成一个立方体 b3dm 的 tileset 与内容源。
+    fn make_tiles3d_world(
+        center: DVec3,
+        size: f64,
+    ) -> (
+        Arc<earth_formats::tiles3d_json::TilesetJson>,
+        Arc<dyn crate::tiles3d_content::Tiles3dContentSource>,
+    ) {
+        let mut glb_bin: Vec<f32> = Vec::new();
+        let mut idx: Vec<u16> = Vec::new();
+        let h = (size * 0.5) as f32;
+        let faces = [
+            ([1.0f32, 0.0, 0.0], [0.0f32, 1.0, 0.0], [0.0f32, 0.0, 1.0]),
+            ([-1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),
+            ([0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]),
+            ([0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+            ([0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+            ([0.0, 0.0, -1.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]),
+        ];
+        for (n, u, v) in faces {
+            let base = (glb_bin.len() / 3) as u16;
+            for (su, sv) in [(-1.0f32, -1.0f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+                glb_bin.push((n[0] + u[0] * su + v[0] * sv) * h);
+                glb_bin.push((n[1] + u[1] * su + v[1] * sv) * h);
+                glb_bin.push((n[2] + u[2] * su + v[2] * sv) * h);
+            }
+            idx.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        }
+        let mut bin = Vec::new();
+        for c in &glb_bin {
+            bin.extend_from_slice(&c.to_le_bytes());
+        }
+        let idx_off = bin.len();
+        for i in &idx {
+            bin.extend_from_slice(&i.to_le_bytes());
+        }
+        let nv = glb_bin.len() / 3;
+        let json = format!(
+            r#"{{"asset":{{"version":"2.0"}},"scenes":[{{"nodes":[0]}}],"scene":0,
+            "nodes":[{{"mesh":0}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}},"indices":1}}]}}],
+            "accessors":[{{"bufferView":0,"componentType":5126,"count":{nv},"type":"VEC3"}},
+                         {{"bufferView":1,"componentType":5123,"count":{ni},"type":"SCALAR"}}],
+            "bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":{pl}}},
+                           {{"buffer":0,"byteOffset":{idx_off},"byteLength":{il}}}],
+            "buffers":[{{"byteLength":{total}}}]}}"#,
+            ni = idx.len(),
+            pl = glb_bin.len() * 4,
+            il = idx.len() * 2,
+            total = bin.len()
+        );
+        let mut jb = json.into_bytes();
+        while jb.len() % 4 != 0 {
+            jb.push(b' ');
+        }
+        while bin.len() % 4 != 0 {
+            bin.push(0);
+        }
+        let glb_len = 12 + 8 + jb.len() + 8 + bin.len();
+        let mut glb = Vec::new();
+        glb.extend_from_slice(&earth_formats::glb::GLB_MAGIC.to_le_bytes());
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(glb_len as u32).to_le_bytes());
+        glb.extend_from_slice(&(jb.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+        glb.extend_from_slice(&jb);
+        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+        glb.extend_from_slice(&bin);
+        let b3dm = earth_formats::b3dm::build_b3dm(&glb, 1, &[]);
+
+        let text = format!(
+            r#"{{"asset":{{"version":"1.0"}},"geometricError":5000000,
+              "root":{{"boundingVolume":{{"sphere":[{x},{y},{z},{r}]}},
+                       "geometricError":5000000,
+                       "transform":[1,0,0,0, 0,1,0,0, 0,0,1,0, {x},{y},{z},1],
+                       "content":{{"uri":"root.b3dm"}}}}}}"#,
+            x = center.x,
+            y = center.y,
+            z = center.z,
+            r = size
+        );
+        let tileset = Arc::new(
+            earth_formats::tiles3d_json::parse_tileset_json(&text).expect("tileset 应可解析"),
+        );
+        let mut src = crate::tiles3d_content::MemoryContentSource::new();
+        src.insert("root.b3dm", b3dm);
+        (tileset, Arc::new(src))
+    }
+
+    #[test]
+    fn 三维瓦片模型被遍历选中并真的画出像素() {
+        let Some(mut session) = try_session() else {
+            println!("跳过：无可用 GPU");
+            return;
+        };
+        let mut engine = Engine::new(EngineConfig::desktop()).unwrap();
+        // 把模型放在相机正下方（北京地表上方 100 km），保证在视野中心。
+        let e = earth_math::ellipsoid::Ellipsoid::WGS84;
+        let center = e.to_cartesian(
+            earth_math::ellipsoid::Cartographic::from_degrees(116.39, 39.91, 1.0e5).unwrap(),
+        );
+        let (tileset, src) = make_tiles3d_world(center, 2.0e6);
+        engine.attach_tiles3d(tileset, src);
+        assert!(engine.tiles3d_active());
+        session.upload(&engine).unwrap();
+
+        // 第一帧：遍历发现内容未加载 → 进 requested 并解析；
+        // 第二帧：内容已就绪 → 进入 selected。
+        // 这是 3D Tiles 的固有跨帧时序（与 Cesium 的 requestTileGeometry
+        // 一致），不是实现缺陷。
+        let first = engine.update(320, 240).unwrap();
+        assert!(first.tiles3d.visited > 0, "应访问到根节点");
+        assert_eq!(first.tiles3d.parsed, 1, "第一帧应解析 1 个内容");
+        let frame = engine.update(320, 240).unwrap();
+        assert_eq!(
+            frame.visible_models.len(),
+            1,
+            "内容就绪后应选中 1 个模型，实际 {:?}",
+            frame.tiles3d
+        );
+        assert!(frame.tiles3d.triangles >= 12);
+        assert!(frame.summary().contains("3D Tiles"));
+
+        let pixels = session.render_offscreen(&engine, &frame).unwrap();
+        // 判据用**覆盖面积**而不是「中心像素」：相机是斜视的
+        // （OrbitCamera 默认俯仰 60°），2000 km 的立方体在画面里会偏上，
+        // 中心像素落空是正常的；真正要验证的是「遍历选中的模型真的被画了」。
+        const BG: [i32; 3] = [69, 48, 39];
+        let hits = pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| (0..3).map(|k| (px[k] as i32 - BG[k]).abs()).sum::<i32>() > 18)
+            .count();
+        assert!(
+            hits > 300,
+            "3D Tiles 模型应画出可观像素，实际 {hits} / {}",
+            pixels.len() / 4
+        );
+    }
+
+    #[test]
+    fn 三维瓦片无内容时帧仍然正常() {
+        let mut engine = Engine::new(EngineConfig::desktop()).unwrap();
+        let e = earth_math::ellipsoid::Ellipsoid::WGS84;
+        let center = e.to_cartesian(
+            earth_math::ellipsoid::Cartographic::from_degrees(116.39, 39.91, 1.0e5).unwrap(),
+        );
+        let (tileset, _) = make_tiles3d_world(center, 5.0e4);
+        // 空内容源：tile 有 uri 但取不到字节
+        engine.attach_tiles3d(
+            tileset,
+            Arc::new(crate::tiles3d_content::MemoryContentSource::new()),
+        );
+        let frame = engine.update(320, 240).unwrap();
+        assert!(frame.visible_models.is_empty(), "内容未到时不应有模型");
+        assert_eq!(frame.tiles3d.pending, 1, "应报告 1 个待加载");
+        engine.detach_tiles3d();
+        assert!(!engine.tiles3d_active());
     }
 
     #[test]

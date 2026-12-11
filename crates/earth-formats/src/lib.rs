@@ -26,10 +26,14 @@
 //! | [`terrain`] | 地形高程数据层：全局量化高程图 + 逐瓦片 `HeightmapTerrainData` |
 //! | [`heightmap_terrain`] | 逐瓦片高程数据：`childTileMask`、水印、上采样（Cesium `HeightmapTerrainData`） |
 //! | [`tiles3d_json`] | `tileset.json` 解析：包围体 / 变换 / 细化方式 → 遍历层的 `Tileset3D` |
+//! | [`glb`] | glTF 2.0 / GLB 几何解析：容器、accessor、节点树、法线补算 |
+//! | [`b3dm`] | Batched 3D Model：头部、feature/batch table、内嵌 GLB |
 //!
 //! 后续会加：`glb`（glTF 2.0）、`b3dm` / `pnts` / `i3dm`、`quantized_mesh`。
 
 pub mod atlas;
+pub mod b3dm;
+pub mod glb;
 pub mod heightmap_terrain;
 pub mod imagery;
 pub mod sphere;
@@ -215,7 +219,7 @@ impl TerrainMesh {
 ///
 /// 索引用 `u32`：地球网格细分到一定程度后顶点数会超过 65535，
 /// 用 `u16` 会静默截断。多占一倍带宽换正确性，值得。
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Mesh {
     /// 顶点数组。
     pub vertices: Vec<Vertex>,

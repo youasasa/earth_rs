@@ -1022,7 +1022,7 @@ pub fn select_tiles_3d(
         children_sorted.sort_by(|&a, &b| distances[b as usize].total_cmp(&distances[a as usize]));
 
         if can_traverse {
-            let check_refines = tile.refine == Refine::Replace && tile.content_bytes > 0;
+            let check_refines = tile.refine == Refine::Replace && tile_has_content(tile);
             for &c in &children_sorted {
                 if visible[c as usize] {
                     stack.push_back((c, true));
@@ -1048,7 +1048,7 @@ pub fn select_tiles_3d(
             // skip traversal 不要求所有子节点加载完。
             any_children_visible && parent_refines
         } else {
-            let check_refines = tile.refine == Refine::Replace && tile.content_bytes > 0;
+            let check_refines = tile.refine == Refine::Replace && tile_has_content(tile);
             (!check_refines || all_visible_children_ready) && any_children_visible && parent_refines
         };
         let stopped_refining = !refines && parent_refines;
@@ -1235,6 +1235,20 @@ fn push_unique(v: &mut Vec<u32>, id: u32) {
     }
 }
 
+/// tile 是否声明了内容。
+///
+/// **不能只看 `content_bytes > 0`**：3D Tiles 的 `content.byteLength`
+/// 在 1.0 里不是必需字段，解析器拿不到大小时只能填 0。若用它判断
+/// 「有没有内容」，带内容但没写 byteLength 的 tile 会被当成空 tile，
+/// `REPLACE` 细化就永远不会要求子节点就绪——表现为「模型永远不细化、
+/// 卡在根上」，而且不报任何错。
+///
+/// 判据是 `content_bytes > 0 || content_ready`：后者由上层在内容
+/// 真正到位时置位，是「确实有内容」的权威信号。
+fn tile_has_content(t: &Tile3D) -> bool {
+    t.content_bytes > 0 || t.content_ready
+}
+
 /// 最近的已加载祖先，对标 skip traversal 的 `_ancestorWithContent`。
 /// 根节点没有祖先。
 fn nearest_ancestor_with_content(tileset: &Tileset3D, id: u32) -> Option<u32> {
@@ -1245,7 +1259,7 @@ fn nearest_ancestor_with_content(tileset: &Tileset3D, id: u32) -> Option<u32> {
     let mut cur = tileset.tiles.get(id as usize)?.parent;
     while let Some(p) = cur {
         let t = tileset.tiles.get(p as usize)?;
-        if t.content_bytes > 0 && t.content_ready {
+        if tile_has_content(t) && t.content_ready {
             return Some(p);
         }
         cur = t.parent;

@@ -47,5 +47,5 @@ pub use capabilities::{CapabilityTier, DeviceCapabilities};
 pub use command::{CommandGraph, DrawCommand, PassKind, PipelineId, ResourceId};
 pub use context::RenderContext;
 pub use error::{InitStage, RenderError};
-pub use globe::{GlobeRenderer, OffscreenTarget, PICK_FORMAT};
+pub use globe::{GlobeRenderer, ModelDraw, OffscreenTarget, PICK_FORMAT};
 pub use pipeline::{PipelineCache, PipelineKey};

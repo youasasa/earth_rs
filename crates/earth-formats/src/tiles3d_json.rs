@@ -56,6 +56,12 @@ pub struct TilesetJson {
     pub version: String,
     /// 根节点的 `geometricError`。
     pub root_geometric_error: f64,
+    /// 每个节点的**局部** `transform`（相对于父节点），与 `tileset.tiles` 同序。
+    ///
+    /// 为什么保留局部而不直接存世界矩阵：渲染时需要「节点世界矩阵」去乘
+    /// glTF 里的节点变换，而世界矩阵是父链的乘积，只有局部阵才能简单地
+    /// 重算；同时保留局部阵也让「改父节点变换」这类操作不会失效。
+    pub content_transforms: Vec<Option<[f64; 16]>>,
 }
 
 impl TilesetJson {
@@ -123,6 +129,7 @@ pub fn parse_tileset_json(text: &str) -> Result<TilesetJson, FormatError> {
         content_uris: builder.content_uris,
         version,
         root_geometric_error,
+        content_transforms: builder.transforms,
     })
 }
 
@@ -172,6 +179,9 @@ fn transform_vector(m: &[f64; 16], v: [f64; 3]) -> [f64; 3] {
 struct Builder {
     tileset: Tileset3D,
     content_uris: Vec<Option<String>>,
+    /// 每个节点的局部 `transform`；节点没写 `transform` 时为 `None`
+    /// （等价于单位阵，但区分「显式单位阵」与「没写」便于诊断）。
+    transforms: Vec<Option<[f64; 16]>>,
 }
 
 impl Builder {
@@ -186,6 +196,7 @@ impl Builder {
                 0.0,
             ),
             content_uris: vec![None],
+            transforms: vec![None],
         }
     }
 
@@ -240,11 +251,18 @@ impl Builder {
         // 这里保持 0 让缓存预算只按「节点数」近似，而不是编造一个数字。
         let id = match parent {
             None => {
+                // 根节点：`Builder::new()` 已经为它预留了 `content_uris[0]` 与
+                // `transforms[0]` 两个占位，这里**覆盖**而不是再 push——
+                // 再 push 会让两个数组比 `tiles` 长，下标整体错位一格，
+                // 表现为「根的内容读成 None、叶子的内容读成根的内容」，
+                // 而且完全没有任何报错。
                 let mut t = Tileset3D::new(volume, ge);
                 t.tiles[0].refine = refine;
                 t.tiles[0].content_ready = false;
                 self.tileset = t;
-                self.content_uris.push(content_uri);
+                self.content_uris[0] = content_uri;
+                self.transforms[0] =
+                    (local_transform != identity_transform()).then_some(local_transform);
                 0
             }
             Some(p) => {
@@ -253,6 +271,8 @@ impl Builder {
                     .add_child(p, volume, ge, refine, 0, false)
                     .map_err(|e| FormatError::Malformed(e.to_string()))?;
                 self.content_uris.push(content_uri);
+                self.transforms
+                    .push((local_transform != identity_transform()).then_some(local_transform));
                 id
             }
         };
