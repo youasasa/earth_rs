@@ -64,6 +64,7 @@ use std::f64::consts::{FRAC_PI_2, PI, TAU};
 use earth_math::ellipsoid::Ellipsoid;
 use glam::DVec3;
 
+use crate::terrain::Heightmap;
 use crate::{FormatError, Mesh, Vertex};
 
 /// `GeoRect` 校验允许的浮点余量（弧度）。
@@ -222,6 +223,50 @@ pub fn generate_tile_mesh(
     rect: GeoRect,
     segments: TileSegments,
 ) -> Result<Mesh, FormatError> {
+    generate_tile_mesh_impl(ellipsoid, rect, segments, None)
+}
+
+/// 生成带**地形位移**的瓦片网格。
+///
+/// 与 [`generate_tile_mesh`] 的唯一区别是顶点沿**椭球面法线**抬升 `h` 米，
+/// 其中 `h` 由全局 [`Heightmap`] 按经纬度双线性采样得到：
+///
+/// ```text
+/// p0 = (a cosφ cosλ, a cosφ sinλ, b sinφ)          ← 与无地形路径同一个表达式
+/// n  = normalize(p0.x/a², p0.y/a², p0.z/b²)        ← 椭球面法线
+/// p  = p0 + n · h
+/// ```
+///
+/// 这里**刻意不用** `Ellipsoid::to_cartesian(Cartographic { height: h })`：
+/// 现有整球/瓦片网格用 `(a,a,b)` 参数化，其 φ 是参数纬度而非大地纬度；
+/// `to_cartesian` 用大地纬度与卯酉圈曲率半径 N，两者在 WGS84 扁率下
+/// 差可达数十公里。若地形路径改用 `to_cartesian`，`h=0` 时也不会与
+/// 无地形路径重合，影像、逐位无缝与 A/B 基线会一起偏掉。沿法线抬升
+/// 在几千米量级的高程上与大地高定义的差别可忽略，且保证 `h=0` 逐位
+/// 回到原网格。
+///
+/// UV、索引绕序、边界顶点的取法都与无地形路径完全相同，因此图集 UV
+/// 重映射、影像采样、逐位无缝拼接全部保持不变。
+///
+/// 法线改由**位置网格的中心差分**计算（`cross(dP/dt, dP/ds)` 朝外），
+/// 这样山脊与海盆会真的参与方向光着色；极区退化三角形（所有经线收敛
+/// 到一点）差分叉积为 0，回退到解析椭球法线，保证 `Mesh::validate`
+/// 拿到的始终是有限单位向量。
+pub fn generate_tile_mesh_with_terrain(
+    ellipsoid: &Ellipsoid,
+    rect: GeoRect,
+    segments: TileSegments,
+    heightmap: &Heightmap,
+) -> Result<Mesh, FormatError> {
+    generate_tile_mesh_impl(ellipsoid, rect, segments, Some(heightmap))
+}
+
+fn generate_tile_mesh_impl(
+    ellipsoid: &Ellipsoid,
+    rect: GeoRect,
+    segments: TileSegments,
+    terrain: Option<&Heightmap>,
+) -> Result<Mesh, FormatError> {
     rect.validate()?;
     // 结构体字面量可绕过 TileSegments::new，这里重新校验一次。
     TileSegments::new(segments.lon, segments.lat)?;
@@ -234,8 +279,9 @@ pub fn generate_tile_mesh(
         return Err(FormatError::param("椭球参数非法"));
     }
 
-    let mut vertices = Vec::with_capacity(segments.vertex_count());
-    let mut indices = Vec::with_capacity(segments.index_count());
+    let stride = lon_n + 1;
+    let mut lonlat = Vec::with_capacity(segments.vertex_count());
+    let mut positions = Vec::with_capacity(segments.vertex_count());
 
     for iy in 0..=lat_n {
         let t = iy as f64 / lat_n as f64;
@@ -261,23 +307,68 @@ pub fn generate_tile_mesh(
             let (sin_lat, cos_lat) = lat.sin_cos();
             let (sin_lon, cos_lon) = lon.sin_cos();
             let unit = DVec3::new(cos_lat * cos_lon, cos_lat * sin_lon, sin_lat);
-            let position = DVec3::new(
+            let p0 = DVec3::new(
                 unit.x * ellipsoid.semi_major,
                 unit.y * ellipsoid.semi_major,
                 unit.z * ellipsoid.semi_minor,
             );
-            let n_raw = DVec3::new(position.x / a2, position.y / a2, position.z / b2).normalize();
-            let [u, v] = global_uv(lon, lat);
-
-            vertices.push(Vertex::new(
-                [position.x as f32, position.y as f32, position.z as f32],
-                [n_raw.x as f32, n_raw.y as f32, n_raw.z as f32],
-                [u as f32, v as f32],
-            ));
+            let analytic_normal = DVec3::new(p0.x / a2, p0.y / a2, p0.z / b2).normalize();
+            let position = match terrain {
+                Some(hm) => {
+                    let h = hm.sample_lonlat(lon, lat);
+                    if !h.is_finite() {
+                        return Err(FormatError::param("地形高程采样得到非有限值"));
+                    }
+                    p0 + analytic_normal * h
+                }
+                None => p0,
+            };
+            lonlat.push((lon, lat));
+            positions.push(position);
         }
     }
 
-    let stride = lon_n + 1;
+    let mut normals = Vec::with_capacity(positions.len());
+    if terrain.is_some() {
+        for iy in 0..=lat_n {
+            for ix in 0..=lon_n {
+                let ixm = ix.saturating_sub(1);
+                let ixp = (ix + 1).min(lon_n);
+                let iym = iy.saturating_sub(1);
+                let iyp = (iy + 1).min(lat_n);
+                // s 沿经度向东，t 沿纬度向南；cross(dt, ds) 指向球外，
+                // 与索引绕序 [top_left, bottom_left, top_right] 的正面一致。
+                let ds = positions[iy * stride + ixp] - positions[iy * stride + ixm];
+                let dt = positions[iyp * stride + ix] - positions[iym * stride + ix];
+                let n = dt.cross(ds);
+                let p = positions[iy * stride + ix];
+                let analytic = DVec3::new(p.x / a2, p.y / a2, p.z / b2).normalize();
+                normals.push(if n.length_squared() > 1e-12 {
+                    n.normalize()
+                } else {
+                    analytic
+                });
+            }
+        }
+    } else {
+        for &p in &positions {
+            normals.push(DVec3::new(p.x / a2, p.y / a2, p.z / b2).normalize());
+        }
+    }
+
+    let mut vertices = Vec::with_capacity(segments.vertex_count());
+    for (i, &(lon, lat)) in lonlat.iter().enumerate() {
+        let p = positions[i];
+        let n = normals[i];
+        let [u, v] = global_uv(lon, lat);
+        vertices.push(Vertex::new(
+            [p.x as f32, p.y as f32, p.z as f32],
+            [n.x as f32, n.y as f32, n.z as f32],
+            [u as f32, v as f32],
+        ));
+    }
+
+    let mut indices = Vec::with_capacity(segments.index_count());
     for iy in 0..lat_n {
         for ix in 0..lon_n {
             let top_left = (iy * stride + ix) as u32;
@@ -517,5 +608,164 @@ mod tests {
     fn 结构体字面量绕过分段校验也会被拦住() {
         let bad = TileSegments { lon: 0, lat: 0 };
         assert!(generate_tile_mesh(&wgs84(), eq_rect(), bad).is_err());
+    }
+
+    fn terrain() -> crate::terrain::Heightmap {
+        crate::terrain::Heightmap::procedural(64, 32, 8000.0).unwrap()
+    }
+
+    #[test]
+    fn 地形位移沿法线且高程在范围内() {
+        let e = wgs84();
+        let hm = terrain();
+        let s = TileSegments::new(8, 8).unwrap();
+        let m = generate_tile_mesh_with_terrain(&e, eq_rect(), s, &hm).unwrap();
+        let flat = generate_tile_mesh(&e, eq_rect(), s).unwrap();
+        m.validate().unwrap();
+        let amp = hm.max_height().abs().max(hm.min_height().abs());
+        let mut nonzero = 0;
+        for (v, f) in m.vertices.iter().zip(&flat.vertices) {
+            let p = DVec3::new(
+                v.position[0] as f64,
+                v.position[1] as f64,
+                v.position[2] as f64,
+            );
+            let p0 = DVec3::new(
+                f.position[0] as f64,
+                f.position[1] as f64,
+                f.position[2] as f64,
+            );
+            let n = DVec3::new(f.normal[0] as f64, f.normal[1] as f64, f.normal[2] as f64);
+            let d = p - p0;
+            let along = d.dot(n);
+            assert!(along.abs() <= amp + 1.0, "沿法线高程 {along} 超出范围");
+            // 位移必须严格沿椭球面法线，切向分量只来自 f32 舍入。
+            assert!((d.length() - along.abs()).abs() < 1.0, "位移应沿法线");
+            if along.abs() > 100.0 {
+                nonzero += 1;
+            }
+        }
+        assert!(nonzero > m.vertex_count() / 4, "应有明显起伏，而非平坦椭球");
+    }
+
+    #[test]
+    fn 地形法线为单位向量且朝球外() {
+        let m = generate_tile_mesh_with_terrain(
+            &wgs84(),
+            eq_rect(),
+            TileSegments::new(8, 8).unwrap(),
+            &terrain(),
+        )
+        .unwrap();
+        for v in &m.vertices {
+            let n = DVec3::new(v.normal[0] as f64, v.normal[1] as f64, v.normal[2] as f64);
+            let p = DVec3::new(
+                v.position[0] as f64,
+                v.position[1] as f64,
+                v.position[2] as f64,
+            );
+            assert!(n.is_finite() && p.is_finite());
+            assert!((n.length() - 1.0).abs() < 1e-4, "法线长度 {}", n.length());
+            assert!(n.dot(p.normalize()) > 0.0, "法线必须朝球外");
+        }
+    }
+
+    #[test]
+    fn 地形路径的uv与索引与无地形完全一致() {
+        let e = wgs84();
+        let s = TileSegments::new(6, 4).unwrap();
+        let a = generate_tile_mesh(&e, eq_rect(), s).unwrap();
+        let b = generate_tile_mesh_with_terrain(&e, eq_rect(), s, &terrain()).unwrap();
+        assert_eq!(a.indices, b.indices);
+        for (i, (va, vb)) in a.vertices.iter().zip(&b.vertices).enumerate() {
+            assert_eq!(va.uv, vb.uv, "顶点 {i} UV 不应受地形影响");
+        }
+    }
+
+    #[test]
+    fn 相邻瓦片带地形仍逐位无缝() {
+        let e = wgs84();
+        let hm = terrain();
+        let dlon = PI / 4.0;
+        let left = GeoRect::new(-PI + 2.0 * dlon, -FRAC_PI_2, -PI + 3.0 * dlon, 0.0).unwrap();
+        let right = GeoRect::new(-PI + 3.0 * dlon, -FRAC_PI_2, -PI + 4.0 * dlon, 0.0).unwrap();
+        let s = TileSegments::new(4, 4).unwrap();
+        let a = generate_tile_mesh_with_terrain(&e, left, s, &hm).unwrap();
+        let b = generate_tile_mesh_with_terrain(&e, right, s, &hm).unwrap();
+        let stride = s.lon as usize + 1;
+        for iy in 0..=s.lat as usize {
+            let va = a.vertices[iy * stride + s.lon as usize];
+            let vb = b.vertices[iy * stride];
+            for k in 0..3 {
+                assert_eq!(va.position[k], vb.position[k], "行 {iy} 边界位置逐位一致");
+            }
+            assert_eq!(va.uv[0], vb.uv[0]);
+            assert_eq!(va.uv[1], vb.uv[1]);
+            // 法线不要求逐位一致：边界处各用单侧差分，方向略有差别。
+            // 这是全局高程图的已知折衷，位置无缝才是不漏背景的关键。
+        }
+    }
+
+    #[test]
+    fn 极区退化三角形法线仍有限() {
+        let e = wgs84();
+        let polar = GeoRect::new(0.0, std::f64::consts::FRAC_PI_3, FRAC_PI_2, FRAC_PI_2)
+            .expect("合法极区矩形");
+        let m = generate_tile_mesh_with_terrain(
+            &e,
+            polar,
+            TileSegments::new(4, 4).unwrap(),
+            &terrain(),
+        )
+        .unwrap();
+        m.validate().unwrap();
+        for v in &m.vertices {
+            assert!(v.position.iter().all(|x| x.is_finite()));
+            assert!(v.normal.iter().all(|x| x.is_finite()));
+            let n = DVec3::new(v.normal[0] as f64, v.normal[1] as f64, v.normal[2] as f64);
+            assert!((n.length() - 1.0).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn 零高程图退化为椭球网格() {
+        let e = wgs84();
+        let hm = crate::terrain::Heightmap::new(
+            4,
+            4,
+            vec![0; 16],
+            crate::terrain::HeightmapStructure::default(),
+        )
+        .unwrap();
+        // 用默认 16×16 分段：弦足够短，差分法线才逼近解析法线。
+        // 粗分段下弦方向的离散误差会有十几度，属于几何近似而非 bug。
+        let s = TileSegments::new(16, 16).unwrap();
+        let a = generate_tile_mesh(&e, eq_rect(), s).unwrap();
+        let b = generate_tile_mesh_with_terrain(&e, eq_rect(), s, &hm).unwrap();
+        for (va, vb) in a.vertices.iter().zip(&b.vertices) {
+            for k in 0..3 {
+                assert!(
+                    (f64::from(va.position[k]) - f64::from(vb.position[k])).abs() < 1.0,
+                    "零高程应与椭球面重合"
+                );
+            }
+            // 差分法线是弦方向的离散近似，粗分段下与解析法线会有小角度
+            // 偏差；用夹角余弦判「逼近」，而不是逐分量绝对误差。
+            let na = DVec3::from_array([
+                va.normal[0] as f64,
+                va.normal[1] as f64,
+                va.normal[2] as f64,
+            ]);
+            let nb = DVec3::from_array([
+                vb.normal[0] as f64,
+                vb.normal[1] as f64,
+                vb.normal[2] as f64,
+            ]);
+            assert!(
+                na.dot(nb) > 0.99,
+                "零高程时差分法线应逼近解析法线，dot={}",
+                na.dot(nb)
+            );
+        }
     }
 }

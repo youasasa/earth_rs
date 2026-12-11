@@ -35,6 +35,7 @@ use earth_formats::{
     atlas::AtlasRegion,
     imagery::{RgbaImage, procedural_world_map},
     sphere,
+    terrain::Heightmap,
 };
 use earth_math::bounds::BoundingSphere;
 use earth_math::relative::RelativeTransform;
@@ -166,6 +167,13 @@ impl Engine {
         {
             tile_meshes.enable_atlas(atlas)?;
         }
+        // 地形开关放在配置里，窗口模式（由平台层构造 Engine）也能生效。
+        // 关闭 LOD 时没有瓦片网格，高程图自然不参与——单网格基线保持椭球。
+        if config.tile_lod.enabled
+            && let Some(heightmap) = &config.terrain
+        {
+            tile_meshes.enable_terrain(Arc::clone(heightmap));
+        }
 
         Ok(Self {
             config,
@@ -263,6 +271,33 @@ impl Engine {
     /// 有了它，连续多帧 `update` 却不渲染也不会丢掉中间帧的瓦片内容。
     pub fn atlas_dirty_since(&self, since: u64) -> Option<Vec<AtlasRegion>> {
         self.tile_meshes.atlas_dirty_since(since)
+    }
+
+    /// 启用地形位移。
+    ///
+    /// 传入一张全局高程图，所有 Geographic 瓦片网格沿椭球面法线抬升。
+    /// 会清空瓦片网格缓存并递增其 generation，`RenderSession` 下一帧
+    /// 自动重建 GPU buffer；影像图集与 UV 完全不受影响。默认关闭，
+    /// 未启用时逐位保持原来的椭球面网格。
+    pub fn with_terrain(mut self, heightmap: Heightmap) -> Self {
+        self.tile_meshes.enable_terrain(Arc::new(heightmap));
+        self
+    }
+
+    /// 关闭地形位移，回到椭球面网格。
+    pub fn without_terrain(mut self) -> Self {
+        self.tile_meshes.disable_terrain();
+        self
+    }
+
+    /// 当前是否启用地形位移。
+    pub fn terrain_enabled(&self) -> bool {
+        self.tile_meshes.terrain_enabled()
+    }
+
+    /// 当前高程图的 `(最低, 最高)` 高程（米），未启用时为 `None`。
+    pub fn terrain_range(&self) -> Option<(f64, f64)> {
+        self.tile_meshes.terrain_range()
     }
 
     /// 注入按瓦片影像数据源。
@@ -922,5 +957,50 @@ mod tests {
             e.atlas_dirty_since(g).unwrap().is_empty(),
             "上传到最新版本后应无脏区"
         );
+    }
+
+    #[test]
+    fn 地形开关改变瓦片几何且不影响影像图集() {
+        let mut e = engine();
+        let f = e.update(800, 600).unwrap();
+        let ids = f.visible_tiles.clone();
+        let before: Vec<[f32; 3]> = e
+            .tile_meshes()
+            .ordered(&ids)
+            .iter()
+            .map(|m| m.vertices[5].position)
+            .collect();
+        assert!(!e.terrain_enabled());
+        assert!(e.terrain_range().is_none());
+        let mesh_gen = e.tile_meshes().generation();
+        let atlas_gen = e.atlas_generation();
+
+        let mut e = e.with_terrain(Heightmap::procedural(64, 32, 8000.0).unwrap());
+        assert!(e.terrain_enabled());
+        let (lo, hi) = e.terrain_range().unwrap();
+        assert!(lo < 0.0 && hi > 0.0);
+        assert!(e.tile_meshes().generation() > mesh_gen, "几何缓存应失效");
+        assert_eq!(e.atlas_generation(), atlas_gen, "影像图集不应被地形影响");
+
+        let f2 = e.update(800, 600).unwrap();
+        assert_eq!(f2.visible_tiles, ids, "可见集不因地形改变");
+        let after: Vec<[f32; 3]> = e
+            .tile_meshes()
+            .ordered(&ids)
+            .iter()
+            .map(|m| m.vertices[5].position)
+            .collect();
+        assert!(before != after, "顶点应真的被抬升/压低");
+
+        let mut e = e.without_terrain();
+        assert!(!e.terrain_enabled());
+        e.update(800, 600).unwrap();
+        let restored: Vec<[f32; 3]> = e
+            .tile_meshes()
+            .ordered(&ids)
+            .iter()
+            .map(|m| m.vertices[5].position)
+            .collect();
+        assert_eq!(before, restored, "关闭地形后逐位回到椭球网格");
     }
 }

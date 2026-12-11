@@ -8,9 +8,11 @@
 //! 不同 crate 里各查一半要可靠。
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use earth_formats::atlas::AtlasConfig;
 use earth_formats::sphere::SphereSegments;
+use earth_formats::terrain::Heightmap;
 use earth_formats::tile_mesh::TileSegments;
 use earth_math::ellipsoid::Ellipsoid;
 use earth_renderer::CapabilityTier;
@@ -145,6 +147,14 @@ pub struct EngineConfig {
     pub imagery_path: Option<PathBuf>,
     /// 分块 LOD 配置。
     pub tile_lod: TileLodConfig,
+    /// 可选的全局高程图（对标 Cesium `HeightmapTerrainData` 的行为起点）。
+    ///
+    /// `None`（默认）时瓦片网格是纯椭球面；`Some` 时每个顶点沿椭球面
+    /// 法线抬升。用 `Arc` 是因为配置会被 `RenderSession` / 平台层克隆，
+    /// 而高程图可能几十 KB，复制没必要。放在配置里而不是 `Engine`
+    /// 实例方法上，是为了让窗口模式（`earth-platform` 自己构造 `Engine`）
+    /// 也能拿到同一份地形开关。
+    pub terrain: Option<Arc<Heightmap>>,
 }
 
 impl EngineConfig {
@@ -161,6 +171,7 @@ impl EngineConfig {
             max_screen_space_error: 16.0,
             imagery_path: None,
             tile_lod: TileLodConfig::desktop(),
+            terrain: None,
         };
         c.validate()?;
         Ok(c)
@@ -259,6 +270,28 @@ impl EngineConfig {
         let mut out = self;
         out.tile_lod = TileLodConfig::disabled();
         out
+    }
+
+    /// 启用地形位移。
+    ///
+    /// 只影响瓦片网格的顶点位置与法线；影像图集、UV、相机与渲染管线
+    /// 都不变。`Engine::new` 会据此重建瓦片网格缓存。
+    pub fn with_heightmap(mut self, heightmap: Arc<Heightmap>) -> Self {
+        self.terrain = Some(heightmap);
+        self
+    }
+
+    /// 关闭地形位移，回到椭球面网格。
+    pub fn without_heightmap(mut self) -> Self {
+        self.terrain = None;
+        self
+    }
+
+    /// 当前高程图的 `(最低, 最高)` 高程（米），未启用时为 `None`。
+    pub fn terrain_range(&self) -> Option<(f64, f64)> {
+        self.terrain
+            .as_ref()
+            .map(|h| (h.min_height(), h.max_height()))
     }
 }
 

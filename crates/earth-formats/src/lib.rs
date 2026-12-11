@@ -23,12 +23,14 @@
 //! | [`imagery`] | 影像数据：`RgbaImage`、P6 PPM 解析、离线程序化世界底图 |
 //! | [`tile_mesh`] | 分块瓦片网格：按经纬度矩形剖分，全局 UV，与整球网格逐点一致 |
 //! | [`atlas`] | 按瓦片影像的纹理图集：slot 分配、裁切、UV 重映射 |
+//! | [`terrain`] | 地形高程数据层：量化高程图（对标 Cesium `HeightmapTerrainData`） |
 //!
 //! 后续会加：`glb`（glTF 2.0）、`b3dm` / `pnts` / `i3dm`、`quantized_mesh`。
 
 pub mod atlas;
 pub mod imagery;
 pub mod sphere;
+pub mod terrain;
 pub mod tile_mesh;
 
 use thiserror::Error;

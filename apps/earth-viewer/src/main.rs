@@ -32,7 +32,7 @@ use earth_core::conventions::{axes, ellipsoid, precision};
 use earth_engine::{
     Engine, EngineConfig, FrameState, RenderSession, extent_from_rect, geographic_rect,
 };
-use earth_formats::sphere;
+use earth_formats::{sphere, terrain::Heightmap};
 use earth_math::ellipsoid::{Cartographic, Ellipsoid};
 use earth_platform::{DiskMosaicTileSource, DiskTileCache, Platform, WindowConfig};
 use earth_renderer::{CapabilityTier, RenderContext};
@@ -104,6 +104,8 @@ fn print_usage() {
     println!("  EARTH_NO_LOD=1     关闭分块 LOD（单网格基线）");
     println!("  EARTH_NO_ATLAS=1   关闭按瓦片图集（共享整幅贴图）");
     println!("  EARTH_ONLINE=1     接入按瓦片在线影像（Esri World Imagery）");
+    println!("  EARTH_TERRAIN=1    启用程序化地形高程位移（分块 LOD 下生效）");
+    println!("  EARTH_ZOOM=0.3     出图前按倍率拉近视角（<1 拉近，用于近景检查）");
     println!();
     println!("可选：python tools/fetch_imagery.py 从在线 GIS 获取真实卫星影像，");
     println!("      生成 {IMAGERY_FILE}；文件不存在时自动回退程序化离线底图。");
@@ -152,6 +154,18 @@ fn apply_env_overrides(config: EngineConfig) -> EngineConfig {
         let mut lod = out.tile_lod;
         lod.atlas = None;
         out.tile_lod = lod;
+    }
+    if std::env::var_os("EARTH_TERRAIN").is_some() {
+        // 程序化高程图：对标 Cesium HeightmapTerrainData 的量化高程语义，
+        // 不依赖外部地形数据，A/B 出图可随时复现。
+        const AMP: f64 = 8000.0;
+        let hm = Heightmap::procedural(256, 128, AMP).expect("程序化高程图参数恒合法");
+        let (lo, hi) = (hm.min_height(), hm.max_height());
+        println!("  地形：程序化高程图 256×128，高程 [{lo:.0}, {hi:.0}] m");
+        if !out.tile_lod.enabled {
+            println!("        注意：EARTH_NO_LOD=1 时是单网格基线，地形不生效");
+        }
+        out = out.with_heightmap(Arc::new(hm));
     }
     out
 }
@@ -409,6 +423,7 @@ fn run_bench(frames: usize, width: u32, height: u32) -> Result<(), Box<dyn std::
         } else {
             base.without_tile_lod()
         };
+        let config = apply_env_overrides(config);
         let mut engine = build_engine(config, &source)?;
         let mut session = RenderSession::new(engine.config(), width, height)?;
         if let Some(src) = &source {
@@ -475,6 +490,9 @@ fn run_bench(frames: usize, width: u32, height: u32) -> Result<(), Box<dyn std::
                 "静态帧零上传（或全量基线）"
             }
         );
+        if let Some((lo, hi)) = engine.terrain_range() {
+            println!("    地形：程序化高程 [{lo:.0}, {hi:.0}] m（沿椭球法线位移）");
+        }
     }
 
     println!();
@@ -508,6 +526,16 @@ fn render_to_file(
     if let Some((lon, lat)) = view {
         engine.camera_mut().set_center_degrees(lon, lat)?;
         println!("  视角中心：{lon:.2}°, {lat:.2}°");
+    }
+    if let Some(factor) = std::env::var("EARTH_ZOOM")
+        .ok()
+        .and_then(|s| s.parse::<f64>().ok())
+    {
+        engine.camera_mut().zoom(factor);
+        println!(
+            "  拉近倍率：{factor}（相机距离 {:.3e} m）",
+            engine.camera().range
+        );
     }
     let mut session = RenderSession::new(engine.config(), width, height)?;
 

@@ -26,12 +26,14 @@
 
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
+use std::sync::Arc;
 
 use earth_formats::{
     FormatError, Mesh,
     atlas::{AtlasConfig, AtlasRegion, TileAtlas, UvRect, UvTransform, remap_uv},
     imagery::RgbaImage,
-    tile_mesh::{GeoRect, TileSegments, generate_tile_mesh},
+    terrain::Heightmap,
+    tile_mesh::{GeoRect, TileSegments, generate_tile_mesh, generate_tile_mesh_with_terrain},
 };
 use earth_math::ellipsoid::Ellipsoid;
 use earth_streaming::{MAX_LEVEL, TileId, TilingScheme};
@@ -109,6 +111,8 @@ pub struct TileMeshCache {
     generation: u64,
     max_entries: usize,
     generated_total: u64,
+    /// 可选的全局高程图。启用后所有瓦片网格沿椭球法线抬升。
+    terrain: Option<Arc<Heightmap>>,
 }
 
 impl TileMeshCache {
@@ -123,6 +127,7 @@ impl TileMeshCache {
             generation: 0,
             max_entries: max_entries.max(1),
             generated_total: 0,
+            terrain: None,
         }
     }
 
@@ -139,6 +144,34 @@ impl TileMeshCache {
         self.atlas = Some(TileAtlas::new(config)?);
         self.clear();
         Ok(())
+    }
+
+    /// 启用地形位移。
+    ///
+    /// 会清空已缓存的网格：顶点位置变了，旧的 GPU buffer 必须重建。
+    /// 用 `Arc` 是为了在 `ensure_impl` 里把高程图借用与 `self.meshes`
+    /// 的可变借用拆开，不需要克隆整张高程图。
+    pub fn enable_terrain(&mut self, heightmap: Arc<Heightmap>) {
+        self.terrain = Some(heightmap);
+        self.clear();
+    }
+
+    /// 关闭地形位移并回到椭球面网格。
+    pub fn disable_terrain(&mut self) {
+        self.terrain = None;
+        self.clear();
+    }
+
+    /// 当前是否启用地形位移。
+    pub fn terrain_enabled(&self) -> bool {
+        self.terrain.is_some()
+    }
+
+    /// 当前高程图的 `(最低, 最高)` 高程（米），未启用时为 `None`。
+    pub fn terrain_range(&self) -> Option<(f64, f64)> {
+        self.terrain
+            .as_ref()
+            .map(|h| (h.min_height(), h.max_height()))
     }
 
     /// 当前图集图像（未启用图集时为 `None`）。
@@ -245,6 +278,8 @@ impl TileMeshCache {
             }
         }
 
+        // 克隆 Arc 而不是借用 self.terrain：循环里还要可变借用 self.meshes。
+        let terrain = self.terrain.clone();
         let mut created = 0u64;
         for &id in ids {
             let target = self.transforms.get(&id).copied();
@@ -253,7 +288,10 @@ impl TileMeshCache {
                 continue;
             }
             let rect = geographic_rect(id)?;
-            let mut mesh = generate_tile_mesh(ellipsoid, rect, segments)?;
+            let mut mesh = match terrain.as_deref() {
+                Some(hm) => generate_tile_mesh_with_terrain(ellipsoid, rect, segments, hm)?,
+                None => generate_tile_mesh(ellipsoid, rect, segments)?,
+            };
             if let Some(t) = target {
                 remap_uv(&mut mesh, UvRect::from_geo(rect), &t)?;
             }
@@ -468,5 +506,49 @@ mod tests {
             .ensure(&ids, &e(), TileSegments::new(2, 2).unwrap())
             .unwrap();
         assert_eq!(n, 32);
+    }
+
+    #[test]
+    fn 启用地形会重建网格并改变顶点位置() {
+        let mut cache = TileMeshCache::with_defaults();
+        let ids = l2_tiles();
+        let seg = TileSegments::new(4, 4).unwrap();
+        cache.ensure(&ids, &e(), seg).unwrap();
+        let before: Vec<[f32; 3]> = cache
+            .ordered(&ids)
+            .iter()
+            .map(|m| m.vertices[10].position)
+            .collect();
+        let g = cache.generation();
+        assert!(!cache.terrain_enabled());
+
+        let hm = Arc::new(Heightmap::procedural(64, 32, 8000.0).unwrap());
+        cache.enable_terrain(hm);
+        assert!(cache.terrain_enabled());
+        assert!(cache.is_empty(), "几何变了，旧缓存必须清空");
+        assert!(cache.generation() > g);
+        let created = cache.ensure(&ids, &e(), seg).unwrap();
+        assert_eq!(created, 32);
+        let after: Vec<[f32; 3]> = cache
+            .ordered(&ids)
+            .iter()
+            .map(|m| m.vertices[10].position)
+            .collect();
+        let changed = before
+            .iter()
+            .zip(&after)
+            .filter(|(a, b)| (0..3).any(|k| (f64::from(a[k]) - f64::from(b[k])).abs() > 100.0))
+            .count();
+        assert!(changed > 0, "地形应真的改变顶点位置");
+
+        cache.disable_terrain();
+        assert!(!cache.terrain_enabled());
+        cache.ensure(&ids, &e(), seg).unwrap();
+        let restored: Vec<[f32; 3]> = cache
+            .ordered(&ids)
+            .iter()
+            .map(|m| m.vertices[10].position)
+            .collect();
+        assert_eq!(before, restored, "关闭地形后逐位回到椭球网格");
     }
 }

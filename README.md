@@ -4,13 +4,15 @@
 
 对标基线：**CesiumJS 1.146**（commit `b8d3a36`）。
 
-> **项目状态：端到端链路已打通，贴上真实卫星影像，实现分块 LOD 四叉树渲染、按瓦片影像图集，以及按瓦片的在线影像加载与脏 slot 增量上传。** 9 个 crate 全部落地，能离屏渲染出带真实地表纹理的地球，并能打开原生交互窗口（左键拖拽旋转地球、右键调倾角、滚轮缩放、Esc 退出）。**407 个测试通过**，clippy 零警告，fmt 干净，`wasm32-unknown-unknown` 全 workspace 编译通过。
+> **项目状态：端到端链路已打通，贴上真实卫星影像，实现分块 LOD 四叉树渲染、按瓦片影像图集、按瓦片的在线影像加载与脏 slot 增量上传，以及可选的地形高程位移。** 9 个 crate 全部落地，能离屏渲染出带真实地表纹理的地球，并能打开原生交互窗口（左键拖拽旋转地球、右键调倾角、滚轮缩放、Esc 退出）。**424 个测试通过**，clippy 零警告，fmt 干净，`wasm32-unknown-unknown` 全 workspace 编译通过。
 >
 > 影像有两条来源：① `tools/fetch_imagery.py` 从 Esri World Imagery `export` 一次请求取整幅等距圆柱影像；② `EARTH_ONLINE=1` 走 `tools/fetch_tiles.py` 按瓦片下载 ArcGIS `MapServer/tile` 的 Web Mercator 瓦片，经重投影写入图集。没有数据文件时自动回退到程序化离线底图，CI 与无网环境不受影响。
 >
 > 分块 LOD 已全链路打通：四叉树 SSE 选择 → 瓦片网格生成/缓存 → 按瓦片影像图集（裁切或在线瓦片） → 流式调度 → 每瓦片一次 draw call → 脏 slot 局部 `write_texture`。用 `EARTH_NO_LOD=1` 切回单网格基线、`EARTH_NO_ATLAS=1` 切回共享整幅贴图，两者都可做 A/B；`bench` 子命令输出同机同口径的性能对照与 Cesium 参数对照表。
 >
-> 尚未实现：地形高程、3D Tiles 树遍历、GPU 拾取、Web/Android 运行后端。地球本体仍是程序化经纬网格；在线瓦片的网络请求由平台层 Python 脚本承担（Rust 侧保持纯 CPU、零网络依赖），Web 目标下需换成浏览器 fetch。
+> 可选地形位移由全局量化高程图驱动，对标 Cesium `HeightmapTerrainData` 的 `heightScale` / `heightOffset` 语义，默认关闭。
+>
+> 尚未实现：完整的逐瓦片 `TerrainProvider` 与真实地形数据、3D Tiles 树遍历、GPU 拾取、Web/Android 运行后端。地球本体仍是程序化经纬网格；在线瓦片的网络请求由平台层 Python 脚本承担（Rust 侧保持纯 CPU、零网络依赖），Web 目标下需换成浏览器 fetch。
 
 ---
 
@@ -19,7 +21,7 @@
 需要 Rust 1.90+。
 
 ```bash
-cargo test --workspace                        # 407 个测试
+cargo test --workspace                        # 424 个测试
 cargo run -p earth-viewer                     # 自检（无 GPU 也能跑）
 cargo run -p earth-viewer -- render 800 600   # 离屏渲染 → earth_render.ppm
 cargo run -p earth-viewer -- render 800 600 0 40   # 指定视线中心经纬度（度）
@@ -30,6 +32,9 @@ EARTH_NO_ATLAS=1 cargo run -p earth-viewer -- render 800 600  # 共享整幅贴�
 EARTH_ONLINE=1 cargo run -p earth-viewer -- render 1200 800  # 在线瓦片影像出图
 EARTH_ONLINE=1 cargo run -p earth-viewer -- bench 60 800 600 # 在线模式性能基准
 EARTH_ONLINE=1 cargo run -p earth-viewer -- window           # 在线模式的交互窗口
+EARTH_TERRAIN=1 cargo run -p earth-viewer -- render 1200 800 # 开启地形高程位移
+EARTH_TERRAIN=1 cargo run -p earth-viewer -- bench 60 800 600 # 地形模式性能基准
+EARTH_ZOOM=0.3 cargo run -p earth-viewer -- render 1200 800 116 40  # 拉近视角近景检查
 cargo run -p earth-viewer -- help             # 全部命令
 
 # 可选：获取真实卫星影像（需要 Pillow 与网络，一次 HTTP 请求）
@@ -170,11 +175,11 @@ GeoExtent（Geographic 瓦片 bbox）
 |---|---|---|
 | `earth-core` | 基线锚点、坐标约定、精度预算、错误基类型 | ✅ 完成 |
 | `earth-math` | WGS84、坐标变换、相机、包围体、相机相对渲染 | ✅ 完成 |
-| `earth-formats` | 顶点/网格契约、程序化椭球网格、影像数据（PPM 解析 + 离线底图） | ✅ 部分（GLB / b3dm 待做） |
+| `earth-formats` | 顶点/网格契约、程序化椭球网格、影像数据、影像图集、地形高程数据层 | ✅ 部分（GLB / b3dm 待做） |
 | `earth-streaming` | 瓦片坐标、SSE 优先级、预算、取消、LRU 缓存、调度器、影像 URL 模板 | ✅ 完成 |
 | `earth-renderer` | wgpu 设备协商、管线、命令图、纹理采样与局部上传、真实绘制与读回 | ✅ 完成（拾取待做） |
 | `earth-scene` | 场景树、Visitor、视锥剔除、LOD、命令录制 | ✅ 完成 |
-| `earth-engine` | 引擎装配、轨道相机、帧状态、影像配置、在线瓦片重投影、GPU 会话 | ✅ 完成 |
+| `earth-engine` | 引擎装配、轨道相机、帧状态、影像配置、在线瓦片重投影、地形开关、GPU 会话 | ✅ 完成 |
 | `earth-platform` | winit 窗口、Surface 配置、任务执行器、瓦片磁盘缓存 | ✅ 原生桌面 / ⬜ Web·Android |
 | `apps/earth-viewer` | 自检 / 离屏出图 / 交互窗口 / 在线影像探测与预取 / 性能基准 | ✅ 完成 |
 
@@ -268,6 +273,63 @@ LodView（相机 / SSE / 视口 / 半径）
 
 ---
 
+## 地形高程位移
+
+`EARTH_TERRAIN=1` 打开可选的地形位移。地基是对标 CesiumJS 1.146 `HeightmapTerrainData` 的**量化高程数据层**（`earth-formats::terrain`）：
+
+```text
+height = sample(u16) * heightScale + heightOffset     ← 与 Cesium structure 完全一致
+```
+
+`Heightmap` 提供双线性采样、格点读取、极值统计与 `procedural()` 程序化高程图；经度方向环绕（`u` 周期）、纬度方向钳制，所以 0° 与 ±180° 不会出现高程不连续带。
+
+**与 Cesium 的关键差异必须说清**：Cesium 是**每个地形瓦片一张高程图**，由 `TerrainProvider` 按 LOD 拉取、`childTileMask` 控制上采样、靠共享边界顶点 + `skirtHeight` 裙边消除裂缝；本项目是一张**覆盖全球的单张高程图**，所有 Geographic 瓦片按经纬度查询同一张图。好处是边界天然连续、不需要裙边、跨层级也不会有高程跳变；代价是分辨率全局固定，拉近时不会换更细的地形瓦片。它是「位移能力」的地基，不是完整的 terrain provider。
+
+### 为什么不用 `to_cartesian`
+
+这是实现时最容易踩的静默坑。现有整球/瓦片网格用 `(a cosφ cosλ, a cosφ sinλ, b sinφ)` 参数化，φ 是**参数纬度**；`Ellipsoid::to_cartesian` 用**大地纬度**与卯酉圈曲率半径 N。两者在 WGS84 扁率下相差可达数十公里。若地形路径改用 `to_cartesian(Cartographic { height: h })`，即使 `h=0` 也不会与原网格重合，影像、逐位无缝和 A/B 基线会一起偏掉，而且不报任何错。
+
+所以位移走：
+
+```text
+p0 = (a cosφ cosλ, a cosφ sinλ, b sinφ)         ← 与无地形路径同一个表达式
+n  = normalize(p0.x/a², p0.y/a², p0.z/b²)       ← 椭球面法线
+p  = p0 + n · h
+```
+
+沿法线抬升在几千米高程上与大地高定义的差别可忽略，且保证 `h=0` **逐位**回到原网格。法线改由位置网格的中心差分 `cross(dP/dt, dP/ds)` 计算（朝外，与索引绕序一致），山脊与海盆会真的参与方向光着色；极区退化三角形差分叉积为 0 时回退解析椭球法线。UV、索引、边界顶点取法全部不变，图集重映射、影像采样与「相邻瓦片逐位无缝」都有单测钉住。
+
+开关放在 `EngineConfig.terrain: Option<Arc<Heightmap>>`，`Engine::new` 据此启用 `TileMeshCache` 的地形路径并清空网格缓存（几何变了必须重建 GPU buffer）；影像图集 generation 不变，所以**开启地形不需要重传纹理**。窗口模式由 `earth-platform` 自己构造 `Engine`，把开关放进配置正是为了那条路径也能生效。`EARTH_NO_LOD=1` 时是单网格基线，没有瓦片网格，地形自然不生效。
+
+与 Cesium 的参数口径对照：
+
+| 参数 | CesiumJS 1.146 | earth_rs |
+|---|---|---|
+| `structure.heightScale` / `heightOffset` | 默认 `1.0` / `0.0` | `HeightmapStructure`，默认同值；程序化高程用 `2·amp/65535` / `-amp` |
+| `buffer` | `Uint16Array`（可配 `stride` / `isBigEndian`） | `Vec<u16>`，字节序交给磁盘层 |
+| `waterMask` | 标记水域，用于水面着色 | 未实现（仅用高程正负区分海盆） |
+| `skirtHeight` | 裙边消除瓦片裂缝 | 不需要（全局高程图，边界连续） |
+| `TerrainProvider` LOD | 逐瓦片拉取 + `childTileMask` | 单张全局图，分辨率固定 |
+
+### 像素级 A/B 与「为什么几乎看不出来」
+
+用 `EARTH_TERRAIN=1` 的程序化高程（256×128，实际解码范围约 `[-2048, 6274] m`）与关闭地形的椭球基线做同机同口径出图：
+
+| 口径 @ 1200×800 | 全球视图（`range=2.4e7`） | 近景（`EARTH_ZOOM=0.3`，`range=7.2e6`） |
+|---|---|---|
+| 轮廓 IoU | 0.999668 | 0.997420 |
+| 内部平均差异 / 通道 | 0.028 | 0.180 |
+| p99 / 最大 | 0.667 / 165 | 1.667 / 153 |
+| 变亮 / 变暗像素 | 0.1% / 0.1% | 0.3% / 0.2% |
+
+**这个「几乎看不出来」是物理正确的，不是链路没生效。** 8 km 相对 6.4×10⁶ m 半径是 0.12%，全球视图下位移本身是亚像素；地形参与着色靠法线坡度，而程序化高程的波长是数千公里量级，坡度不到 1°，方向光明暗变化自然只有千分之几的像素。拉近后可见集从 `L2/19 片` 变成 `L3/15 片`（与 Cesium SSE 细化一致），差异随之增大约 6 倍，正是「距离越近地形越可见」的趋势。
+
+链路是否真的生效由单测钉住，而不是靠肉眼看图：顶点沿法线位移且高程不超范围、法线为单位向量且朝球外、UV 与索引逐字节不变、相邻瓦片位置与 UV 逐位无缝、极区退化三角形法线有限、零高程图逐位退化为椭球网格、`TileMeshCache` 启用/关闭地形时缓存失效与恢复。目视检查确认无黑块、无瓦片缝、无错位带、无几何撕裂；近景海洋区域的同心条纹是 Esri 影像自带的海底地形纹理，两张图都有，与程序化高程无关。
+
+要看到明显地形起伏，下一步需要真实地形数据（更短波长、更真实的山脉坡度）与更近的相机，这也正是「完整 `TerrainProvider`」未实现的部分。
+
+---
+
 ## 性能基准与 Cesium 比对
 
 `cargo run -q -p earth-viewer -- bench 60 800 600` 在同一进程、同一 GPU、同一影像、同一视口下跑两种模式各 60 帧，预热 3 帧排除着色器编译与网格生成的冷启动偏差。计时分两段：`CPU 装配` = `Engine::update`（LOD / 剔除 / 调度 / 网格生成），`渲染 + 读回` = `render_offscreen`（GPU 提交 + 同步 + 像素拷贝）。
@@ -287,6 +349,8 @@ LodView（相机 / SSE / 视口 / 半径）
 `EARTH_ONLINE=1 cargo run -q -p earth-viewer -- bench 60 800 600` 在瓦片全部命中磁盘缓存后跑同口径对照：分块 LOD `CPU 装配 0.058 ms/帧`、 `渲染 + 读回 1.533 ms/帧`、 `合计 1.591 ms/帧`（可见瓦片 19 / draw call 19 / 三角形 9728 / 最深 L2 / 缓存网格 19 / 末帧新生成 0 / 在线瓦片 0 / 脏区 0）；单网格基线 `0.004 + 1.448 = 1.452 ms/帧`。相对离线图集模式，装配期多出的约 0.02 ms 来自数据源查询与版本号计算，**静态帧同样是零纹理上传**——这是脏 slot 增量上传要达到的效果：渐次加载阶段的 CPU 开销不进入稳态帧。
 
 渐次加载阶段不在 bench 计时内（bench 跑的是缓存已热的稳态），但 `render` 会明确打印「已装配 N 个可见瓦片」；`FrameStats` 里的 `online_tiles_delivered` / `dirty_atlas_regions` 可用来观察每帧到达的瓦片数与上传的脏区数。
+
+`EARTH_TERRAIN=1 cargo run -q -p earth-viewer -- bench 60 800 600`：分块 LOD `0.038 + 1.592 = 1.630 ms/帧`，单网格基线 `0.003 + 1.450 = 1.453 ms/帧`。地形只在**网格生成时**多算一次高程采样与差分法线，静态帧同样零生成、零上传，所以稳态 CPU 装配与无地形模式（0.036～0.058 ms）在同一噪声量级；**地形位移没有引入逐帧开销**，这是它作为 CPU 侧预处理而非 GPU 变形的意义。与 Cesium 对照时注意 Cesium 的地形是逐瓦片网络瓦片 + `Globe` 的四叉树 LOD，其 `maximumScreenSpaceError=2` 比本项目的 16 更激进，且带网络 IO，绝对帧时间不可比；可比的是「地形开启前后稳态帧时间不变、瓦片数与 draw call 不变」这一结构性结论。
 
 **这份数字不能当帧率读。** 「渲染 + 读回」含约几 MB 的 PCIe 像素拷贝与 CPU/GPU 同步等待，是读回链路的耗时，不是纯 GPU 执行时间。这个全球视图下几何量基本相同（9728 vs 9216 三角形），LOD 多出 19 次 draw call 与状态切换，但图集让每个瓦片只采样一小块连续纹理、提升了纹理缓存局部性，两者几乎抵消——差距已进入采样噪声量级，不宜据此断言谁更快。真正的收益在**可细化能力**：拉近后单网格必须换更密的整球网格才追得上，而 LOD 只细化眼前几块。
 
@@ -367,11 +431,11 @@ LodView（相机 / SSE / 视口 / 半径）
 
 ## 测试与 CI
 
-**407 个测试**：core 11 / math 46 / formats 58（含 17 个图集单测）/ streaming 103（含 13 个影像 URL 模板单测）/ renderer 28 + 3 影像集成 + 7 离屏集成 + 6 多瓦片绘制 / scene 37 / engine 79（含 8 个在线瓦片重投影单测、3 个在线数据源假数据测试）+ 1 doctest / platform 28（含 5 个瓦片磁盘缓存单测）。
+**424 个测试**：core 11 / math 46 / formats 73（含 17 个图集单测、9 个地形高程单测、6 个地形网格单测）/ streaming 103（含 13 个影像 URL 模板单测）/ renderer 28 + 3 影像集成 + 7 离屏集成 + 6 多瓦片绘制 / scene 37 / engine 81（含 8 个在线瓦片重投影单测、3 个在线数据源假数据测试、1 个地形开关测试）+ 1 doctest / platform 28（含 5 个瓦片磁盘缓存单测）。
 
 真实 GPU 相关的测试用「有设备才跑」的条件跳过（`try_ctx()` 返回 `None` 时打印跳过而不是失败），所以无显卡的 CI 也能绿。集成测试覆盖真实绘制、Reverse-Z 遮挡、读回字节序、引擎端到端出图（断言非背景像素数），以及影像上传前后的画面差异、非 256 对齐宽度、纯色纹理确实参与着色、清除影像后恢复初始帧。
 
-分块 LOD 的 GPU 集成测试（`earth-renderer/tests/tile_render.rs`）会验证每个瓦片**真的被绘制**而不是重复画第一个：全量瓦片的画面覆盖率必须明显大于单瓦片、且接近整球单网格；另外覆盖空瓦片集合与非法网格被安全拒绝、「每个瓦片采样各自的图集 slot」的纯色 A/B，以及「局部上传只更新脏 slot 区域」的红→蓝 A/B。引擎层的端到端测试验证分块路径真的上传多段几何并出图、图集模式下上传的是图集且静态帧不重复写纹理、关闭 LOD 后单网格仍可出图；在线数据源的假数据测试覆盖未就绪时保留离线占位、交付真实 PPM 字节且渐次收敛、跨帧脏区域按版本合并不丢失。
+分块 LOD 的 GPU 集成测试（`earth-renderer/tests/tile_render.rs`）会验证每个瓦片**真的被绘制**而不是重复画第一个：全量瓦片的画面覆盖率必须明显大于单瓦片、且接近整球单网格；另外覆盖空瓦片集合与非法网格被安全拒绝、「每个瓦片采样各自的图集 slot」的纯色 A/B，以及「局部上传只更新脏 slot 区域」的红→蓝 A/B。引擎层的端到端测试验证分块路径真的上传多段几何并出图、图集模式下上传的是图集且静态帧不重复写纹理、关闭 LOD 后单网格仍可出图；在线数据源的假数据测试覆盖未就绪时保留离线占位、交付真实 PPM 字节且渐次收敛、跨帧脏区域按版本合并不丢失。地形层的单测覆盖量化解码、双线性插值与经度环绕、极值统计、程序化高程范围，以及沿法线位移、差分法线朝外、UV/索引不变、相邻瓦片逐位无缝、极区退化、零高程退化与缓存启用/关闭后的失效恢复。
 
 GitHub Actions 四个 job：fmt + clippy（`-D warnings`）、Win/Linux/macOS 三平台测试、wasm32 全 workspace 检查、依赖审计（允许失败但不静默）。
 
