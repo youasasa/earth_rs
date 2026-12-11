@@ -37,7 +37,7 @@ use winit::window::{Window, WindowId};
 use crate::{
     PlatformError, WindowConfig,
     surface::{SurfaceInfo, SurfaceOptions, configure_surface},
-    window::{drag_to_pan, drag_to_rotation, scroll_to_zoom_factor},
+    window::{orbit_deltas, pan_deltas, scroll_to_zoom_factor},
 };
 
 /// 启动原生窗口应用，阻塞直到窗口关闭。
@@ -133,13 +133,21 @@ impl WindowApp {
         }
     }
 
+    /// 当前视口像素尺寸。
+    ///
+    /// 优先用 `surface_info`（已按 `devicePixelRatio` 换算过的实际渲染尺寸），
+    /// 还没建 Surface 时退回配置尺寸。拖拽灵敏度需要它——同样是「拖 100 px」，
+    /// 在 4K 屏和 1080p 屏上占的比例不同，必须按真实像素算。
+    fn viewport(&self) -> (u32, u32) {
+        self.surface_info
+            .map(|i| (i.width, i.height))
+            .unwrap_or((self.config.width, self.config.height))
+    }
+
     /// 绘制一帧。返回 `Ok` 但什么都没画是允许的（窗口最小化、被遮挡）。
     fn draw(&mut self) -> Result<(), PlatformError> {
         let options = SurfaceOptions::from_window(&self.config);
-        let (width, height) = self
-            .surface_info
-            .map(|i| (i.width, i.height))
-            .unwrap_or((self.config.width, self.config.height));
+        let (width, height) = self.viewport();
 
         let Some(surface) = self.surface.as_ref() else {
             return Ok(());
@@ -217,16 +225,22 @@ impl ApplicationHandler for WindowApp {
                     && let Some(prev) = self.cursor
                 {
                     let (dx, dy) = (current.0 - prev.0, current.1 - prev.1);
+                    // 灵敏度按视口尺寸与相机距离换算，与 Web 端同一套函数。
+                    // 早期两侧都直接用固定角速度（`drag_to_pan` /
+                    // `drag_to_rotation`），全球视图下看着还行，一拉近
+                    // 拖 100 px 就把相机甩出几十公里。
+                    let (w, h) = self.viewport();
+                    let range = self.engine.camera().range;
                     match button {
                         // 左键：旋转地球——移动视线中心，看到不同大陆。
                         // 早期只改 heading/pitch 会让北极一直钉在画面上方。
                         MouseButton::Left => {
-                            let (dlon, dlat) = drag_to_pan(dx, dy);
+                            let (dlon, dlat) = pan_deltas(w, h, range, dx, dy);
                             self.engine.camera_mut().pan(dlon, dlat);
                         }
                         // 右键：调整相机的方位与俯仰（倾斜视角）。
                         MouseButton::Right => {
-                            let (dh, dp) = drag_to_rotation(dx, dy);
+                            let (dh, dp) = orbit_deltas(w, h, range, dx, dy);
                             self.engine.camera_mut().rotate(dh, dp);
                         }
                         _ => {}
@@ -282,8 +296,9 @@ mod tests {
 
     #[test]
     fn 拖拽与滚轮换算可用于相机() {
-        let (dh, dp) = drag_to_rotation(20.0, 10.0);
-        let mut cam = earth_engine::OrbitCamera::beijing_overview();
+        let cam0 = earth_engine::OrbitCamera::beijing_overview();
+        let (dh, dp) = orbit_deltas(1280, 720, cam0.range, 20.0, 10.0);
+        let mut cam = cam0;
         let before = (cam.heading, cam.pitch);
         cam.rotate(dh, dp);
         assert_ne!((cam.heading, cam.pitch), before);
@@ -303,12 +318,13 @@ mod tests {
 
     #[test]
     fn 左键拖拽换算能旋转地球() {
-        let (dlon, dlat) = drag_to_pan(200.0, 0.0);
-        let mut cam = earth_engine::OrbitCamera::beijing_overview();
+        let cam0 = earth_engine::OrbitCamera::beijing_overview();
+        let (dlon, dlat) = pan_deltas(1280, 720, cam0.range, 200.0, 0.0);
+        let mut cam = cam0;
         let lon0 = cam.center.longitude;
         cam.pan(dlon, dlat);
         assert!(
-            (cam.center.longitude - lon0).abs() > 0.5,
+            (cam.center.longitude - lon0).abs() > 0.1,
             "拖动 200 像素应明显改变视线中心，而不是只改 heading"
         );
     }

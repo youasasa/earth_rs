@@ -145,7 +145,8 @@ impl OrbitCamera {
     /// # 符号
     ///
     /// `delta_lon > 0`（右拖）→ 视线中心向西移；`delta_lat > 0`（下拖）
-    /// → 视线中心向北移。换算在 `earth_platform::window::drag_to_pan`。
+    /// → 视线中心向北移。灵敏度换算在 `earth_platform::window::pan_deltas`
+    /// （按视口尺寸与相机距离变化，保证「地表跟手」）。
     pub fn pan(&mut self, delta_lon: f64, delta_lat: f64) {
         let lon = if delta_lon.is_finite() {
             self.center.longitude - delta_lon

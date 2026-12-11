@@ -91,8 +91,18 @@ import init, {
   pending_tiles, deliver_tile, fail_tile, online_stats,
   pending_dem, deliver_dem, fail_dem, dem_url_template, dem_stats,
   load_tileset, pending_tiles3d, deliver_tiles3d, fail_tiles3d,
-  tileset_base_url, tiles3d_stats,
+  tileset_base_url, tiles3d_stats, camera_state,
 } from './pkg/earth_viewer_wasm.js';
+
+// ES module 的 import 只在本模块作用域可见，CDP / 控制台拿不到。
+// 把交互相关的函数挂到 window，供 `web_interact_check.py` 与手动调试使用。
+window.__earthCam = () => {
+  try { return JSON.parse(camera_state()); } catch (e) { return { error: String(e) }; }
+};
+window.__earthPointerDown = pointer_down;
+window.__earthPointerMove = pointer_move;
+window.__earthPointerUp = pointer_up;
+window.__earthWheel = wheel;
 
 const msg = document.getElementById('msg');
 const fps = document.getElementById('fps');
@@ -363,30 +373,50 @@ document.getElementById('reset').onclick = () => {
 // --- 画布交互 -------------------------------------------------------------
 //
 // 事件全部转发给 Rust 侧：相机状态只有一份（在 Engine 里），JS 不持有
-// 任何相机参数。这样 Web 与原生窗口用的是同一套交互换算
-// （DRAG_ROTATION_PER_PIXEL / ZOOM_BASE），手感不会分化。
+// 任何相机参数。这样 Web 与原生窗口用的是同一套交互换算，手感不会分化。
+//
+// 键位与原生窗口一致：
+//   左键拖拽 = 平移地球（地球跟着鼠标走，能看到不同大陆）
+//   右键拖拽 = 倾斜视角（改方位角与俯仰角）
+//   滚轮     = 缩放
 const canvas = document.getElementById('earth');
 
-canvas.style.cursor = 'grab';
+const CURSOR_IDLE = 'grab';
+const CURSOR_PAN = 'grabbing';
+const CURSOR_ORBIT = 'move';
+canvas.style.cursor = CURSOR_IDLE;
+
+// 右键菜单会挡住右键拖拽，整个画布上禁掉。
+canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+
+let activePointer = null;
 
 canvas.addEventListener('pointerdown', (e) => {
+  // 只处理主键（左）与次键（右）。中键留给浏览器（滚轮点击新标签页）。
+  if (e.button !== 0 && e.button !== 2) return;
   // `setPointerCapture` 让指针移出 canvas 后仍能收到事件——否则快速拖拽
   // 一旦划出画布就"卡住"，必须重新按下，体验很差。
   canvas.setPointerCapture(e.pointerId);
-  canvas.style.cursor = 'grabbing';
-  pointer_down(e.clientX, e.clientY);
+  activePointer = e.pointerId;
+  canvas.style.cursor = e.button === 0 ? CURSOR_PAN : CURSOR_ORBIT;
+  // 第三个参数是 MouseEvent.button：0 = 左（平移），2 = 右（倾斜）。
+  pointer_down(e.clientX, e.clientY, e.button);
+  e.preventDefault();
 });
 
 canvas.addEventListener('pointermove', (e) => {
+  // 没有按下时也要转发：Rust 侧没有 `last_pointer` 会直接返回，
+  // 这样将来要加悬停高亮时不用再改接口。
   pointer_move(e.clientX, e.clientY);
 });
 
 const endDrag = (e) => {
-  canvas.style.cursor = 'grab';
+  canvas.style.cursor = CURSOR_IDLE;
   pointer_up();
-  if (e && e.pointerId !== undefined && canvas.hasPointerCapture(e.pointerId)) {
-    canvas.releasePointerCapture(e.pointerId);
+  if (activePointer !== null && canvas.hasPointerCapture(activePointer)) {
+    canvas.releasePointerCapture(activePointer);
   }
+  activePointer = null;
 };
 canvas.addEventListener('pointerup', endDrag);
 canvas.addEventListener('pointercancel', endDrag);
@@ -394,7 +424,9 @@ canvas.addEventListener('pointercancel', endDrag);
 canvas.addEventListener('wheel', (e) => {
   // 阻止页面整体滚动，否则滚轮会同时缩地球和滚页面。
   e.preventDefault();
-  wheel(-e.deltaY);
+  // `deltaMode` 决定 deltaY 的单位（0 = 像素、1 = 行、2 = 页），
+  // 不同浏览器/设备差异极大，必须一起传过去。
+  wheel(-e.deltaY, e.deltaMode);
 }, { passive: false });
 
 // 窗口尺寸变化：画布像素尺寸要跟着 devicePixelRatio 重算，

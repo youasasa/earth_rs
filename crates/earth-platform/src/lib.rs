@@ -74,8 +74,8 @@ pub use tile_fetch::{
 };
 pub use tiles::{DiskMosaicTileSource, DiskTileCache, POLAR_ICE};
 pub use window::{
-    AppEvent, DRAG_ROTATION_PER_PIXEL, WindowConfig, ZOOM_BASE, drag_to_rotation,
-    scroll_to_zoom_factor,
+    AppEvent, DRAG_ROTATION_PER_PIXEL, WindowConfig, ZOOM_BASE, drag_to_rotation, orbit_deltas,
+    pan_deltas, scroll_to_zoom_factor, surface_rad_per_pixel,
 };
 
 use earth_engine::{EngineConfig, EngineError};

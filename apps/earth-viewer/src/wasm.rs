@@ -51,8 +51,14 @@ struct EarthApp {
     size: (u32, u32),
     started_ms: f64,
     frames: u64,
-    /// 上一帧的时间戳（毫秒），用于把鼠标增量换算成稳定的转速。
+    /// 上一帧的指针位置。`None` 表示当前没有按下。
     last_pointer: Option<(f64, f64)>,
+    /// 当前按住的是哪个键。
+    ///
+    /// 左键 = 平移地球（`pan`），右键 = 倾斜视角（`rotate`）。与原生窗口
+    /// （`native.rs` 的 `drag_button`）保持同一套语义——早期 Web 端只有
+    /// 一个 `rotate`，拖起来像在晃，看不到别的大陆。
+    drag_button: Option<DragButton>,
     /// 最近一次 `render_frame` 的错误，供 `status()` 读出来显示在页面上。
     last_error: Option<String>,
     /// 在线瓦片源（未启用在线瓦片时为 `None`）。
@@ -336,6 +342,7 @@ pub async fn start_full(
             started_ms: now,
             frames: 0,
             last_pointer: None,
+            drag_button: None,
             last_error: None,
             online,
             online_template,
@@ -492,13 +499,64 @@ impl EarthApp {
         Ok(())
     }
 
-    /// 拖动：按屏幕像素增量旋转相机。
+    /// 左键拖动：**移动视线中心**，让地球跟着鼠标走。
     ///
-    /// 复用 `earth-platform` 的换算函数，保证 Web 与原生窗口的手感一致
-    /// （同一个 `DRAG_ROTATION_PER_PIXEL`），不会出现「网页上转得飞快、
-    /// 桌面版正常」这种分化。
-    fn drag(&mut self, dx: f64, dy: f64) {
-        let (dh, dp) = earth_platform::window::drag_to_rotation(dx, dy);
+    /// # 为什么不是 `rotate`
+    ///
+    /// 早期这里调的是 `rotate`（改 heading/pitch），结果是：地球绕固定点
+    /// 北京公转，北极始终钉在画面正上方，往下一拖就越来越仰视直到钻进
+    /// MAX_PITCH。用户感受是「拖起来很晃，而且看不到别的大陆」。
+    /// 原生窗口用的是 `pan`（`native.rs` 左键分支），Web 端必须一致。
+    ///
+    /// # 灵敏度：按「地表跟手」而不是固定角速度
+    ///
+    /// 直觉期望是「按住的那块地被鼠标拖着走」：拖 100 px，地表就移动
+    /// 相当于 100 px 的距离。这要求把像素换算成**相机距离尺度上的角度**：
+    ///
+    /// ```text
+    /// 每像素对应的地表角位移 ≈ 2·tan(fov/2) / 视口高度   （弧度/像素）
+    /// ```
+    ///
+    /// 这样拉近之后地表在屏幕上变大，同样的像素位移自然对应更小的角度，
+    /// 「跟手」的性质在整个缩放范围内都成立。
+    ///
+    /// 早期用固定角速度（`DRAG_PAN_PER_PIXEL`）的后果：全球视图下还行，
+    /// 一旦拉近到城市级，拖 100 px 地球就甩出去半屏，完全没法用。
+    fn drag_pan(&mut self, dx: f64, dy: f64) {
+        if !(dx.is_finite() && dy.is_finite()) {
+            return;
+        }
+        // 换算全部在 `earth-platform::window` 里：那边能在原生 `cargo test`
+        // 里验证（`wasm.rs` 整体被 cfg(target_arch) 关掉，测不到）。
+        let (dlon, dlat) = earth_platform::window::pan_deltas(
+            self.size.0,
+            self.size.1,
+            self.engine.camera().range,
+            dx,
+            dy,
+        );
+        // 符号：`pan` 的约定是「地球跟手」，右拖 → 中心向西，下拖 → 向北。
+        // 注意**不要**在这里取反——`OrbitCamera::pan` 内部已经做了减法。
+        self.engine.camera_mut().pan(dlon, dlat);
+    }
+
+    /// 右键拖动：倾斜视角（改方位角与俯仰角）。
+    ///
+    /// 与原生窗口右键分支语义一致，同样按「跟手」换算，但**乘一个阻尼**：
+    /// 倾斜是有硬限位的有限量程（pitch 只有 0…90°），完全跟手会让
+    /// 用户两下就把视角撞到头顶的天花板上。0.35 是在「够快」与
+    /// 「不至于撞墙」之间取的折中。
+    fn drag_orbit(&mut self, dx: f64, dy: f64) {
+        if !(dx.is_finite() && dy.is_finite()) {
+            return;
+        }
+        let (dh, dp) = earth_platform::window::orbit_deltas(
+            self.size.0,
+            self.size.1,
+            self.engine.camera().range,
+            dx,
+            dy,
+        );
         self.engine.camera_mut().rotate(dh, dp);
     }
 
@@ -513,12 +571,30 @@ impl EarthApp {
 // 交互（由页面的 JS 事件转发进来）
 // ---------------------------------------------------------------------------
 
+/// 拖动模式。
+///
+/// 与原生窗口的 `drag_button` 同一套语义：左键平移地球，右键倾斜视角。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DragButton {
+    /// 左键：移动视线中心（`pan`）。
+    Pan,
+    /// 右键 / 中键 / 触摸：倾斜相机（`rotate`）。
+    Orbit,
+}
+
 /// 鼠标按下开始拖动。
+///
+/// `button` 用浏览器的 `MouseEvent.button` 编号：0 = 左键、1 = 中键、
+/// 2 = 右键。左键平移地球（跟手），其余倾斜视角。
 #[wasm_bindgen]
-pub fn pointer_down(x: f64, y: f64) {
+pub fn pointer_down(x: f64, y: f64, button: i32) {
     EARTH.with(|cell| {
         if let Some(app) = cell.borrow_mut().as_mut() {
             app.last_pointer = Some((x, y));
+            app.drag_button = Some(match button {
+                0 => DragButton::Pan,
+                _ => DragButton::Orbit,
+            });
         }
     });
 }
@@ -529,11 +605,15 @@ pub fn pointer_move(x: f64, y: f64) {
     EARTH.with(|cell| {
         let mut guard = cell.borrow_mut();
         let Some(app) = guard.as_mut() else { return };
-        let Some((px, py)) = app.last_pointer else {
+        let (Some((px, py)), Some(button)) = (app.last_pointer, app.drag_button) else {
             return;
         };
         app.last_pointer = Some((x, y));
-        app.drag(x - px, y - py);
+        let (dx, dy) = (x - px, y - py);
+        match button {
+            DragButton::Pan => app.drag_pan(dx, dy),
+            DragButton::Orbit => app.drag_orbit(dx, dy),
+        }
     });
 }
 
@@ -543,19 +623,42 @@ pub fn pointer_up() {
     EARTH.with(|cell| {
         if let Some(app) = cell.borrow_mut().as_mut() {
             app.last_pointer = None;
+            app.drag_button = None;
         }
     });
 }
 
-/// 滚轮。`delta` 为正表示向上滚（放大）。
+/// 滚轮。
+///
+/// `delta` 是 `WheelEvent.deltaY` 的**反号**值（正 = 放大）。
+///
+/// # 单位校正
+///
+/// 浏览器按 `deltaMode` 给不同单位：
+///
+/// - `DOM_DELTA_PIXEL = 0`：像素。鼠标一格约 100，触控板一次 1…20。
+/// - `DOM_DELTA_LINE = 1`：行。Firefox 常见，一格约 3。
+/// - `DOM_DELTA_PAGE = 2`：页。极少见，一格 = 一屏。
+///
+/// 早期实现无条件除以 100，把 Firefox 的「3 行」当成 0.03 格——几乎不动，
+/// 而触控板一次 300 px 又变成一次缩 3 格。这里按 `delta_mode` 分别换算，
+/// 再对单次事件做**上限钳制**：触摸板惯性滚动会连发几十个事件，
+/// 每个都按满格处理会导致一次手势缩放到头。
 #[wasm_bindgen]
-pub fn wheel(delta: f64) {
+pub fn wheel(delta: f64, delta_mode: i32) {
     EARTH.with(|cell| {
         if let Some(app) = cell.borrow_mut().as_mut() {
-            // 浏览器给的是像素或行，量级差异很大（触控板一次几个像素，
-            // 鼠标滚轮一行约 100px）。统一除以 100 换算成「格数」，
-            // 与 winit 的 `LineDelta` 语义对齐。
-            app.zoom(delta / 100.0);
+            let ticks = match delta_mode {
+                // 像素：100 px ≈ 1 格，与 Chrome / Edge 的鼠标滚轮一致。
+                0 => delta / 100.0,
+                // 行：1 行 ≈ 1 格（与 winit 的 LineDelta 对齐）。
+                1 => delta,
+                // 页：1 页 ≈ 10 格（页模式下滚动条跨一屏，缩得太猛很难用）。
+                _ => delta * 10.0,
+            };
+            // 单次事件不超过 2 格：抵消触控板高频小增量的累积放大，
+            // 同时不影响鼠标一格一格滚的精度。
+            app.zoom(ticks.clamp(-2.0, 2.0));
         }
     });
 }
@@ -1115,6 +1218,30 @@ fn json_escape(s: &str) -> String {
         }
     }
     out
+}
+
+/// 相机状态（诊断与自动化验证用）。
+///
+/// 返回 JSON：视线中心经纬度（度）、方位角、俯仰角、相机距离。
+/// 交互是否"对"只能靠这几个数字判断——截图看不出地球是平移了还是
+/// 只是绕固定点转了，而后者正是早期 Web 端的手感 bug。
+#[wasm_bindgen]
+pub fn camera_state() -> String {
+    EARTH.with(|cell| {
+        let guard = cell.borrow();
+        let Some(app) = guard.as_ref() else {
+            return "{}".to_string();
+        };
+        let cam = app.engine.camera();
+        format!(
+            "{{\"lon\":{:.6},\"lat\":{:.6},\"heading\":{:.4},\"pitch\":{:.4},\"range\":{:.1}}}",
+            cam.center.longitude_degrees(),
+            cam.center.latitude_degrees(),
+            cam.heading_degrees(),
+            cam.pitch_degrees(),
+            cam.range
+        )
+    })
 }
 
 /// 释放资源（页面卸载时调用）。

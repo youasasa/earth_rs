@@ -378,6 +378,7 @@ dependencies = [
  "earth-core",
  "earth-engine",
  "earth-formats",
+ "earth-math",
  "earth-renderer",
  "earth-streaming",
  "js-sys",

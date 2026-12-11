@@ -16,6 +16,8 @@ earth-formats.workspace = true
 earth-streaming.workspace = true
 earth-renderer.workspace = true
 earth-engine.workspace = true
+# 拖拽灵敏度换算需要 WGS84 半径与 Cesium fov 语义（`window.rs`）。
+earth-math.workspace = true
 
 # winit 只在原生目标引入：Web 后端需要 wasm-bindgen 胶水与前端页面，
 # 属于独立交付；这里用 cfg 让 wasm32 的类型检查不新增平台依赖。
