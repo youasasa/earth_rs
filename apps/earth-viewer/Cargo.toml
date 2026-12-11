@@ -17,6 +17,7 @@ name = "earth_viewer_wasm"
 path = "src/wasm.rs"
 crate-type = ["cdylib", "rlib"]
 
+
 [dependencies]
 glam.workspace = true
 earth-core.workspace = true

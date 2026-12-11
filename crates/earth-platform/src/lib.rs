@@ -54,10 +54,15 @@ pub mod tile_fetch;
 pub mod tiles;
 pub mod window;
 
+/// Android 运行后端（只在 `target_os = "android"` 下编译）。
+#[cfg(target_os = "android")]
+pub mod android;
 pub mod delivered_content;
 pub mod delivered_source;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod native;
+#[cfg(target_os = "android")]
+pub use android::run_android_window;
 #[cfg(target_arch = "wasm32")]
 pub mod web;
 #[cfg(target_arch = "wasm32")]

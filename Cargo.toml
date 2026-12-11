@@ -10,6 +10,7 @@ members = [
     "crates/earth-engine",
     "crates/earth-platform",
     "apps/earth-viewer",
+    "apps/earth-android",
 ]
 
 # 部分 workspace.dependencies 是给尚未实现的 crate 预置的（wgpu、winit 等），
@@ -55,7 +56,17 @@ wgpu = "31.0.1"
 # 只开 rwh_06 在本机 Windows 能编译，但 CI 的 ubuntu job 会失败。
 # x11 feature 在非 free_unix 目标（Windows / macOS / wasm）上会被
 # winit 的 build.rs 自动忽略，不会引入 X11 依赖或改变原生后端。
-winit = { version = "0.30.13", default-features = false, features = ["rwh_06", "x11"] }
+#
+# `android-native-activity` 让 winit 在 Android 上用 NativeActivity 作为
+# 入口（`android_main`），这是当前 Android 上最成熟的 Rust 窗口方案。
+# 该 feature 只在 `target_os = "android"` 下拉起 android-activity 依赖，
+# 桌面构建不受影响——winit 的 Cargo.toml 里它就是 `cfg(target_os="android")`
+# 门控的。
+winit = { version = "0.30.13", default-features = false, features = [
+    "rwh_06",
+    "x11",
+    "android-native-activity",
+] }
 pollster = "0.4"
 
 # --- 序列化 ---

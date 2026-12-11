@@ -43,3 +43,7 @@ web/earth_equirect.png
 
 # 工程内部数据（第三方参考缓存 + 工作笔记），不随代码发布
 .workbuddy/
+
+# Android 构建产物（APK、调试密钥、中间文件）
+/android/build/
+**/debug.keystore

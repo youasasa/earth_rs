@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  最小可运行的 NativeActivity APK。
+
+  `hasCode="false"` 表示没有 Java/Dex 代码——所有逻辑都在
+  `libearth_viewer_android.so` 里，由系统直接加载并调用
+  `ANativeActivity_onCreate`。
+
+  `android:configChanges` 覆盖常见的配置变化（旋转、DPI、键盘、语言），
+  避免系统销毁重建 Activity 导致渲染器反复初始化。
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="rs.earth.android">
+
+    <uses-feature android:name="android.hardware.vulkan.level" android:version="1" android:required="true" />
+
+    <application
+        android:label="earth_rs"
+        android:hasCode="false"
+        android:allowBackup="false">
+
+        <activity
+            android:name="android.app.NativeActivity"
+            android:label="earth_rs"
+            android:exported="true"
+            android:configChanges="orientation|screenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density|smallestScreenSize|locale|layoutDirection"
+            android:theme="@android:style/Theme.NoTitleBar.Fullscreen">
+
+            <meta-data android:name="android.app.lib_name"
+                android:value="earth_viewer_android" />
+
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

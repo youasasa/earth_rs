@@ -1,0 +1,27 @@
+[package]
+name = "earth-android"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "earth_rs 的 Android 入口（cdylib，NativeActivity）"
+
+# 独立 crate 而不是在 earth-viewer 里加 cfg：
+# Android 的入口是 `android_main`（cdylib + NativeActivity），桌面是
+# `main`（bin）。同一个 crate 里两者共存会让 linker 出现重复符号，
+# 且 wasm 的 lib target 已经占用了 cdylib 的路径。
+[lib]
+name = "earth_viewer_android"
+path = "src/lib.rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+earth-engine.workspace = true
+earth-platform.workspace = true
+winit.workspace = true
+
+# 只在 Android 上有实际内容；其它目标编出空 cdylib（方便 cargo check 全 workspace）。
+[target.'cfg(target_os = "android")'.dependencies]
+
+[lints]
+workspace = true

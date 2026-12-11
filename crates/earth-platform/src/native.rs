@@ -46,16 +46,34 @@ pub fn run_window(
     engine_config: EngineConfig,
     source: Option<std::sync::Arc<dyn earth_engine::TileDataSource>>,
 ) -> Result<(), PlatformError> {
+    let event_loop = EventLoop::new().map_err(|e| PlatformError::EventLoop(e.to_string()))?;
+    run_window_with_event_loop(event_loop, config, engine_config, source)
+}
+
+/// 用一个**已构造好的** `EventLoop` 启动窗口。
+///
+/// 抽出来的原因是 Android：那里的 `EventLoop` 必须先绑定 `AndroidApp`
+/// （`with_android_app`）才能创建，不能像桌面那样直接 `EventLoop::new()`。
+/// 除构造方式外，后续流程（引擎装配 → `RenderSession` → 事件循环）两个
+/// 平台完全一致，没有理由复制一遍。
+pub fn run_window_with_event_loop(
+    event_loop: EventLoop<()>,
+    config: WindowConfig,
+    engine_config: EngineConfig,
+    source: Option<std::sync::Arc<dyn earth_engine::TileDataSource>>,
+) -> Result<(), PlatformError> {
     config
         .validate()
         .map_err(PlatformError::InvalidWindowConfig)?;
 
-    let event_loop = EventLoop::new().map_err(|e| PlatformError::EventLoop(e.to_string()))?;
+    eprintln!("[earth] 创建 Engine（wgpu 适配器 + 设备）");
     let mut engine = Engine::new(engine_config)?;
     if let Some(s) = source {
         engine = engine.with_tile_source(s);
     }
+    eprintln!("[earth] 创建 RenderSession");
     let session = RenderSession::new(engine.config(), config.width, config.height)?;
+    eprintln!("[earth] 启动事件循环");
     let mut app = WindowApp::new(config, engine, session);
     event_loop
         .run_app(&mut app)
@@ -95,6 +113,10 @@ impl WindowApp {
 
     /// 首次 `resumed` 时创建窗口与 Surface。
     fn initialize(&mut self, event_loop: &ActiveEventLoop) -> Result<(), PlatformError> {
+        // 这里用 `eprintln!` 而不是 `log`：Android 上 `log` 需要额外装后端，
+        // 而 stdout/stderr 已被系统重定向到 logcat（tag=StdoutStderr），
+        // 零依赖就能看到进度。桌面端这些行也只在开窗时打印一次，不吵。
+        eprintln!("[earth] initialize: 创建窗口");
         let attrs = Window::default_attributes()
             .with_title(self.config.title.clone())
             .with_inner_size(winit::dpi::LogicalSize::new(
@@ -108,9 +130,11 @@ impl WindowApp {
                 .map_err(|e| PlatformError::WindowCreation(e.to_string()))?,
         );
 
+        eprintln!("[earth] initialize: 创建 Surface");
         // Arc<Window> → SurfaceTarget<'static>：wgpu 会持有这个 Arc。
         let surface: wgpu::Surface<'static> =
             self.session.ctx().create_surface(Arc::clone(&window))?;
+        eprintln!("[earth] initialize: 配置 Surface");
         let info = configure_surface(
             self.session.ctx(),
             &surface,
@@ -118,7 +142,9 @@ impl WindowApp {
             self.config.height,
             SurfaceOptions::from_window(&self.config),
         )?;
+        eprintln!("[earth] initialize: 上传资源");
         self.session.upload(&self.engine)?;
+        eprintln!("[earth] initialize: 完成，请求首帧");
 
         self.window = Some(window);
         self.surface = Some(surface);
@@ -214,10 +240,37 @@ impl ApplicationHandler for WindowApp {
             }
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::RedrawRequested => {
+                // `frames` 由 `draw()` 递增，这里读「画之前」的值判断首帧。
+                let first = self.frames == 0;
                 if let Err(e) = self.draw() {
                     log::error!("绘制失败：{e}");
                     event_loop.exit();
                 }
+                if first && self.frames > 0 {
+                    // 首帧成功呈现在屏幕上：Android 上用它确认整条
+                    // Vulkan 交换链真的工作了（而不只是初始化成功）。
+                    eprintln!("[earth] 首帧已呈现");
+                }
+                // 每 60 帧报一次进度。Android 上 `log::trace!` 没有后端
+                // （没装 android_logger），所以用 stderr 直接打——它会被
+                // 系统重定向进 logcat，tag 是 `StdoutStderr`。
+                #[cfg(target_os = "android")]
+                if self.frames > 0 && self.frames.is_multiple_of(60) {
+                    eprintln!("[earth] 已呈现 {} 帧", self.frames);
+                }
+                // **Android 必须主动续帧**。
+                //
+                // 桌面端的重绘是「事件驱动」的：鼠标拖拽/滚轮/resize 才
+                // 请求下一帧，静止时零功耗。Android 没有鼠标，用户不点
+                // 屏幕就**永远不会有事件**——只画完首帧就静止在地球初始
+                // 视角上，看起来像"卡死"。
+                //
+                // 这里的续帧是无条件的，暂时没做「只在动画中续帧」的优化：
+                // 地球目前没有持续动画（云层/光照变化），但持续渲染也让
+                // 瓦片加载的渐进细化能立刻反映到画面上。等加入按需渲染
+                // 时再改成「有变化才续帧」。
+                #[cfg(target_os = "android")]
+                self.request_redraw();
             }
             WindowEvent::CursorMoved { position, .. } => {
                 let current = (position.x, position.y);

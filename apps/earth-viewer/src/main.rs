@@ -52,6 +52,12 @@ const FETCH_SPEC: &str = "assets/tiles/_fetch.tsv";
 /// 3D Tiles 演示用 tileset.json 路径（`--write-demo` 时生成）。
 const TILESET_DEMO: &str = "assets/tileset_demo/tileset.json";
 
+/// 桌面/服务器的命令行入口。
+///
+/// Android 下**不编译**：那里的入口是 `android_main`（见 `android.rs`），
+/// 由 `android-activity` 在 Activity 创建时调用。两者同时存在会让 linker
+/// 出现两个 `main` 符号。
+#[cfg(not(target_os = "android"))]
 fn main() {
     if let Err(e) = dispatch() {
         eprintln!("earth-viewer: {e}");
@@ -59,6 +65,7 @@ fn main() {
     }
 }
 
+#[cfg(not(target_os = "android"))]
 fn dispatch() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
