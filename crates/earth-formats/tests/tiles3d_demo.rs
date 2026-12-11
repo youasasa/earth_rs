@@ -33,7 +33,64 @@ fn 演示tileset能解析() {
     let tileset = earth_formats::tiles3d_json::parse_tileset_json(&text).expect("tileset 应合法");
 
     let uris: Vec<String> = tileset.content_uris.iter().flatten().cloned().collect();
-    assert_eq!(uris.len(), 3, "演示数据应有 3 个内容，实际 {uris:?}");
+    // 3 个 b3dm + 1 个 pnts + 3 个 i3dm 引用（同一份 i3dm 内容被三个
+    // tile 引用，用来演示「一份模板多处摆放」）。
+    assert_eq!(uris.len(), 7, "演示数据应有 7 个内容引用，实际 {uris:?}");
+
+    // 三种格式都要在演示里出现——这是「解析器真的能处理 3D Tiles 1.0
+    // 全部三种内容类型」的回归锚点。
+    assert!(uris.iter().any(|u| u.ends_with(".b3dm")), "缺 b3dm");
+    assert!(uris.iter().any(|u| u.ends_with(".pnts")), "缺 pnts");
+    assert!(uris.iter().any(|u| u.ends_with(".i3dm")), "缺 i3dm");
+}
+
+#[test]
+fn 演示点云能解出点与颜色() {
+    let Some(dir) = demo_dir() else {
+        println!("跳过：web/tiles3d 不存在");
+        return;
+    };
+    let bytes = std::fs::read(dir.join("cloud.pnts")).expect("应能读取 cloud.pnts");
+    let p = earth_formats::pnts::parse_pnts(&bytes).expect("pnts 应解析成功");
+    // 8×8×8 的栅格
+    assert_eq!(p.len(), 512, "演示点云应有 512 个点");
+    assert!(p.colors.is_some(), "演示点云应带颜色");
+    // RTC_CENTER 必须存在：绝对 ECEF 存 f32 会丢精度，演示数据用的是
+    // 「RTC_CENTER + 局部偏移」这条标准路径。
+    assert!(p.rtc_center.is_some(), "演示点云应带 RTC_CENTER");
+    // 包围球半径应接近栅格对角的一半（spread=6e5，边长 6e5，
+    // 半个对角 ≈ 5.2e5）。
+    let (_, r) = p.bounding_sphere().expect("非空点云应有包围球");
+    assert!(
+        (4.0e5..7.0e5).contains(&r),
+        "包围球半径 {r} 不在合理范围（栅格对角线量级）"
+    );
+}
+
+#[test]
+fn 演示i3dm能解出实例() {
+    let Some(dir) = demo_dir() else {
+        println!("跳过：web/tiles3d 不存在");
+        return;
+    };
+    let bytes = std::fs::read(dir.join("instanced.i3dm")).expect("应能读取 instanced.i3dm");
+    let i = earth_formats::i3dm::parse_i3dm(&bytes).expect("i3dm 应解析成功");
+    assert_eq!(i.len(), 3, "演示 i3dm 应有 3 个实例");
+    assert!(i.glb.is_some(), "演示 i3dm 应为内嵌 GLB 模式");
+    // 12 三角形 × 3 实例
+    assert_eq!(i.total_triangles(), Some(36));
+    // 三个实例位置必须两两不同（否则说明 POSITION 没读对）
+    let a = i.instances[0].translation();
+    let b = i.instances[1].translation();
+    let c = i.instances[2].translation();
+    assert!(
+        (a[0] - b[0]).abs() + (a[1] - b[1]).abs() > 1.0,
+        "实例 0 与 1 位置应不同：{a:?} vs {b:?}"
+    );
+    assert!(
+        (b[0] - c[0]).abs() + (b[1] - c[1]).abs() > 1.0,
+        "实例 1 与 2 位置应不同：{b:?} vs {c:?}"
+    );
 }
 
 #[test]

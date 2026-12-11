@@ -124,6 +124,12 @@ pub struct ModelPrimitive {
     /// 没有材质时是白色 `[1,1,1,1]`——白色在乘法着色下等于「不改变本色」，
     /// 这与 glTF 规范的默认值一致，也让没有材质的模型保持旧行为。
     pub base_color: [f32; 4],
+    /// 基色贴图（已解码成 RGBA8）。
+    ///
+    /// 真实着色是 `贴图 × base_color`（glTF 规范的乘法关系）。
+    /// **当前渲染层还没接贴图采样**，这个字段暂时只用于诊断与统计——
+    /// 有贴图的模型仍然按 `base_color` 单色画。
+    pub base_color_texture: Option<earth_formats::glb::GlbTexture>,
 }
 
 /// 3D Tiles 模型内容缓存。
@@ -228,6 +234,20 @@ impl Tiles3dModelCache {
     /// 取某个 tile 的点云（诊断/将来接渲染用）。
     pub fn point_cloud(&self, tile_id: u32) -> Option<&Arc<earth_formats::pnts::Pnts>> {
         self.point_clouds.get(&tile_id)
+    }
+
+    /// 已加载模型里带贴图的基元数。
+    ///
+    /// 贴图采样尚未接进渲染管线，这个数字用来说明「数据里确实有贴图、
+    /// 解析也成功了，只是还没画」——否则用户看到模型是单色，会以为
+    /// 解析把贴图丢了。
+    pub fn textured_primitive_count(&self) -> usize {
+        self.loaded
+            .values()
+            .flatten()
+            .flat_map(|m| m.primitives.iter())
+            .filter(|p| p.base_color_texture.is_some())
+            .count()
     }
 
     /// 加载并缓存一个 tile，返回其模型（无内容时返回 `None`）。
@@ -462,8 +482,13 @@ fn build_instanced_model(
                 local_to_ecef: earth_formats::glb::mat4_mul(tile_inst, prim.world),
                 base_color: prim
                     .material
+                    .as_ref()
                     .map(|m| m.base_color)
                     .unwrap_or(earth_formats::glb::GlbMaterial::DEFAULT_BASE_COLOR),
+                base_color_texture: prim
+                    .material
+                    .as_ref()
+                    .and_then(|m| m.base_color_texture.clone()),
             });
         }
     }
@@ -504,8 +529,13 @@ pub fn build_tile_model(
             // 与 glTF 的默认 `baseColorFactor` 语义一致。
             base_color: prim
                 .material
+                .as_ref()
                 .map(|m| m.base_color)
                 .unwrap_or(earth_formats::glb::GlbMaterial::DEFAULT_BASE_COLOR),
+            base_color_texture: prim
+                .material
+                .as_ref()
+                .and_then(|m| m.base_color_texture.clone()),
         });
     }
     Ok(TileModel {
@@ -1054,5 +1084,199 @@ mod tests {
             }
             TileContent::PointCloud(_) => panic!("i3dm 不该解析成点云"),
         }
+    }
+
+    #[test]
+    fn 贴图从glb一路传到模型基元() {
+        // 端到端：解析 → TileModel → ModelPrimitive.base_color_texture。
+        // 单测 glb.rs 只证明「解出了像素」，证明不了它没在这一层丢掉。
+        //
+        // 复用 glb.rs 的测试辅助：这里手工拼一个 1×1 PNG。
+        let png = tiny_png();
+        let glb = cube_glb_with_texture(&png);
+        let b3dm = earth_formats::b3dm::build_b3dm(&glb, 1, &[]);
+        let tileset = one_tile_tileset("t.b3dm");
+        let c = parse_tile_content(&b3dm, &tileset, 0).unwrap();
+        match c {
+            TileContent::Model(m) => {
+                let tex = m.primitives[0]
+                    .base_color_texture
+                    .as_ref()
+                    .expect("模型基元应保留贴图");
+                assert_eq!(tex.image.width(), 1);
+                assert_eq!(tex.image.height(), 1);
+            }
+            TileContent::PointCloud(_) => panic!("b3dm 不该是点云"),
+        }
+    }
+
+    #[test]
+    fn 贴图统计能反映带贴图的基元数() {
+        let png = tiny_png();
+        let glb = cube_glb_with_texture(&png);
+        let tileset = one_tile_tileset("t.b3dm");
+        let mut src = MemoryContentSource::new();
+        src.insert("t.b3dm", earth_formats::b3dm::build_b3dm(&glb, 1, &[]));
+        let mut cache = Tiles3dModelCache::new();
+        cache.attach(tileset, Arc::new(src));
+        cache.ensure(0).unwrap();
+        assert_eq!(cache.textured_primitive_count(), 1);
+    }
+
+    #[test]
+    fn 无贴图模型统计为零() {
+        let tileset = one_tile_tileset("L0.b3dm");
+        let mut src = MemoryContentSource::new();
+        src.insert(
+            "L0.b3dm",
+            earth_formats::b3dm::build_b3dm(&cube_glb([0.0; 3], 200.0), 1, &[]),
+        );
+        let mut cache = Tiles3dModelCache::new();
+        cache.attach(tileset, Arc::new(src));
+        cache.ensure(0).unwrap();
+        assert_eq!(cache.textured_primitive_count(), 0);
+    }
+
+    /// 1×1 的红色 PNG。
+    fn tiny_png() -> Vec<u8> {
+        fn crc32(data: &[u8]) -> u32 {
+            let mut crc = 0xFFFF_FFFFu32;
+            for &b in data {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    if crc & 1 != 0 {
+                        crc = (crc >> 1) ^ 0xEDB8_8320;
+                    } else {
+                        crc >>= 1;
+                    }
+                }
+            }
+            crc ^ 0xFFFF_FFFF
+        }
+        fn chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            out.extend_from_slice(tag);
+            out.extend_from_slice(data);
+            let mut c = Vec::new();
+            c.extend_from_slice(tag);
+            c.extend_from_slice(data);
+            out.extend_from_slice(&crc32(&c).to_be_bytes());
+        }
+        // 1×1 RGB 红色：filter 0 + (255,0,0)
+        //
+        // 用 **stored** 块（非压缩 deflate）手写，避免给 `earth-engine`
+        // 加 `miniz_oxide` 依赖——只为测试造一张图不值得。
+        // 格式：zlib 头(2) + deflate stored 块 + adler32(4)
+        let raw: [u8; 4] = [0u8, 255, 0, 0];
+        let mut idat = vec![0x78, 0x01]; // zlib: deflate, 无字典
+        // 注意：BFINAL 与 BTYPE 是**位**级字段。0x01 = BFINAL(bit0)=1,
+        // BTYPE(bits1-2)=00，即「最后一个 stored 块」。写 0x00 会变成
+        // BFINAL=0，解压器会一直等下一块而报「流被截断」。
+        idat.push(0x01);
+        idat.extend_from_slice(&(raw.len() as u16).to_le_bytes());
+        idat.extend_from_slice(&(!(raw.len() as u16)).to_le_bytes());
+        idat.extend_from_slice(&raw);
+        // adler32
+        let (mut a, mut b) = (1u32, 0u32);
+        for &x in &raw {
+            a = (a + u32::from(x)) % 65521;
+            b = (b + a) % 65521;
+        }
+        idat.extend_from_slice(&((b << 16) | a).to_be_bytes());
+        let mut out = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&1u32.to_be_bytes());
+        ihdr.extend_from_slice(&1u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+        chunk(&mut out, b"IHDR", &ihdr);
+        chunk(&mut out, b"IDAT", &idat);
+        chunk(&mut out, b"IEND", &[]);
+        out
+    }
+
+    /// 带内嵌贴图的立方体 GLB。
+    ///
+    /// 直接构造完整 JSON（不依赖 `serde_json`——`earth-engine` 没引它，
+    /// 而为了一个测试加依赖不值得）。顶点/索引布局与 `cube_glb` 一致。
+    fn cube_glb_with_texture(png: &[u8]) -> Vec<u8> {
+        use earth_formats::glb::GLB_MAGIC;
+
+        let mut pos: Vec<f32> = Vec::new();
+        let mut idx: Vec<u16> = Vec::new();
+        let faces = [
+            ([1.0f32, 0.0, 0.0], [0.0f32, 1.0, 0.0], [0.0f32, 0.0, 1.0]),
+            ([-1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),
+            ([0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]),
+            ([0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+            ([0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+            ([0.0, 0.0, -1.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]),
+        ];
+        for (n, u, v) in faces {
+            let base = (pos.len() / 3) as u16;
+            for (su, sv) in [(-1.0f32, -1.0f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+                for k in 0..3 {
+                    pos.push((n[k] + u[k] * su + v[k] * sv) * 100.0);
+                }
+            }
+            idx.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        }
+
+        let mut bin = Vec::new();
+        for c in &pos {
+            bin.extend_from_slice(&c.to_le_bytes());
+        }
+        let idx_off = bin.len();
+        for i in &idx {
+            bin.extend_from_slice(&i.to_le_bytes());
+        }
+        while !bin.len().is_multiple_of(4) {
+            bin.push(0);
+        }
+        let png_off = bin.len();
+        bin.extend_from_slice(png);
+        while !bin.len().is_multiple_of(4) {
+            bin.push(0);
+        }
+
+        let json = format!(
+            r#"{{"asset":{{"version":"2.0"}},"scenes":[{{"nodes":[0]}}],"scene":0,
+            "nodes":[{{"mesh":0}}],
+            "materials":[{{"pbrMetallicRoughness":{{"baseColorTexture":{{"index":0}}}}}}],
+            "textures":[{{"source":0,"sampler":0}}],
+            "images":[{{"bufferView":2,"mimeType":"image/png"}}],
+            "samplers":[{{}}],
+            "meshes":[{{"primitives":[{{
+              "attributes":{{"POSITION":0}},"indices":1,"material":0}}]}}],
+            "accessors":[
+              {{"bufferView":0,"componentType":5126,"count":24,"type":"VEC3"}},
+              {{"bufferView":1,"componentType":5123,"count":36,"type":"SCALAR"}}
+            ],
+            "bufferViews":[
+              {{"buffer":0,"byteOffset":0,"byteLength":{pos_len}}},
+              {{"buffer":0,"byteOffset":{idx_off},"byteLength":72}},
+              {{"buffer":0,"byteOffset":{png_off},"byteLength":{png_len}}}
+            ],
+            "buffers":[{{"byteLength":{bin_len}}}]}}"#,
+            pos_len = idx_off,
+            png_len = png.len(),
+            bin_len = bin.len(),
+        );
+
+        let mut jb = json.into_bytes();
+        while !jb.len().is_multiple_of(4) {
+            jb.push(b' ');
+        }
+        let total = 12 + 8 + jb.len() + 8 + bin.len();
+        let mut out = Vec::new();
+        out.extend_from_slice(&GLB_MAGIC.to_le_bytes());
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&(total as u32).to_le_bytes());
+        out.extend_from_slice(&(jb.len() as u32).to_le_bytes());
+        out.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+        out.extend_from_slice(&jb);
+        out.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        out.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+        out.extend_from_slice(&bin);
+        out
     }
 }

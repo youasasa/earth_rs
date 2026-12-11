@@ -12,7 +12,7 @@
 >
 > 可选地形位移由全局量化高程图驱动，对标 Cesium `HeightmapTerrainData` 的 `heightScale` / `heightOffset` 语义，默认关闭。
 >
-> 尚未实现：3D Tiles 的 `pnts`（点云）与 `i3dm`（实例化）解码；glTF 贴图链路、Android 运行后端。地球本体仍是程序化经纬网格；在线瓦片既可由平台层 Python 脚本预取到磁盘（`EARTH_ONLINE=1`），也可由 Rust 原生异步下载（`EARTH_HTTP_FETCH=1`，见下文，**含 HTTPS**）。
+> 尚未实现：点云渲染（`pnts` 已能解析，但渲染层只走三角形管线）、glTF 贴图采样（`baseColorTexture` 已能解码，尚未接进着色器）、Android 运行后端。地球本体仍是程序化经纬网格；在线瓦片既可由平台层 Python 脚本预取到磁盘（`EARTH_ONLINE=1`），也可由 Rust 原生异步下载（`EARTH_HTTP_FETCH=1`，见下文，**含 HTTPS**）。
 
 ---
 
