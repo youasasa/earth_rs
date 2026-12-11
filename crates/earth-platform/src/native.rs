@@ -28,6 +28,7 @@
 use std::sync::Arc;
 
 use earth_engine::{Engine, EngineConfig, RenderSession};
+use earth_renderer::RenderContext;
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
@@ -71,10 +72,16 @@ pub fn run_window_with_event_loop(
     if let Some(s) = source {
         engine = engine.with_tile_source(s);
     }
-    eprintln!("[earth] 创建 RenderSession");
-    let session = RenderSession::new(engine.config(), config.width, config.height)?;
     eprintln!("[earth] 启动事件循环");
-    let mut app = WindowApp::new(config, engine, session);
+    // **不在这里创建 RenderSession**。
+    //
+    // 管线必须按 Surface 的**实际**颜色格式创建。Surface 要到
+    // `initialize()` 里 `create_surface` 之后才知道格式，而格式因平台而异：
+    // 桌面常见 `Bgra8UnormSrgb`，Android 实测是 `Rgba8UnormSrgb`。
+    // 用错格式时 GPU 校验会**静默丢弃整个 draw**——画面全黑、零报错，
+    // 但离屏渲染（用自己的格式）完全正常。这个坑 Web 端踩过一次，
+    // 原生窗口路径是第二次。
+    let mut app = WindowApp::new(config, engine);
     event_loop
         .run_app(&mut app)
         .map_err(|e| PlatformError::EventLoop(e.to_string()))
@@ -84,7 +91,8 @@ pub fn run_window_with_event_loop(
 struct WindowApp {
     config: WindowConfig,
     engine: Engine,
-    session: RenderSession,
+    /// 渲染会话。**延迟到拿到 Surface 格式之后**创建，见 `initialize`。
+    session: Option<RenderSession>,
     window: Option<Arc<Window>>,
     surface: Option<wgpu::Surface<'static>>,
     surface_info: Option<SurfaceInfo>,
@@ -101,11 +109,11 @@ struct WindowApp {
 }
 
 impl WindowApp {
-    fn new(config: WindowConfig, engine: Engine, session: RenderSession) -> Self {
+    fn new(config: WindowConfig, engine: Engine) -> Self {
         Self {
             config,
             engine,
-            session,
+            session: None,
             window: None,
             surface: None,
             surface_info: None,
@@ -138,9 +146,15 @@ impl WindowApp {
         );
 
         eprintln!("[earth] initialize: 创建 Surface");
-        // Arc<Window> → SurfaceTarget<'static>：wgpu 会持有这个 Arc。
-        let surface: wgpu::Surface<'static> =
-            self.session.ctx().create_surface(Arc::clone(&window))?;
+        // **RenderSession 必须在这里、拿到 Surface 之后创建**。
+        //
+        // 管线的颜色目标格式要与 Surface 完全一致，否则 GPU 校验会静默
+        // 丢弃整个 draw：画面全黑、零报错，而离屏渲染（用自己的格式）
+        // 完全正常。桌面端恰好 Surface 也是 `Bgra8UnormSrgb`（与
+        // `GlobeRenderer::new` 里写死的首选格式相同），所以一直没暴露；
+        // Android 实测 Surface 是 `Rgba8UnormSrgb`，于是整个画面被丢弃。
+        let ctx = RenderContext::new_headless(self.engine.config().capability_tier)?;
+        let surface: wgpu::Surface<'static> = ctx.create_surface(Arc::clone(&window))?;
         // **用窗口的实际尺寸，而不是配置里的初值**。
         //
         // Android 上 `WindowConfig::new(title, 1080, 1920)` 只是「建议尺寸」，
@@ -159,14 +173,27 @@ impl WindowApp {
         };
         eprintln!("[earth] initialize: 配置 Surface");
         let info = configure_surface(
-            self.session.ctx(),
+            &ctx,
             &surface,
             init_w,
             init_h,
             SurfaceOptions::from_window(&self.config),
         )?;
+        // 按 Surface 的**真实格式**建管线与会话。
+        let mut session = RenderSession::with_context(
+            ctx,
+            self.engine.config(),
+            info.width,
+            info.height,
+            info.format,
+        )?;
+        eprintln!(
+            "[earth] 会话就绪：格式 {:?}，{}×{}",
+            info.format, info.width, info.height
+        );
         eprintln!("[earth] initialize: 上传资源");
-        self.session.upload(&self.engine)?;
+        session.upload(&self.engine)?;
+        self.session = Some(session);
         eprintln!("[earth] initialize: 完成，请求首帧");
 
         self.window = Some(window);
@@ -207,8 +234,17 @@ impl WindowApp {
                 // 最小化：不重建 Surface，等恢复时再处理
                 return Ok(());
             }
-            self.session.resize(w, h)?;
-            let info = configure_surface(self.session.ctx(), surface, w, h, options)?;
+            self.session
+                .as_mut()
+                .expect("initialize 已创建会话")
+                .resize(w, h)?;
+            let info = configure_surface(
+                self.session.as_ref().expect("initialize 已创建会话").ctx(),
+                surface,
+                w,
+                h,
+                options,
+            )?;
             self.surface_info = Some(info);
         }
 
@@ -219,7 +255,13 @@ impl WindowApp {
             | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
             wgpu::CurrentSurfaceTexture::Outdated => {
                 // Surface 配置过期，重新配置后下一帧再画
-                let info = configure_surface(self.session.ctx(), surface, width, height, options)?;
+                let info = configure_surface(
+                    self.session.as_ref().expect("initialize 已创建会话").ctx(),
+                    surface,
+                    width,
+                    height,
+                    options,
+                )?;
                 self.surface_info = Some(info);
                 self.request_redraw();
                 return Ok(());
@@ -231,8 +273,9 @@ impl WindowApp {
         let view = texture
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
-        self.session.render_to_view(&self.engine, &frame, &view)?;
-        self.session.ctx().queue().present(texture);
+        let session = self.session.as_mut().expect("initialize 已创建会话");
+        session.render_to_view(&self.engine, &frame, &view)?;
+        session.ctx().queue().present(texture);
         self.frames += 1;
         log::trace!("已呈现第 {} 帧（{}×{}）", self.frames, width, height);
         Ok(())
@@ -292,7 +335,12 @@ impl ApplicationHandler for WindowApp {
                     self.self_checked = true;
                     let (w, h) = self.viewport();
                     match self.engine.update(w, h) {
-                        Ok(frame) => match self.session.render_offscreen(&self.engine, &frame) {
+                        Ok(frame) => match self
+                            .session
+                            .as_mut()
+                            .expect("initialize 已创建会话")
+                            .render_offscreen(&self.engine, &frame)
+                        {
                             Ok(px) => {
                                 let n = px.len() / 4;
                                 let mut sum = 0u64;

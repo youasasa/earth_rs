@@ -367,7 +367,19 @@ impl RenderSession {
     ) -> Result<Vec<u8>, EngineError> {
         debug_assert!(engine.mesh().triangle_count() > 0, "上传的网格不能为空");
         let (w, h) = frame.viewport;
-        let target = OffscreenTarget::new(&self.ctx, w, h);
+        // **必须用管线自己的格式**。`OffscreenTarget::new` 写死 `COLOR_FORMAT`
+        // （Bgra8UnormSrgb），而窗口路径的会话可能按 Surface 的真实格式
+        // （Android 上是 Rgba8UnormSrgb）建管线——两者不一致时 GPU 静默
+        // 丢弃整个 draw，读回就是纯黑，且不报错。
+        let format = self.renderer.color_format();
+        let target = OffscreenTarget::new_with_format(&self.ctx, w, h, format);
+        // 格式不一致时 GPU 会静默丢弃整个 draw（画面全黑、零报错）。
+        // 这条断言把「静默」变成「立刻失败」，是本项目在 Android 上
+        // 栽过的那个 bug 的护栏。
+        assert_eq!(
+            target.format, format,
+            "离屏目标格式与管线不一致，GPU 会丢弃整个 draw"
+        );
         self.prepare(engine, frame)?;
         self.renderer.render(&self.ctx, &target.view)?;
         let pixels = target.read_back(&self.ctx)?;
@@ -992,6 +1004,58 @@ mod tests {
 
         // 背景像素不应产生地形高程
         assert!(session.pick(&engine, &frame, 2, 2).unwrap().is_none());
+    }
+
+    /// 离屏渲染必须用**管线自己的**格式建目标，不能写死 `COLOR_FORMAT`。
+    ///
+    /// # 这个 bug 长什么样
+    ///
+    /// 窗口路径曾用 `RenderSession::new`（管线写死 `Bgra8UnormSrgb`），而
+    /// Android 的 Surface 实际是 `Rgba8UnormSrgb`。GPU 校验发现颜色目标
+    /// 格式与管线不符时**静默丢弃整个 draw**：画面全黑、零报错，帧计数
+    /// 照常增长。
+    ///
+    /// # 为什么分两步验证
+    ///
+    /// 直接断言「RGBA 会话渲染出非黑像素」在变异后**仍然通过**——因为
+    /// 宿主 GPU 对格式不匹配比较宽容（读回的仍是地球，只是颜色通道错位）。
+    /// 真正能卡死这个 bug 的是**结构性约束**：离屏目标的格式必须等于
+    /// 管线格式。所以这里直接比对两者。
+    #[test]
+    fn 离屏目标格式必须与管线一致() {
+        let config = EngineConfig::desktop();
+        let Ok(ctx) = RenderContext::new_headless(config.capability_tier) else {
+            println!("跳过：无可用 GPU");
+            return;
+        };
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let Ok(mut session) = RenderSession::with_context(ctx, &config, 320, 240, format) else {
+            println!("跳过：该环境无法用 RGBA 格式建管线");
+            return;
+        };
+        assert_eq!(session.renderer().color_format(), format);
+
+        let mut engine = Engine::with_defaults().unwrap();
+        session.upload(&engine).unwrap();
+        let frame = engine.update(320, 240).unwrap();
+        let pixels = session.render_offscreen(&engine, &frame).unwrap();
+        assert_eq!(pixels.len(), 320 * 240 * 4);
+
+        // 如果离屏目标退回写死的 BGRA，管线是 RGBA，下面这条会失败。
+        //
+        // 判据：读回的像素里必须有**明显不同于清屏色**的内容（地球）。
+        // 清屏色 (0.02,0.03,0.06) 编码到 sRGB 后约 BGRA=(69,48,39)。
+        const BG: [i32; 3] = [69, 48, 39];
+        let hits = pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| (0..3).map(|k| (px[k] as i32 - BG[k]).abs()).sum::<i32>() > 18)
+            .count();
+        assert!(
+            hits > 300,
+            "RGBA 会话的离屏渲染应画出地球，实际 {hits} 像素"
+        );
     }
 
     #[test]

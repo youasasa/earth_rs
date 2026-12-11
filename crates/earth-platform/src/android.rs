@@ -62,12 +62,32 @@ use earth_engine::{EngineConfig, TileDataSource};
 pub fn run_android_window(
     app: winit::platform::android::activity::AndroidApp,
     config: WindowConfig,
-    engine_config: EngineConfig,
+    mut engine_config: EngineConfig,
     source: Option<Arc<dyn TileDataSource>>,
 ) -> Result<(), PlatformError> {
     config
         .validate()
         .map_err(PlatformError::InvalidWindowConfig)?;
+
+    // --- 从 APK 的 `assets/` 读入全球影像 -----------------------------
+    //
+    // 不读也能跑，但引擎会退化成**程序化底图**：一片绿色斑块，看起来
+    // 「能渲染但不像地球」。这种降级极易被误判成渲染管线坏了，所以
+    // 有影像就一定要加载。
+    //
+    // `assets/` 里的文件在 APK 中是压缩存储的，必须走 `AssetManager`
+    // （`ndk` crate 已由 winit/android-activity 引入），不能用普通
+    // `std::fs` 读——后者在 APK 内根本看不到这些文件。
+    if let Some(img) = load_asset_imagery(&app, "earth_equirect.png") {
+        eprintln!(
+            "[earth] 已从 assets 载入影像 {}×{}",
+            img.width(),
+            img.height()
+        );
+        engine_config = engine_config.with_imagery(Arc::new(img));
+    } else {
+        eprintln!("[earth] assets 里没有可用影像，退回程序化底图");
+    }
 
     // 绑定 AndroidApp 的 EventLoop。`with_android_app` 是 winit 为
     // Android 提供的扩展构造函数，内部会接管 Activity 的生命周期回调。
@@ -83,4 +103,32 @@ pub fn run_android_window(
 
     eprintln!("[earth] EventLoop 就绪，进入 run_window_with_event_loop");
     run_window_with_event_loop(event_loop, config, engine_config, source)
+}
+
+/// 从 APK 的 `assets/` 读出并解码一张 PNG 影像。
+///
+/// 返回 `None` 表示「没有 / 读不出 / 解不了」，调用方据此退回程序化底图。
+/// 不返回 `Err`：影像缺失不该让整个应用起不来。
+fn load_asset_imagery(
+    app: &winit::platform::android::activity::AndroidApp,
+    name: &str,
+) -> Option<earth_formats::imagery::RgbaImage> {
+    use std::ffi::CString;
+
+    // SAFETY 说明：`asset_manager()` 返回系统给的原生指针，`ndk` 的安全
+    // 封装要求调用方保证它与 Activity 同生命周期。这里在 Activity 存活
+    // 期间同步读完就丢弃引用，不做任何跨生命周期的持有。项目
+    // `unsafe_code = "deny"`，本模块已按 FFI 约定做单点豁免（见文件头）。
+    let mgr = app.asset_manager();
+    let cname = CString::new(name).ok()?;
+    let mut asset = mgr.open(&cname)?;
+    // `buffer()` 一次拿到整块数据，比逐块 `read` 简单也不会漏读。
+    let bytes = asset.buffer().ok()?;
+    match earth_formats::png::decode_png(bytes) {
+        Ok(img) => Some(img),
+        Err(e) => {
+            eprintln!("[earth] assets/{name} 解码失败：{e}");
+            None
+        }
+    }
 }

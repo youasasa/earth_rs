@@ -193,13 +193,23 @@ def make_apk(sdk: Path, ndk: Path, so: Path, abi_dir: str, out: Path) -> Path:
         ]
     )
 
-    print("[2/4] 放入 .so（STORED，不压缩）")
+    print("[2/4] 放入 .so 与 assets")
     with_so = build / "app-with-so.apk"
+    assets = ANDROID_DIR / "app" / "src" / "main" / "assets"
     with zipfile.ZipFile(raw) as zin, zipfile.ZipFile(
         with_so, "w", zipfile.ZIP_DEFLATED
     ) as zout:
         for it in zin.infolist():
             zout.writestr(it, zin.read(it.filename))
+        # assets 必须放在 `assets/` 前缀下——Android 的 AssetManager 只认
+        # 这个路径。缺了影像，引擎会退化成程序化底图（绿色斑块），
+        # 看起来「能渲染但不像地球」，极易被误判成贴图管线坏了。
+        if assets.is_dir():
+            for f in sorted(assets.rglob("*")):
+                if f.is_file():
+                    rel = f.relative_to(assets).as_posix()
+                    zout.write(f, f"assets/{rel}")
+                    print(f"    assets/{rel} ({f.stat().st_size} 字节)")
         # Android 12+ 要求 .so 不压缩或 extractNativeLibs=true。
         # 用 STORED 最稳，代价是 APK 变大（`.so` 本身是压缩过的 ELF）。
         zout.write(so, f"lib/{abi_dir}/{so.name}", compress_type=zipfile.ZIP_STORED)

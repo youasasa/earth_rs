@@ -1514,6 +1514,15 @@ impl GlobeRenderer {
         self.tiles.len()
     }
 
+    /// 管线与颜色目标使用的格式。
+    ///
+    /// 离屏渲染必须用它创建 `OffscreenTarget`：格式与管线不一致时 GPU
+    /// 会静默丢弃 draw（画面全黑、零报错），而这正是本项目在 Android
+    /// 上栽过的坑。测试里也要靠它来复现/回归那个 bug。
+    pub fn color_format(&self) -> wgpu::TextureFormat {
+        self.color_format
+    }
+
     /// 当前上传的索引总数（三角形数 = `total_index_count() / 3`）。
     ///
     /// 供性能面板统计几何吞吐量，不需要额外遍历 GPU 资源。
@@ -2223,6 +2232,8 @@ pub struct OffscreenTarget {
     pub view: wgpu::TextureView,
     /// 尺寸。
     pub size: (u32, u32),
+    /// 纹理格式。**必须与创建它的管线一致**，否则整个 draw 会被丢弃。
+    pub format: wgpu::TextureFormat,
 }
 
 impl OffscreenTarget {
@@ -2261,6 +2272,7 @@ impl OffscreenTarget {
             texture,
             view,
             size: (width, height),
+            format,
         }
     }
 
