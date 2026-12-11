@@ -256,7 +256,17 @@ impl TerrainProvider for DemTerrainProvider {
     }
 
     fn skirt_height(&self) -> f64 {
-        self.skirt_height
+        // **裙边随高程夸张同比放大**。
+        //
+        // 裙边的作用是遮住相邻瓦片之间因高度不一致产生的缝隙。缝隙的
+        // 高度差本身就随 `height_exaggeration` 放大——`exaggerate=8` 时
+        // 100 m 的真实高差变成 800 m。若裙边仍是 1000 m 不变，缝隙就
+        // 遮不住了，表现为画面上一条竖直的黑线（实测 `?exaggerate=8`
+        // 时出现）。
+        //
+        // 乘上夸张系数后，裙边与地形起伏始终成固定比例，两种夸张倍数下
+        // 都刚好够用，也不会在 `exaggeration=1` 时多画无用几何。
+        self.skirt_height * self.height_exaggeration.max(1.0)
     }
 
     fn height_exaggeration(&self) -> f64 {
@@ -521,5 +531,42 @@ mod tests {
         // 同一瓦片摄入两次：缓存 1 条，计数 2 次（反映真实解码开销）。
         assert_eq!(p.cached_count(), 1);
         assert_eq!(p.decoded_count(), 2);
+    }
+
+    #[test]
+    fn 裙边随高程夸张同比放大() {
+        // 裙边的职责是遮住相邻瓦片之间的高度缝。缝隙随夸张放大，
+        // 裙边不跟着放大会在 exaggerated 视图里露出黑色竖线
+        // （实测 `?exaggerate=8` 时出现）。
+        let s = HeightmapStructure::new(0.1, 0.0).unwrap();
+        let r = TerrainRgbProvider::new("http://h/{z}/{x}/{y}.png", 12, 4, s)
+            .unwrap()
+            .with_name("test-dem");
+
+        for exag in [1.0, 2.0, 4.0, 8.0] {
+            let p = DemTerrainProvider::new(r.clone(), 6, 1000.0, exag);
+            assert!(
+                (p.skirt_height() - 1000.0 * exag).abs() < 1e-6,
+                "夸张 {exag} 倍时裙边应为 {}，实际 {}",
+                1000.0 * exag,
+                p.skirt_height()
+            );
+        }
+    }
+
+    #[test]
+    fn 夸张小于一时裙边不缩小() {
+        // `exaggerate < 1`（压平地形）时裙边不该跟着变短：地形虽然变平，
+        // 相邻瓦片边缘像素的采样差异依然存在，裙边仍需覆盖。
+        let s = HeightmapStructure::new(0.1, 0.0).unwrap();
+        let r = TerrainRgbProvider::new("http://h/{z}/{x}/{y}.png", 12, 4, s)
+            .unwrap()
+            .with_name("test-dem");
+        let p = DemTerrainProvider::new(r, 6, 1000.0, 0.5);
+        assert!(
+            p.skirt_height() >= 1000.0,
+            "压平地形的裙边不该缩短，实际 {}",
+            p.skirt_height()
+        );
     }
 }
