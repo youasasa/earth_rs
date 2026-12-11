@@ -386,32 +386,72 @@ const CURSOR_PAN = 'grabbing';
 const CURSOR_ORBIT = 'move';
 canvas.style.cursor = CURSOR_IDLE;
 
-// --- 右键菜单：三层拦截 ---------------------------------------------------
+// --- 右键菜单拦截 ---------------------------------------------------------
 //
-// 早期只在 canvas 上 `addEventListener('contextmenu', preventDefault)`，
-// 结果右键拖拽时浏览器菜单照样弹出来，还会打断拖拽。原因是：
+// 用户报告：「右键拖拽时 Chrome 的菜单（后退/前进/重新加载）还是弹出来」。
 //
-// 1. `contextmenu` 与 `pointerdown` 是**两个独立事件**，在 pointerdown 里
-//    调 preventDefault 拦不住菜单。
-// 2. `setPointerCapture` 只影响 pointer 系列事件，**不影响** `contextmenu`
-//    的派发位置——菜单仍按指针的实际坐标判断。
-// 3. 右键按下后如果先发生了一次 `pointerup`（哪怕只是捕获释放），
-//    浏览器就会在该位置弹菜单。
+// # 为什么早先的写法没挡住
 //
-// 所以这里挂到 document 上，用坐标判断是否在画布内：在画布内一律吃掉，
-// 画布外（顶栏等）保持浏览器的默认行为，不影响别处的正常使用。
-function pointInCanvas(clientX, clientY) {
-  const r = canvas.getBoundingClientRect();
-  return clientX >= r.left && clientX <= r.right &&
-         clientY >= r.top && clientY <= r.bottom;
+// 早期在 `document` 上按**坐标**判断是否在 canvas 内。问题是：
+//
+// - canvas 用 `margin:auto` 居中，四周是 `#stage` 的**空白背景**，
+//   颜色（#0a0e14）和画布几乎一样，肉眼分不出边界。鼠标落在画布外
+//   那几个像素上，`pointInCanvas` 返回 false，菜单照弹。
+// - 更糟的是：右键拖拽过程中指针很容易移出画布，`contextmenu` 在
+//   松开位置派发，坐标自然在 canvas 之外。
+//
+// # 三条判据，命中任意一条就拦
+//
+// 1. **区域**：落在 `#stage` 内。用户视角里「地球那块区域」是整个舞台。
+// 2. **手势待消费**（`pendingMenuBlock`）：右键按下 → 松开之间发生过
+//    拖拽，则**下一次** contextmenu 消费掉这个标记并拦截。
+// 3. 顶栏（`#bar`）不在 `#stage` 内、也没有手势标记，保持浏览器默认。
+//
+// # 为什么是「待消费」而不是「时间窗口」
+//
+// 最初写成「pointerup 后 300ms 内都拦」，结果**这 300ms 里整个页面
+// 的右键都失效了**——拖完地球立刻去点顶栏，菜单出不来。改成一次性
+// 消费：`contextmenu` 一到达就把标记清掉，下一个右键事件恢复正常。
+const stage = document.getElementById('stage');
+
+/// 右键手势产生的「待拦截」标记。
+///
+/// - `pointerdown`（右键）时置 true；
+/// - `pointerup` 保持 true（不立即清），因为 contextmenu 在它之后才派发；
+/// - `contextmenu` **消费**它：读一次就置 false。
+let pendingMenuBlock = false;
+/// 标记的「代」。用于超时兜底时判断是否已被新的一次右键取代。
+let menuBlockToken = 0;
+
+function inGlobeArea(target, clientX, clientY) {
+  // 区域判据：用 target 的祖先链判断，比纯坐标更可靠（坐标可能因滚动/
+  // 缩放而配不上，节点归属则不会）。
+  if (target instanceof Node && stage.contains(target)) return true;
+  // 坐标兜底：目标节点可能是 document/html（点在纯背景上）。
+  const r = stage.getBoundingClientRect();
+  return (
+    clientX >= r.left && clientX <= r.right &&
+    clientY >= r.top && clientY <= r.bottom
+  );
 }
 
-document.addEventListener('contextmenu', (e) => {
-  if (pointInCanvas(e.clientX, e.clientY)) {
+// capture 阶段是为了跑在任何人（包括扩展注入的监听器）之前。
+// 同时挂 window 与 document：某些扩展会在 window 上先 preventDefault
+// 再 stopPropagation，那样 document 就收不到了；window 层级更早。
+function blockContextMenu(e) {
+  // 手势标记是一次性的：读到就清，避免影响后续的普通右键。
+  // 同时递增 token，让 pointerdown 里那个 1 秒兜底定时器失效
+  // （否则它会把下一次右键刚置好的标记误清掉）。
+  const byGesture = pendingMenuBlock;
+  pendingMenuBlock = false;
+  if (byGesture) menuBlockToken++;
+  if (byGesture || inGlobeArea(e.target, e.clientX, e.clientY)) {
     e.preventDefault();
     e.stopPropagation();
   }
-}, { capture: true });
+}
+window.addEventListener('contextmenu', blockContextMenu, { capture: true });
+document.addEventListener('contextmenu', blockContextMenu, { capture: true });
 
 // `auxclick` 是鼠标中键/右键 click 的现代事件；右键在部分平台会触发，
 // 不拦的话可能触发「在新标签页打开链接」之类的行为。
@@ -421,22 +461,46 @@ canvas.addEventListener('auxclick', (e) => {
 
 let activePointer = null;
 
-canvas.addEventListener('pointerdown', (e) => {
+// 在**整个舞台**上监听指针（不是只绑 canvas）。
+//
+// `#stage` 是 `flex:1` + `display:flex`，canvas 靠 `margin:auto` 居中，
+// 四周留出的背景色和画布几乎一样黑——用户会在这些空白处右键，
+// 那里若没有 pointerdown 处理器，`rightDown` 就不会置位，
+// 随后的 contextmenu 只能靠区域判据，一旦坐标飘了就漏。
+stage.addEventListener('pointerdown', (e) => {
   // 只处理主键（左）与次键（右）。中键留给浏览器（滚轮点击新标签页）。
   if (e.button !== 0 && e.button !== 2) return;
-  // 右键：阻止默认行为。虽然 contextmenu 已在 document 上拦了，
-  // 这里再挡一次能避免 pointerdown 触发的选区/拖拽启动等副作用。
-  if (e.button === 2) e.preventDefault();
-  // `setPointerCapture` 让指针移出 canvas 后仍能收到事件——否则快速拖拽
+  // 右键：置「待拦截菜单」标记 + 阻止默认。
+  //
+  // 这个标记**不在这里消费**，而是留给随后的 `contextmenu`——因为
+  // 真机时序是 pointerup 之后才派发 contextmenu，且坐标可能已移出画布。
+  if (e.button === 2) {
+    pendingMenuBlock = true;
+    // 兜底：万一这次右键最终没有产生 contextmenu（例如在窗口外松开），
+    // 标记会残留并吞掉之后某个无关的右键。1 秒后自动清掉。
+    // 用「每代递增的 id」判断，避免把后续新按下的右键错误清理掉。
+    const token = ++menuBlockToken;
+    setTimeout(() => {
+      if (menuBlockToken === token) pendingMenuBlock = false;
+    }, 1000);
+    e.preventDefault();
+    // 顺带清掉选区：右键按住拖动在部分平台上会启动文本选择，
+    // 表现为画面外侧出现蓝色高亮块。
+    const sel = window.getSelection();
+    if (sel) sel.removeAllRanges();
+  }
+  // 左键：只有按在画布上才接管拖拽（在舞台空白处按下没有对应语义）。
+  if (e.button !== 2 && e.target !== canvas) return;
+  // `setPointerCapture` 让指针移出舞台后仍能收到事件——否则快速拖拽
   // 一旦划出画布就"卡住"，必须重新按下，体验很差。
-  canvas.setPointerCapture(e.pointerId);
+  stage.setPointerCapture(e.pointerId);
   activePointer = e.pointerId;
   canvas.style.cursor = e.button === 0 ? CURSOR_PAN : CURSOR_ORBIT;
   // 第三个参数是 MouseEvent.button：0 = 左（平移），2 = 右（倾斜）。
   pointer_down(e.clientX, e.clientY, e.button);
 });
 
-canvas.addEventListener('pointermove', (e) => {
+stage.addEventListener('pointermove', (e) => {
   // 没有按下时也要转发：Rust 侧没有 `last_pointer` 会直接返回，
   // 这样将来要加悬停高亮时不用再改接口。
   pointer_move(e.clientX, e.clientY);
@@ -445,19 +509,24 @@ canvas.addEventListener('pointermove', (e) => {
 const endDrag = (e) => {
   // 只有真的在拖动时才收尾。`pointerup` 可能在别处按下、指针滑进画布后
   // 才到达这里；那时 Rust 侧本来就没有拖拽状态，不必也不该重置。
+  //
+  // 注意**不要**在这里清理 `pendingMenuBlock`：contextmenu 在 pointerup
+  // 之后才派发，提前清掉就拦不住了。它由 `blockContextMenu` 一次性消费。
   if (activePointer === null) return;
   canvas.style.cursor = CURSOR_IDLE;
   pointer_up();
-  if (canvas.hasPointerCapture(activePointer)) {
-    canvas.releasePointerCapture(activePointer);
+  // 捕获挂在 `stage` 上（见 pointerdown），所以这里也要对 stage 释放。
+  if (stage.hasPointerCapture(activePointer)) {
+    stage.releasePointerCapture(activePointer);
   }
   activePointer = null;
 };
-canvas.addEventListener('pointerup', endDrag);
-canvas.addEventListener('pointercancel', endDrag);
+// 监听挂在 `stage` 上：捕获期间事件会先投递给 `stage`。
+stage.addEventListener('pointerup', endDrag);
+stage.addEventListener('pointercancel', endDrag);
 
-// 兜底：指针在画布外松开时 `pointerup` 可能落在 document 上（例如
-// 快速右键按下后立刻移出画布）。不补这一条，Rust 侧会一直保留拖拽状态，
+// 兜底：指针在舞台外松开时 `pointerup` 可能落在 document 上（例如
+// 快速右键按下后立刻移出窗口）。不补这一条，Rust 侧会一直保留拖拽状态，
 // 之后鼠标一动地球就自己转。
 window.addEventListener('pointerup', endDrag);
 window.addEventListener('blur', () => {
