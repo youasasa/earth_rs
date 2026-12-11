@@ -37,6 +37,12 @@ fn 演示tileset能解析() {
     // tile 引用，用来演示「一份模板多处摆放」）。
     assert_eq!(uris.len(), 7, "演示数据应有 7 个内容引用，实际 {uris:?}");
 
+    // 同一份 i3dm 被引用 3 次不是笔误，而是演示数据的核心意图：
+    // 一份模板 + 多个 tile 变换 = 实例化摆放。若生成脚本被改成只引用
+    // 一次，i3dm 的「模板复用」路径就没有被测到，必须失败。
+    let i3dm_refs = uris.iter().filter(|u| u.ends_with(".i3dm")).count();
+    assert_eq!(i3dm_refs, 3, "同一份 i3dm 应被 3 个 tile 引用，实际 {i3dm_refs}");
+
     // 三种格式都要在演示里出现——这是「解析器真的能处理 3D Tiles 1.0
     // 全部三种内容类型」的回归锚点。
     assert!(uris.iter().any(|u| u.ends_with(".b3dm")), "缺 b3dm");
