@@ -58,16 +58,34 @@ pub struct TileLodConfig {
 }
 
 impl TileLodConfig {
-    /// 桌面默认：Geographic 剖分，L2 保底、L6 封顶，每瓦片 16×16。
+    /// 桌面默认：Geographic 剖分，L2 保底、**L14** 封顶，每瓦片 16×16。
+    ///
+    /// # max_level 从 6 提到 14 的原因
+    ///
+    /// 早先封顶 L6。全球视图下没问题（只需要 L2），但**相机贴到地表时
+    /// L6 瓦片仍有几十公里宽**——地形数据精度到 L14，实际却只用到 L6，
+    /// 表现为「拉近了地形还是平的」。这不是地形解码的问题，而是 LOD
+    /// 根本不允许细化到那个层级。
+    ///
+    /// 14 与 `TerrainRgbProvider`/`DemTerrainProvider` 的可用层级一致
+    /// （Terrarium / Terrain-RGB 公开服务的上限）。再深就得靠上采样，
+    /// 那时应该由 provider 报告的可用层级决定，而不是配置里写死。
+    ///
+    /// # max_tiles 从 512 提到 1024
+    ///
+    /// 更深的层级意味着更多瓦片同时在视野内（L12 的视野覆盖几十个
+    /// 瓦片）。1024 是「四叉树一层约 64~256 个瓦片 × 数层」的量级；
+    /// 超出预算时 LOD 会停止细化（画质下降但不崩），所以这个上限是
+    /// 安全阀而非目标值。
     pub fn desktop() -> Self {
         Self {
             enabled: true,
             scheme: TilingScheme::Geographic,
             min_level: 2,
-            max_level: 6,
+            max_level: 14,
             segments: TileSegments::default(),
             geometric_error_level0: 5.0e5,
-            max_tiles: 512,
+            max_tiles: 1024,
             atlas: Some(AtlasConfig::desktop()),
         }
     }
@@ -490,7 +508,9 @@ mod tests {
         assert!(c.tile_lod.enabled);
         assert_eq!(c.tile_lod.scheme, TilingScheme::Geographic);
         assert_eq!(c.tile_lod.min_level, 2);
-        assert_eq!(c.tile_lod.max_level, 6);
+        // 14 与地形数据的可用层级一致：低到 L6 会在贴地时明显不够细。
+        assert_eq!(c.tile_lod.max_level, 14);
+        assert!(c.tile_lod.max_tiles >= 512, "深层级需要足够的瓦片预算");
         assert_eq!(c.tile_lod.segments, TileSegments::default());
         c.tile_lod.validate().unwrap();
     }

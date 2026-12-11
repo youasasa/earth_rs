@@ -89,6 +89,11 @@ pub struct LodView {
 
 impl LodView {
     /// 一组典型的全球视图参数，便于测试与文档示例。
+    /// 全球俯视视角的默认参数。
+    ///
+    /// `max_level = 14` 与 `TileLodConfig::desktop()` 保持一致，也与
+    /// Terrarium / Terrain-RGB 公开数据的可用层级一致。早先封顶 L6，
+    /// 贴到地表时瓦片仍有几十公里宽，地形看起来是平的。
     pub fn global_overview() -> Self {
         Self {
             camera_position: [2.4e7, 0.0, 1.0e7],
@@ -97,10 +102,10 @@ impl LodView {
             viewport_height: 720,
             max_sse: 16.0,
             min_level: 2,
-            max_level: 6,
+            max_level: 14,
             geometric_error_level0: 5.0e5,
             planet_radius: 6.371e6,
-            max_tiles: 512,
+            max_tiles: 1024,
         }
     }
 
@@ -414,26 +419,73 @@ fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
 /// 采样点用 `south/north/west/east` 线性插值，**不处理经度回绕**：
 /// 单个瓦片宽度 < π，不会跨 ±180°，所以线性插值是安全的。
 fn tile_faces_camera(rect: &TileRect, eye: [f64; 3], radius: f64) -> bool {
-    // 3×3 采样：0、0.5、1 三个位置在经纬两个方向组合。
+    // 先试「相机正下方」这一点。
+    //
+    // # 为什么必须单独处理它
+    //
+    // 极近视角（相机在 35 km 高、看 L2 瓦片）时，3×3 网格的采样点全部
+    // 落在瓦片边界上（经纬 0/±90/±180），**没有一个接近相机脚下**。
+    // 实测所有 L2 瓦片都被判 `faces=false`，包括 `dot(中心方向, forward)=0.94`
+    // 的那一个——它明明就在视野正中。结果是整片视野归零、LOD 退化成单网格。
+    //
+    // 把相机位置反投影到瓦片矩形的局部经纬度，作为第 10 个采样点。
+    if let Some((lon, lat)) = footprint_of_camera(eye, rect)
+        && faces_at(lon, lat, eye, radius)
+    {
+        return true;
+    }
+
+    // 3×3 网格：覆盖四角、四边中点与中心。
     const STEPS: [f64; 3] = [0.0, 0.5, 1.0];
     for &fy in &STEPS {
         let lat = rect.south + rect.height() * fy;
-        // 极区夹紧：cos(lat) 在 ±90° 附近误差放大，留一点余量。
-        let lat = lat.clamp(-FRAC_PI_2 + 1e-6, FRAC_PI_2 - 1e-6);
-        let (sin_lat, cos_lat) = lat.sin_cos();
         for &fx in &STEPS {
             let lon = rect.west + rect.width() * fx;
-            let (sin_lon, cos_lon) = lon.sin_cos();
-            let n = [cos_lat * cos_lon, cos_lat * sin_lon, sin_lat];
-            let point = scale3(n, radius);
-            // 相机相对该点切平面的高度为正 ⇒ 这一点从相机看得见。
-            let to_eye = sub3(eye, point);
-            if dot3(n, to_eye) > 0.0 {
+            if faces_at(lon, lat, eye, radius) {
                 return true;
             }
         }
     }
     false
+}
+
+/// 单点是否朝向相机（相机在该点切平面正面）。
+fn faces_at(lon: f64, lat: f64, eye: [f64; 3], radius: f64) -> bool {
+    // 极区夹紧：cos(lat) 在 ±90° 附近误差放大。
+    let lat = lat.clamp(-FRAC_PI_2 + 1e-6, FRAC_PI_2 - 1e-6);
+    let (sin_lat, cos_lat) = lat.sin_cos();
+    let (sin_lon, cos_lon) = lon.sin_cos();
+    let n = [cos_lat * cos_lon, cos_lat * sin_lon, sin_lat];
+    let point = scale3(n, radius);
+    let to_eye = sub3(eye, point);
+    dot3(n, to_eye) > 0.0
+}
+
+/// 相机位置在球面上的「星下点」经纬度，若落在 `rect` 内则返回。
+///
+/// 只关心「是否在矩形内」——落在外面说明相机看着的是别的区域，
+/// 网格采样会覆盖那种情况。
+fn footprint_of_camera(eye: [f64; 3], rect: &TileRect) -> Option<(f64, f64)> {
+    let len = norm3(eye);
+    if len < 1e-9 {
+        return None;
+    }
+    let n = scale3(eye, 1.0 / len);
+    let lat = n[2].clamp(-1.0, 1.0).asin();
+    let lon = n[1].atan2(n[0]);
+    // 经度回绕：`rect.west..rect.east` 不会跨 ±180°，但相机可能正好在
+    // 那条线上（lon = ±π）。把相机经度平移到与矩形同侧再比较。
+    let mut lon_c = lon;
+    if lon_c < rect.west - std::f64::consts::PI {
+        lon_c += 2.0 * std::f64::consts::PI;
+    } else if lon_c > rect.east + std::f64::consts::PI {
+        lon_c -= 2.0 * std::f64::consts::PI;
+    }
+    if lon_c >= rect.west && lon_c <= rect.east && lat >= rect.south && lat <= rect.north {
+        Some((lon_c, lat))
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -448,7 +500,9 @@ mod tests {
     fn 默认参数合法() {
         overview().validate().unwrap();
         assert_eq!(overview().min_level, 2);
-        assert_eq!(overview().max_level, 6);
+        // 14 与地形数据的可用层级一致；6 会让贴地时地形看起来很平。
+        assert_eq!(overview().max_level, 14);
+        assert!(overview().max_tiles >= 512, "深层级需要足够预算");
     }
 
     #[test]
@@ -568,7 +622,11 @@ mod tests {
 
     #[test]
     fn 最大层级封顶() {
+        // 用 max_level=8 而不是默认值测「封顶逻辑」本身：
+        // 默认的 14 在这组极端参数下会遍历到节点预算上限（几十万个节点），
+        // 测起来慢且与「封顶」这个不变量无关。
         let mut v = overview();
+        v.max_level = 8;
         v.max_sse = 0.001; // 强制尽可能细分
         v.max_tiles = 100_000;
         let sel = select_tiles(TilingScheme::Geographic, &v).unwrap();
@@ -900,5 +958,84 @@ mod tests {
                 t.y
             );
         }
+    }
+
+    #[test]
+    fn 极近视角不会因采样点全在瓦片边界而归零() {
+        // 真机 bug：相机在 24 km 距离（离地约 35 km）时可见瓦片归零。
+        //
+        // 根因是 `tile_faces_camera` 的 3×3 采样点全部落在瓦片**边界**
+        // （经纬 0/±90/±180），没有一个接近相机脚下。相机正下方那片
+        // 瓦片明明可见，却被判成 `faces=false`，于是整片视野被剔光。
+        //
+        // 修法是额外把「相机星下点」作为采样点。
+        for h in [1.0e5, 3.5e4, 2.0e4, 5.0e3] {
+            let v = over_surface(h);
+            let sel = select_tiles(TilingScheme::Geographic, &v)
+                .unwrap_or_else(|e| panic!("高度 {h} m 时报错：{e}"));
+            assert!(
+                !sel.tiles.is_empty(),
+                "地表上方 {h} m 处必须能选出瓦片（为 0 说明 LOD 退化成单网格）"
+            );
+        }
+    }
+
+    #[test]
+    fn 相机星下点落在矩形内被识别() {
+        // 直接测 `footprint_of_camera`：赤道经度 0° 正上方时，
+        // 星下点应落在「经度 0 附近、纬度 0 附近」的矩形里。
+        let r = 6.371e6_f64;
+        let eye = [r + 1.0e5, 0.0, 0.0];
+        let rect = TileRect {
+            south: -0.1,
+            north: 0.1,
+            west: -0.1,
+            east: 0.1,
+        };
+        let (lon, lat) = footprint_of_camera(eye, &rect).expect("星下点应在矩形内");
+        assert!(lon.abs() < 1e-9, "经度应为 0，实际 {lon}");
+        assert!(lat.abs() < 1e-9, "纬度应为 0，实际 {lat}");
+    }
+
+    #[test]
+    fn 星下点落在矩形外返回none() {
+        let r = 6.371e6_f64;
+        // 相机在 +X 方向，矩形却在 -X 侧。
+        let eye = [r + 1.0e5, 0.0, 0.0];
+        let rect = TileRect {
+            south: -0.1,
+            north: 0.1,
+            west: std::f64::consts::PI - 0.1,
+            east: std::f64::consts::PI,
+        };
+        assert!(
+            footprint_of_camera(eye, &rect).is_none(),
+            "相机看着东侧，不该在西侧矩形里"
+        );
+    }
+
+    #[test]
+    fn 深层级封顶与地形数据一致() {
+        // `TileLodConfig::desktop()` 的 max_level 必须 >= 地形 provider
+        // 的可用层级（14），否则「贴地时地形还是平的」——数据够细但
+        // LOD 不允许细化到那一层。
+        let v = overview();
+        assert!(
+            v.max_level >= 14,
+            "LOD 封顶 {} 低于地形数据可用层级 14，贴地时拿不到细节",
+            v.max_level
+        );
+    }
+
+    #[test]
+    fn 近距时层级能到十以上() {
+        // 12 km 距离下应能细化到 L10 以上（实测 L11）。
+        let v = over_surface(1.2e4);
+        let sel = select_tiles(TilingScheme::Geographic, &v).unwrap();
+        assert!(
+            sel.max_level_reached >= 10,
+            "12 km 高度只细化到 L{}，说明 max_level 或剔除判据仍在限制",
+            sel.max_level_reached
+        );
     }
 }
