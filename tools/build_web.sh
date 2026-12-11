@@ -82,6 +82,45 @@ else
     echo "（可运行 python tools/fetch_imagery.py 获取真实卫星影像）"
 fi
 
+# --- 校验：每个 `#[wasm_bindgen] pub fn` 都真的导出了 ---
+#
+# 踩过两次同一个坑：把 `#[wasm_bindgen]` 写在文档注释的同一行，
+# 属性成了注释的一部分。**编译不报错**，但函数根本不会导出——
+# 页面 import 时才炸，而且是「does not provide an export named X」
+# 这种一句话的运行时错误，很难和 Rust 源码联系起来。
+#
+# 这里对比两边的名字集合，不一致就让构建失败。
+python - <<'PY'
+import re, sys
+from pathlib import Path
+
+src = Path("apps/earth-viewer/src/wasm.rs").read_text(encoding="utf-8")
+js = Path("web/pkg/earth_viewer_wasm.js").read_text(encoding="utf-8")
+
+want = set(re.findall(r"#\[wasm_bindgen\]\s*pub\s+(?:async\s+)?fn\s+(\w+)", src))
+have = set(re.findall(r"^export function (\w+)\(", js, flags=re.M))
+
+missing = sorted(want - have)
+if missing:
+    print(
+        "错误：这些函数标记了 #[wasm_bindgen] 但没有出现在 JS 导出里：\n  "
+        + "\n  ".join(missing)
+        + "\n常见原因：属性被写进了文档注释行（`/// xx.#[wasm_bindgen]`）。",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+print(f"导出校验通过：{len(want)} 个函数")
+PY
+
+# --- 3D Tiles 演示数据 ----------------------------------------------------
+#
+# 生成一套自包含的 tileset.json + b3dm，供 ?tileset= 参数验证 3D Tiles
+# 链路。纯确定性生成（无外部依赖），所以每次都重建也无所谓。
+if [[ -f tools/make_tiles3d_demo.py ]]; then
+    echo "生成 3D Tiles 演示数据…"
+    python tools/make_tiles3d_demo.py web/tiles3d | tail -n 1
+fi
+
 echo
 echo "完成。wasm 产物："
 ls -lh web/pkg/ | sed 's/^/  /'

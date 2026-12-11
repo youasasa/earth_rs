@@ -25,9 +25,11 @@
 #![cfg(target_arch = "wasm32")]
 
 use std::cell::RefCell;
+use std::sync::Arc;
 
 use wasm_bindgen::prelude::*;
 
+use earth_engine::dem_terrain::DemTerrainProvider;
 use earth_engine::{Engine, EngineConfig, RenderSession};
 use earth_platform::web::{self, WebConfig};
 use earth_renderer::RenderContext;
@@ -53,6 +55,36 @@ struct EarthApp {
     last_pointer: Option<(f64, f64)>,
     /// 最近一次 `render_frame` 的错误，供 `status()` 读出来显示在页面上。
     last_error: Option<String>,
+    /// 在线瓦片源（未启用在线瓦片时为 `None`）。
+    ///
+    /// 持有它才能把 JS 下载好的字节投递进去；`Engine` 内部持有的是
+    /// 同一个 `Arc` 的 trait 对象，两边共享同一份状态。
+    online: Option<Arc<earth_platform::delivered_source::DeliveredTileSource>>,
+    /// 在线瓦片 URL 模板，形如 `https://host/{z}/{x}/{y}.png`。
+    online_template: Option<String>,
+    /// 已发起的下载数（诊断用）。
+    online_started: u64,
+    /// 地形 provider（未启用地形时为 `None`）。
+    terrain: Option<Arc<DemTerrainProvider>>,
+    /// 地形瓦片 URL 模板。
+    dem_template: Option<String>,
+    /// 已投递的地形瓦片数（诊断用）。
+    dem_loaded: u64,
+    /// 正在请求中的地形瓦片（去重，避免每帧重复发请求）。
+    dem_in_flight: std::collections::HashSet<(u32, u32, u32)>,
+    /// 3D Tiles 内容源（未启用时为 `None`）。
+    tiles3d: Option<Arc<earth_platform::delivered_content::DeliveredContentSource>>,
+    /// tileset.json 的基准 URL（用于把相对 uri 拼成绝对地址）。
+    tileset_base: Option<String>,
+    /// 已请求过的内容 uri（避免重复）。
+    tiles3d_requested: std::collections::HashSet<String>,
+    /// **已成功投递**的地形瓦片。
+    ///
+    /// 只靠 `dem_in_flight` 去重是不够的：交付后要从那里移除（允许重试），
+    /// 于是一旦移除，`pending_dem` 又会把同一张瓦片排进队列——
+    /// 实测同一批 4 个瓦片被请求了 176 次，provider 缓存里却始终只有 4 张，
+    /// 而画面几乎不变（数据被反复覆盖写）。所以必须单独记「已交付」。
+    dem_delivered: std::collections::HashSet<(u32, u32, u32)>,
 }
 
 /// 日志入口：统一打到浏览器控制台。
@@ -85,6 +117,39 @@ pub async fn start_with_imagery(
     width: u32,
     height: u32,
     imagery_url: Option<String>,
+) -> Result<String, JsValue> {
+    start_full(
+        canvas_id,
+        width,
+        height,
+        imagery_url,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+}
+
+/// 完整启动入口：影像 + 在线瓦片 + 地形 + 视角 + 高程夸张。
+///
+/// # 为什么参数这么多
+///
+/// 它们全部来自页面查询串（`?imagery=...&tiles=...&dem=...`），是扁平
+/// 的配置项。拼成一个结构体要在 wasm-bindgen 那边额外做一次对象映射，
+/// 对「一次性启动」这种调用反而不划算。超过 7 个参数会触发
+/// `clippy::too_many_arguments`，这里显式豁免并留一个后续重构的记号。
+#[allow(clippy::too_many_arguments)]
+#[wasm_bindgen]
+pub async fn start_full(
+    canvas_id: &str,
+    width: u32,
+    height: u32,
+    imagery_url: Option<String>,
+    online_template: Option<String>,
+    dem_tpl: Option<String>,
+    zoom: Option<f64>,
+    height_exaggeration: Option<f64>,
 ) -> Result<String, JsValue> {
     // **第一件事就是装日志后端**。
     //
@@ -192,8 +257,66 @@ pub async fn start_with_imagery(
     if let Some(img) = &imagery {
         engine_config = engine_config.with_imagery(img.clone());
     }
-    let engine = Engine::new(engine_config)
+
+    // --- 在线影像瓦片（可选）---
+    //
+    // 分工：**JS 负责下载，Rust 只做同步消费**。引擎的 `TileDataSource::load`
+    // 是同步的，而浏览器只有异步 fetch，在单线程 wasm 里同步等待会死锁。
+    // 所以这里挂一个被动接收的源，页面每帧把下载好的字节投递进来。
+    let (online, online_template) = match online_template.as_deref() {
+        Some(tpl) if !tpl.is_empty() => {
+            let src = Arc::new(earth_platform::delivered_source::DeliveredTileSource::new(
+                "web-fetch",
+            ));
+            log::info!("在线瓦片已启用：{tpl}");
+            (Some(src), Some(tpl.to_owned()))
+        }
+        _ => (None, None),
+    };
+
+    let mut engine = Engine::new(engine_config)
         .map_err(|e| JsValue::from_str(&format!("引擎初始化失败：{e}")))?;
+    // 起始缩放：地形起伏在全球视图下看不出来（6000 m 只占球半径 0.1%），
+    // 验证时需要拉近。`zoom < 1` 表示拉近（与 `OrbitCamera::zoom` 一致）。
+    if let Some(z) = zoom
+        && z.is_finite()
+        && z > 0.0
+    {
+        engine.camera_mut().zoom(z);
+        log::info!("起始缩放 {z}，相机距离 {:.3e} m", engine.camera().range);
+    }
+    // 数据源挂在 `Engine` 上（不是配置上）：它是一个有状态的运行期对象，
+    // 引擎要持续从它 `load`。
+    if let Some(src) = &online {
+        engine = engine.with_tile_source(src.clone());
+    }
+
+    // --- 地形（可选）---
+    //
+    // 与在线影像同一个套路：JS 下载、Rust 解码后 `ingest`。provider 本身
+    // 不碰网络（它只做「字节 → 高程」），所以这里只创建它并挂到引擎上，
+    // 实际瓦片由 [`deliver_dem`] 逐步喂进来。
+    //
+    // `min_level` 必须跟着数据层级走：如果 provider 的最小层级高于
+    // 引擎在全局视图下查询的层级，就会出现「provider 被查询但一次不命中」
+    // ——A/B 差异 0.00，比报错难查得多（原生路径踩过这个坑）。
+    // 高程夸张系数：1.0 = 真实比例。真实地形在全球/区域视图下起伏
+    // 只有球半径的千分之一，肉眼几乎看不出；调试与演示时可以放大。
+    let height_exaggeration = height_exaggeration.unwrap_or(1.0).clamp(0.1, 20.0);
+    let terrain = match dem_tpl.as_deref() {
+        Some(tpl) if !tpl.is_empty() => match build_terrain_provider(height_exaggeration) {
+            Ok(p) => {
+                engine.set_terrain_provider(p.clone());
+                log::info!("地形已启用：{tpl}");
+                Some(p)
+            }
+            Err(e) => {
+                log::warn!("地形 provider 创建失败：{e}");
+                None
+            }
+        },
+        _ => None,
+    };
     let mut session = RenderSession::with_context(ctx, engine.config(), px_w, px_h, format)
         .map_err(|e| JsValue::from_str(&format!("渲染会话初始化失败：{e}")))?;
     // 上传整球网格 + 首帧影像（图集模式下是拼好的图集）。
@@ -214,6 +337,17 @@ pub async fn start_with_imagery(
             frames: 0,
             last_pointer: None,
             last_error: None,
+            online,
+            online_template,
+            online_started: 0,
+            terrain,
+            dem_template: dem_tpl.filter(|t| !t.is_empty()),
+            dem_loaded: 0,
+            dem_in_flight: std::collections::HashSet::new(),
+            dem_delivered: std::collections::HashSet::new(),
+            tiles3d: None,
+            tileset_base: None,
+            tiles3d_requested: std::collections::HashSet::new(),
         });
     });
 
@@ -424,6 +558,474 @@ pub fn wheel(delta: f64) {
             app.zoom(delta / 100.0);
         }
     });
+}
+
+/// 构造 Terrain-RGB / Terrarium 的 provider。
+///
+/// 参数与原生路径（`main.rs::attach_dem`）保持一致，这样两边看到的地形
+/// 起伏相同：
+///
+/// - **垂直分辨率 0.25 m**：Terrarium 的原生精度是 1/256 m，0.25 m 量化
+///   足以保住细节，同时 u16 量程能覆盖 0…16383 m（珠峰在范围内）。
+/// - **鞋边 1000 m**：瓦片接缝处向下延伸的裙边，遮住相邻层级的缝隙。
+/// - **夸张系数 1.0**：不放大高程，保持与真实比例一致。
+/// - **可用层级 14**：AWS Terrain Tiles 到 z=14；更深层级靠上采样。
+fn build_terrain_provider(height_exaggeration: f64) -> Result<Arc<DemTerrainProvider>, String> {
+    let structure = earth_formats::terrain::HeightmapStructure::new(0.25, 0.0)
+        .map_err(|e| format!("高程量化结构非法：{e}"))?;
+    let raster =
+        earth_formats::terrain_rgb::TerrainRgbProvider::new("{z}/{x}/{y}.png", 14, 256, structure)
+            .map_err(|e| format!("地形 provider 模板非法：{e}"))?
+            .with_name("web-dem");
+    Ok(Arc::new(DemTerrainProvider::new(
+        raster,
+        14,
+        1000.0,
+        height_exaggeration,
+    )))
+}
+
+/// 投递一个下载好的地形瓦片（Terrarium 编码的 PNG）。
+///
+/// # 为什么先按 Terrarium 解，而不是直接 `ingest`
+///
+/// `DemTerrainProvider::ingest` 走的是 **Terrain-RGB** 公式
+/// （`-10000 + 0.1*(R*65536+G*256+B)`），而 AWS Terrain Tiles 用的是
+/// **Terrarium**（`R*256+G+B/256-32768`）。两者相差一个数量级，混用会
+/// 得到「高程全是三千万米」，看起来像坐标系出了问题。所以这里显式先
+/// `decode_terrarium` 再 `ingest_heights`。
+#[wasm_bindgen]
+pub fn deliver_dem(z: u32, x: u32, y: u32, bytes: &[u8]) -> bool {
+    use earth_streaming::{TileId, TilingScheme};
+
+    let Ok(tile) = TileId::new(TilingScheme::Geographic, z, x, y) else {
+        log::warn!("地形瓦片坐标非法：{z}/{x}/{y}");
+        return false;
+    };
+
+    EARTH.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let Some(app) = guard.as_mut() else {
+            return false;
+        };
+        app.dem_in_flight.remove(&(z, x, y));
+        let Some(provider) = app.terrain.clone() else {
+            return false;
+        };
+
+        let Ok(img) = earth_formats::png::decode_png(bytes) else {
+            log::warn!("地形瓦片 {z}/{x}/{y} 不是合法 PNG");
+            return false;
+        };
+        // `decode_terrarium` 直接返回 `Vec<f64>`（不做错误报告：逐像素
+        // 解码不会失败，越界像素按 0 处理）。
+        let heights = earth_formats::terrain_rgb::decode_terrarium(&img);
+        match provider.ingest_heights(&heights, img.width(), img.height(), tile) {
+            Ok(()) => {
+                app.dem_loaded += 1;
+                app.dem_delivered.insert((tile.level, tile.x, tile.y));
+                // 新地形到了，让引擎重建受影响的瓦片网格。不通知的话，
+                // 数据在缓存里但几何还是旧的——表现是"地形不生效"。
+                app.engine.invalidate_terrain_meshes();
+                true
+            }
+            Err(e) => {
+                log::warn!("地形瓦片 {z}/{x}/{y} 摄入失败：{e}");
+                false
+            }
+        }
+    })
+}
+
+/// 报告地形下载失败（释放去重标记，允许重试）。
+#[wasm_bindgen]
+pub fn fail_dem(z: u32, x: u32, y: u32) {
+    EARTH.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        if let Some(app) = guard.as_mut() {
+            app.dem_in_flight.remove(&(z, x, y));
+        }
+    });
+}
+
+/// 取下一批应下载的地形瓦片（`"z/x/y"` 的 JSON 数组）。
+///
+/// # 层级必须取自可见集，不能自己定
+///
+/// `DemTerrainProvider::request_tile_geometry` 只在**请求的那个 TileId**
+/// 或其**祖先**命中缓存。所以只投递 level 6 而引擎在全球视图下请求
+/// level 2，就永远拿不到数据——表现是「下载了 24 张地形、`loaded` 也在涨，
+/// 但画面与无地形完全一致」，且不报任何错。
+///
+/// 正确做法是直接用 `Engine::visible_tiles()` 里的瓦片：它们就是
+/// `sync_tiles` 会去 `request_tile_geometry` 的那些。
+#[wasm_bindgen]
+pub fn pending_dem(max: usize) -> String {
+    EARTH.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let Some(app) = guard.as_mut() else {
+            return "[]".to_owned();
+        };
+        if app.terrain.is_none() {
+            return "[]".to_owned();
+        }
+
+        // 先克隆瓦片列表再改 `dem_in_flight`（借用检查）。
+        let visible = app.engine.visible_tiles().to_vec();
+        let mut out = Vec::new();
+        for t in visible {
+            if out.len() >= max {
+                break;
+            }
+            let key = (t.level, t.x, t.y);
+            // 已交付的瓦片跳过：provider 已经缓存了它的高程，
+            // 再请求一次只会覆盖写入同一份数据，白费一次下载 + 一次网格重建。
+            if app.dem_delivered.contains(&key) || app.dem_in_flight.contains(&key) {
+                continue;
+            }
+            app.dem_in_flight.insert(key);
+            out.push(format!("{}/{}/{}", t.level, t.x, t.y));
+        }
+        if out.is_empty() && app.dem_loaded == 0 {
+            log::info!("地形：可见集为空，暂无可下载瓦片");
+        }
+        format!("[\"{}\"]", out.join("\",\""))
+    })
+}
+
+/// 从 URL 加载 3D Tiles 的 tileset.json 并挂到引擎上。
+///
+/// # 内容字节怎么来
+///
+/// 与影像/地形同一套路：这里只下载并解析 `tileset.json`（很小），
+/// 真正的 b3dm / glb 由页面按 [`pending_tiles3d`] 给出的清单去 `fetch`，
+/// 完成后调 [`deliver_tiles3d`] 投递。
+///
+/// 之所以不让 Rust 直接下载内容：内容可能几十 MB、多个并行，
+/// 而 wasm 侧没有并发原语，放在 JS 的 `fetch` 里才能利用浏览器的连接池。
+#[wasm_bindgen]
+pub async fn load_tileset(url: &str) -> Result<String, JsValue> {
+    const MAX_BYTES: usize = 32 << 20;
+
+    let bytes = earth_platform::web::fetch_bytes(url, MAX_BYTES)
+        .await
+        .map_err(|e| JsValue::from_str(&format!("下载 tileset.json 失败：{e}")))?;
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|e| JsValue::from_str(&format!("tileset.json 不是合法 UTF-8：{e}")))?;
+    let tileset = earth_formats::tiles3d_json::parse_tileset_json(text)
+        .map_err(|e| JsValue::from_str(&format!("解析 tileset.json 失败：{e}")))?;
+    let tile_count = tileset.content_uris.len();
+
+    // 基准 URL：取到最后一个 `/` 为止。相对 uri 都基于它拼接。
+    let base = url
+        .rfind('/')
+        .map_or(String::new(), |i| url[..=i].to_owned());
+
+    EARTH.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let Some(app) = guard.as_mut() else {
+            return Err(JsValue::from_str("引擎尚未初始化"));
+        };
+        let src =
+            Arc::new(earth_platform::delivered_content::DeliveredContentSource::new("web-tiles3d"));
+        app.engine.attach_tiles3d(Arc::new(tileset), src.clone());
+        app.tiles3d = Some(src);
+        app.tileset_base = Some(base.clone());
+        app.tiles3d_requested.clear();
+        log::info!("3D Tiles 已加载：{tile_count} 个内容 uri，基准 {base}");
+        Ok(format!("tileset 已加载：{tile_count} 个内容"))
+    })
+}
+
+/// 取下一批应下载的 3D Tiles 内容（相对 uri 的 JSON 数组）。
+#[wasm_bindgen]
+pub fn pending_tiles3d(max: usize) -> String {
+    EARTH.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let Some(app) = guard.as_mut() else {
+            return "[]".to_owned();
+        };
+        let Some(src) = &app.tiles3d else {
+            return "[]".to_owned();
+        };
+        // 直接问 tileset 要全部内容 uri，再看哪些还没请求过。
+        // 真正的按需加载（按可见性）需要 `visible_models`，但那是
+        // `TileModel` 而不是 uri，映射不到源码 uri——所以这里一次性
+        // 下载全部内容。对演示级 tileset（几个到几十个 tile）足够。
+        let all: Vec<String> = app
+            .engine
+            .tileset_content_uris()
+            .into_iter()
+            .flatten()
+            .collect();
+
+        let mut out = Vec::new();
+        for uri in all {
+            if out.len() >= max {
+                break;
+            }
+            if app.tiles3d_requested.contains(&uri) {
+                continue;
+            }
+            if !src.mark_requested(&uri) {
+                app.tiles3d_requested.insert(uri.clone());
+                continue;
+            }
+            app.tiles3d_requested.insert(uri.clone());
+            out.push(uri);
+        }
+        // uri 里可能有引号或反斜杠（极罕见），做最小转义。
+        let quoted: Vec<String> = out.iter().map(|u| json_escape(u)).collect();
+        format!("[\"{}\"]", quoted.join("\",\""))
+    })
+}
+
+/// 投递一份 3D Tiles 内容字节（b3dm / glb）。
+#[wasm_bindgen]
+pub fn deliver_tiles3d(uri: &str, bytes: &[u8]) -> bool {
+    EARTH.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let Some(app) = guard.as_mut() else {
+            return false;
+        };
+        let Some(src) = &app.tiles3d else {
+            return false;
+        };
+        src.deliver(uri, bytes.to_vec());
+        true
+    })
+}
+
+/// 报告一次 3D Tiles 内容下载失败。
+#[wasm_bindgen]
+pub fn fail_tiles3d(uri: &str) {
+    EARTH.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        if let Some(app) = guard.as_mut() {
+            app.tiles3d_requested.remove(uri);
+            if let Some(src) = &app.tiles3d {
+                src.fail(uri);
+            }
+        }
+    });
+}
+
+/// 3D Tiles 基准 URL（页面据此把相对 uri 拼成绝对地址）。
+#[wasm_bindgen]
+pub fn tileset_base_url() -> String {
+    EARTH.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .and_then(|a| a.tileset_base.clone())
+            .unwrap_or_default()
+    })
+}
+
+/// 3D Tiles 统计（JSON）。
+#[wasm_bindgen]
+pub fn tiles3d_stats() -> String {
+    EARTH.with(|cell| {
+        let guard = cell.borrow();
+        let Some(app) = guard.as_ref() else {
+            return "{}".to_owned();
+        };
+        match &app.tiles3d {
+            Some(src) => {
+                let s = app.engine.tiles3d_stats();
+                format!(
+                    "{{\"enabled\":true,\"active\":{},\"loaded\":{},\"models\":{},\"delivered\":{},\"failed\":{},\"visited\":{},\"selected\":{},\"pending\":{},\"triangles\":{},\"parsed\":{}}}",
+                    app.engine.tiles3d_active(),
+                    app.engine.tiles3d_loaded_count(),
+                    app.engine.visible_models().len(),
+                    src.delivered_count(),
+                    src.failed_count(),
+                    s.visited,
+                    s.selected,
+                    s.pending,
+                    s.triangles,
+                    s.parsed
+                )
+            }
+            None => "{\"enabled\":false}".to_owned(),
+        }
+    })
+}
+
+/// 地形瓦片 URL 模板（页面据此拼下载地址）。未启用地形时返回空串。
+///
+/// 名字带 `_url` 后缀是刻意的：`start_full` 有个同名参数 `dem_template`，
+/// 两者在同一个 crate 内共存时，闭包里的裸标识符会解析到参数而不是函数，
+/// 排查时极易误判（实际踩过一次：`dem_template()` 恒返回空串，
+/// 页面因此一张地形瓦片都不请求）。
+#[wasm_bindgen]
+pub fn dem_url_template() -> String {
+    EARTH.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .and_then(|a| a.dem_template.clone())
+            .unwrap_or_default()
+    })
+}
+
+/// 地形统计（JSON）。
+#[wasm_bindgen]
+pub fn dem_stats() -> String {
+    EARTH.with(|cell| {
+        let guard = cell.borrow();
+        let Some(app) = guard.as_ref() else {
+            return "{}".to_owned();
+        };
+        match &app.terrain {
+            Some(p) => format!(
+                "{{\"enabled\":true,\"loaded\":{},\"cached\":{},\"range\":{}}}",
+                app.dem_loaded,
+                p.cached_count(),
+                // 高程范围决定地形有没有真的生效：全是 0 说明一张都没解出来。
+                match app.engine.terrain_range() {
+                    Some((lo, hi)) => format!("[{lo:.1},{hi:.1}]"),
+                    None => "null".to_owned(),
+                }
+            ),
+            None => "{\"enabled\":false}".to_owned(),
+        }
+    })
+}
+
+/// 取下一批应当下载的在线瓦片（`"z/x/y"` 形式的 JSON 数组）。
+///
+/// # 为什么由 JS 来问「该下载什么」
+///
+/// 可见瓦片集由引擎的 LOD 遍历决定（`Engine::visible_tiles`），这个判断
+/// 只能在 Rust 侧做。但下载必须异步——所以每帧由页面调这里拿清单，
+/// 自己去 `fetch`，完成后调 [`deliver_tile`] 投递。
+///
+/// # 去重在 Rust 侧
+///
+/// 引擎每帧都会给出同一批可见瓦片。如果不去重，并发数会瞬间爆到几十上百，
+/// 浏览器会把它们排队并拖慢到无法交互。`mark_requested` 保证同一瓦片
+/// 同时只有一个请求在飞。
+#[wasm_bindgen]
+pub fn pending_tiles(max: usize) -> String {
+    EARTH.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let Some(app) = guard.as_mut() else {
+            return "[]".to_owned();
+        };
+        let Some(src) = &app.online else {
+            return "[]".to_owned();
+        };
+
+        // 模板里同时支持 `{z}/{x}/{y}` 与 `{level}/{column}/{row}` 两种写法，
+        // 与 Cesium / 标准 XYZ 的命名习惯各自对齐。
+        let Some(tpl) = &app.online_template else {
+            return "[]".to_owned();
+        };
+        let _ = tpl;
+
+        let mut out: Vec<String> = Vec::new();
+        // `visible_tiles()` 是按 LOD 遍历顺序返回的：通常父瓦片（粗）在前。
+        // 先请求粗层级，画面能更快从「占位」变成「有内容」。
+        for t in app.engine.visible_tiles().to_vec() {
+            if out.len() >= max {
+                break;
+            }
+            if !src.mark_requested(t) {
+                continue; // 已在请求中或已交付
+            }
+            out.push(format!("{}/{}/{}", t.level, t.x, t.y));
+            app.online_started += 1;
+        }
+        // 手工拼 JSON 而不是引入 serde_json：元素全是纯数字与斜杠，
+        // 不存在需要转义的字符，加一个依赖不值得。
+        format!("[\"{}\"]", out.join("\",\""))
+    })
+}
+
+/// 投递一个下载完成的瓦片（`z/x/y` + PNG/PPM 字节）。
+///
+/// 返回 `true` 表示成功解码并交给引擎；`false` 表示失败（已记录，
+/// 该瓦片下次还能重新请求）。
+#[wasm_bindgen]
+pub fn deliver_tile(z: u32, x: u32, y: u32, bytes: &[u8]) -> bool {
+    use earth_streaming::{TileId, TilingScheme};
+
+    let Ok(tile) = TileId::new(TilingScheme::Geographic, z, x, y) else {
+        log::warn!("投递的瓦片坐标非法：{z}/{x}/{y}");
+        return false;
+    };
+
+    // 与全局影像一致：按魔数判格式。在线瓦片常见 PNG，
+    // 部分服务（含本项目的 tools/tile_http_server.py）给 PPM。
+    let decoded = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        earth_formats::png::decode_png(bytes)
+    } else if bytes.starts_with(b"P6") {
+        earth_formats::imagery::parse_ppm(bytes)
+    } else {
+        log::warn!(
+            "瓦片 {z}/{x}/{y} 格式无法识别（前 8 字节 {:02x?}）",
+            &bytes[..bytes.len().min(8)]
+        );
+        return false;
+    };
+
+    EARTH.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let Some(app) = guard.as_mut() else {
+            return false;
+        };
+        let Some(src) = &app.online else {
+            return false;
+        };
+        match decoded {
+            Ok(img) => {
+                src.deliver(tile, img);
+                true
+            }
+            Err(e) => {
+                log::warn!("瓦片 {z}/{x}/{y} 解码失败：{e}");
+                src.fail(tile);
+                false
+            }
+        }
+    })
+}
+
+/// 报告一次下载失败，让该瓦片可以被重试。
+#[wasm_bindgen]
+pub fn fail_tile(z: u32, x: u32, y: u32) {
+    use earth_streaming::{TileId, TilingScheme};
+    let Ok(tile) = TileId::new(TilingScheme::Geographic, z, x, y) else {
+        return;
+    };
+    EARTH.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        if let Some(app) = guard.as_mut()
+            && let Some(src) = &app.online
+        {
+            src.fail(tile);
+        }
+    });
+}
+
+/// 在线瓦片统计（JSON）。
+#[wasm_bindgen]
+pub fn online_stats() -> String {
+    EARTH.with(|cell| {
+        let guard = cell.borrow();
+        let Some(app) = guard.as_ref() else {
+            return "{}".to_owned();
+        };
+        match &app.online {
+            Some(src) => format!(
+                "{{\"started\":{},\"delivered\":{},\"failed\":{},\"cached\":{}}}",
+                app.online_started,
+                src.delivered_count(),
+                src.failed_count(),
+                src.cached_count()
+            ),
+            None => "{\"enabled\":false}".to_owned(),
+        }
+    })
 }
 
 /// 画布尺寸变化（窗口拉伸 / 设备像素比变化）。

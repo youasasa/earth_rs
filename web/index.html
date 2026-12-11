@@ -51,11 +51,47 @@
     <pre id="msg"></pre>
   </div>
 
+<script>
+// 在加载 wasm 之前**先**接管 console：把每条输出同时存进
+// `window.__earthLogs`，供自动化脚本读取。
+//
+// 为什么要这么做：无头浏览器截图时看不到 DevTools 面板，而 Web 端的
+// 失败往往是「页面卡在初始化中」，真正原因只在控制台里。有了这个数组，
+// 截图脚本就能把原因一起打印出来。
+//
+// 必须放在 module script 之前执行——否则早于它输出的日志（包括 wasm
+// 加载失败）会漏掉。
+window.__earthLogs = [];
+for (const level of ['log', 'warn', 'error', 'info']) {
+  const orig = console[level].bind(console);
+  console[level] = (...args) => {
+    try {
+      window.__earthLogs.push(
+        '[' + level + '] ' + args.map(a => (typeof a === 'string' ? a : String(a))).join(' ')
+      );
+      if (window.__earthLogs.length > 200) window.__earthLogs.shift();
+    } catch (e) { /* 记录失败不能影响主流程 */ }
+    orig(...args);
+  };
+}
+// 未捕获的异常也要记：wasm 里 panic 会走这里。
+window.addEventListener('error', (e) => {
+  window.__earthLogs.push('[uncaught] ' + (e.message || e));
+});
+window.addEventListener('unhandledrejection', (e) => {
+  window.__earthLogs.push('[reject] ' + (e.reason && e.reason.message ? e.reason.message : e.reason));
+});
+</script>
+
 <script type="module">
 // wasm-bindgen 生成的胶水：`wasm-pack build --target web` 产出 pkg/。
 import init, {
-  start_with_imagery, render_frame, selftest, shutdown,
+  start_full, render_frame, selftest, shutdown,
   pointer_down, pointer_move, pointer_up, wheel, resize,
+  pending_tiles, deliver_tile, fail_tile, online_stats,
+  pending_dem, deliver_dem, fail_dem, dem_url_template, dem_stats,
+  load_tileset, pending_tiles3d, deliver_tiles3d, fail_tiles3d,
+  tileset_base_url, tiles3d_stats,
 } from './pkg/earth_viewer_wasm.js';
 
 const msg = document.getElementById('msg');
@@ -72,6 +108,122 @@ function show(text, isErr = false) {
 let running = false;
 let frames = 0;
 let startedAt = 0;
+// 在线瓦片：同时在飞的请求数。8 与 Cesium 的 loadingDescendantLimit
+// 同一量级——再多对带宽收益很小，反而会挤掉本帧的渲染预算。
+let inFlight = 0;
+const MAX_IN_FLIGHT = 8;
+let tileTemplate = null;
+// 地形层级**不再由页面指定**：`pending_dem` 直接返回引擎可见集里的
+// 瓦片（那才是 `sync_tiles` 会去查的层级）。自己定一个层级会踩
+// 「provider 被查询但一次不命中」的坑——画面与无地形完全一致且不报错。
+let demTpl = null;
+let demInFlight = 0;
+// 3D Tiles：tileset 的基准 URL（相对 uri 拼绝对地址用）。
+let tiles3dBase = null;
+let tiles3dInFlight = 0;
+const MAX_T3D_IN_FLIGHT = 4;
+let demLoadedOnce = 0;
+const MAX_DEM_IN_FLIGHT = 4;
+
+// 拉一批地形瓦片。与影像逻辑相同，但层级固定且数量更小。
+function pumpDem() {
+  if (!demTpl) return;
+  if (demInFlight >= MAX_DEM_IN_FLIGHT) return;
+  let list;
+  try {
+    list = JSON.parse(pending_dem(MAX_DEM_IN_FLIGHT - demInFlight));
+  } catch (e) {
+    console.warn('pending_dem 调用失败：' + e);
+    return;
+  }
+  if (list.length === 0) {
+    // 只在第一次（还没有任何加载）时提示，避免每 20 帧刷一条。
+    if (demLoadedOnce === 0) {
+      console.info('地形：本批没有可下载的瓦片（模板 ' + demTpl + '）');
+      demLoadedOnce = -1; // 只提示一次
+    }
+    return;
+  }
+  for (const key of list) {
+    const [z, x, y] = key.split('/').map(Number);
+    const url = demTpl
+      .replace('{z}', z).replace('{level}', z)
+      .replace('{x}', x).replace('{column}', x)
+      .replace('{y}', y).replace('{row}', y);
+    demInFlight++;
+    fetch(url)
+      .then((r) => (r.ok ? r.arrayBuffer() : Promise.reject(new Error('HTTP ' + r.status))))
+      .then((buf) => {
+        if (deliver_dem(z, x, y, new Uint8Array(buf))) demLoadedOnce++;
+      })
+      .catch(() => fail_dem(z, x, y))
+      .finally(() => {
+        demInFlight--;
+      });
+  }
+}
+
+// 拉一批待下载瓦片并发出去。**不 await**：下载与渲染必须并行，
+// 否则每次等网络往返就掉帧。
+// 拉一批 3D Tiles 内容（b3dm / glb）。
+function pumpTiles3d() {
+  if (!tiles3dBase || tiles3dInFlight >= MAX_T3D_IN_FLIGHT) return;
+  let list;
+  try {
+    list = JSON.parse(pending_tiles3d(MAX_T3D_IN_FLIGHT - tiles3dInFlight));
+  } catch (e) {
+    return;
+  }
+  for (const uri of list) {
+    // b3dm 里可能引用外部 glb（作为 uri 字段）；那种情况由 Rust 侧解析
+    // 后再次走本通道，这里只管把相对路径拼成绝对地址。
+    const url = uri.startsWith('http') ? uri : tiles3dBase + uri;
+    tiles3dInFlight++;
+    fetch(url)
+      .then((r) => (r.ok ? r.arrayBuffer() : Promise.reject(new Error('HTTP ' + r.status))))
+      .then((buf) => {
+        deliver_tiles3d(uri, new Uint8Array(buf));
+      })
+      .catch(() => fail_tiles3d(uri))
+      .finally(() => {
+        tiles3dInFlight--;
+      });
+  }
+}
+
+function pumpTiles() {
+  if (!tileTemplate || inFlight >= MAX_IN_FLIGHT) return;
+  let list;
+  try {
+    list = JSON.parse(pending_tiles(MAX_IN_FLIGHT - inFlight));
+  } catch (e) {
+    return;
+  }
+  for (const key of list) {
+    const [z, x, y] = key.split('/').map(Number);
+    // 模板支持 {z}/{x}/{y}，也支持 Cesium 风格的 {level}/{column}/{row}。
+    const url = tileTemplate
+      .replace('{z}', z).replace('{level}', z)
+      .replace('{x}', x).replace('{column}', x)
+      .replace('{y}', y).replace('{row}', y)
+      // TMS 的行号从南往北，XYZ 从北往南；给了 {reverseY} 时换算。
+      .replace('{reverseY}', String(2 ** z - 1 - y));
+    inFlight++;
+    fetch(url, { cache: 'force-cache' })
+      .then((r) => (r.ok ? r.arrayBuffer() : Promise.reject(new Error('HTTP ' + r.status))))
+      .then((buf) => {
+        deliver_tile(z, x, y, new Uint8Array(buf));
+      })
+      .catch(() => {
+        // 失败要显式回报，否则这张瓦片会永远停在"请求中"、再也不重试。
+        fail_tile(z, x, y);
+      })
+      .finally(() => {
+        inFlight--;
+      });
+  }
+}
+
 function loop() {
   if (!running) return;
   // `render_frame` 返回 false 表示已停止（surface 丢失等）。
@@ -89,6 +241,12 @@ function loop() {
          '按 F12 打开控制台，查找 [ERROR] 开头的行——那通常是\n' +
          'GPU 校验失败的具体原因（例如 surface 格式与管线不一致）。', true);
   }
+  // 每 4 帧补一次瓦片：太频繁会淹没调度器，太稀疏则瓦片到达不及时。
+  if (frames % 4 === 0) pumpTiles();
+  // 地形瓦片数量少（9 张）、解码重，单独用更长的间隔。
+  if (frames % 20 === 0) pumpDem();
+  // 3D Tiles 内容较大，间隔更长。
+  if (frames % 20 === 10) pumpTiles3d();
   requestAnimationFrame(loop);
 }
 
@@ -147,7 +305,33 @@ async function boot() {
     const imagery = qs.has('imagery')
       ? qs.get('imagery')
       : './earth_equirect.png';
-    const text = await start_with_imagery('earth', w, h, imagery);
+    // 在线瓦片模板（可选）：给了就按需下载高清瓦片替换全局贴图。
+    //   ?tiles=http://localhost:8099/tiles/{z}/{x}/{y}.ppm
+    // 留空则只用单张全局影像。
+    tileTemplate = qs.get('tiles') || null;
+    // 地形瓦片模板（可选），例如：
+    //   ?dem=http://localhost:8099/dem/{z}/{x}/{y}.png   （Terrarium 编码 PNG）
+    const demUrl = qs.get('dem') || null;
+    // 起始缩放（可选）：?zoom=0.02 让相机距离缩小 50 倍，便于看清地形起伏。
+    const zoom = qs.has('zoom') ? parseFloat(qs.get('zoom')) : null;
+    // 高程夸张（可选）：?exaggerate=4 让地形起伏放大 4 倍。
+    // 真实比例（1.0）在区域视图下几乎没有视觉起伏，这是数据本身的尺度
+    // 决定的（珠峰 8848 m 相对于 6371 km 半径是 0.14%）。
+    const exag = qs.has('exaggerate') ? parseFloat(qs.get('exaggerate')) : null;
+    const text = await start_full('earth', w, h, imagery, tileTemplate, demUrl, zoom, exag);
+    demTpl = dem_url_template() || null;
+    // 3D Tiles（可选）：?tileset=<url> 指向 tileset.json。
+    // 加载失败不阻断渲染——地球照常显示，只是没有模型。
+    const tilesetUrl = qs.get('tileset') || null;
+    if (tilesetUrl) {
+      try {
+        const r = await load_tileset(tilesetUrl);
+        tiles3dBase = tileset_base_url() || null;
+        console.info('3D Tiles：' + r);
+      } catch (e) {
+        console.warn('3D Tiles 加载失败：' + (e && e.message ? e.message : e));
+      }
+    }
     fps.textContent = text;
     msg.style.display = 'none';
     running = true;
@@ -237,6 +421,25 @@ document.addEventListener('visibilitychange', () => {
 });
 
 window.addEventListener('beforeunload', () => shutdown());
+
+// 把运行期统计暴露到全局，供自动化截图脚本读取。
+//
+// ES module 里的 `import` 在模块作用域内，外部（CDP / 控制台）看不到，
+// 所以显式挂到 `window` 上。`selftest()` 与 `online_stats()` 都从 Rust 侧
+// 取实时状态，是排查「瓦片到底下载了没有」最直接的手段。
+window.__earthStats = () => {
+  try {
+    const base = JSON.parse(selftest());
+    const online = JSON.parse(online_stats());
+    const dem = JSON.parse(dem_stats());
+    const t3d = JSON.parse(tiles3d_stats());
+    return { ...base, online, dem, tiles3d: t3d,
+             in_flight: inFlight, dem_in_flight: demInFlight, t3d_in_flight: tiles3dInFlight,
+             dem_tpl: demTpl, tile_tpl: tileTemplate, dem_loaded_js: demLoadedOnce };
+  } catch (e) {
+    return { error: String(e) };
+  }
+};
 
 boot();
 </script>

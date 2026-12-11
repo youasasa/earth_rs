@@ -33,6 +33,9 @@ assets/tileset_demo/
 # wasm-pack 产物（由 tools/build_web.sh 生成）
 web/pkg/
 
+# 3D Tiles 演示数据（由 tools/make_tiles3d_demo.py 生成）
+web/tiles3d/
+
 # Web 端影像（由 tools/build_web.sh 从 assets/earth_equirect.* 转换而来）
 # 与上面的 assets 规则同理：第三方影像数据不随代码发布。
 # 缺失时页面回退程序化底图，仍是可运行的蓝色地球。

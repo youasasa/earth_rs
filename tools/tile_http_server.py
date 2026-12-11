@@ -78,8 +78,22 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "image/x-portable-pixmap")
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
+        # CORS：Web 页面跑在 8080，瓦片跑在 8099，浏览器视为不同源。
+        # 没有这个头，`fetch` 会被拦在 CORS 检查上——表现是**每个请求都
+        # 失败**，而服务端日志里却是 200（浏览器根本不让脚本读响应）。
+        # 这是开发用服务器，放开到 `*` 无妨。
+        self.send_header("Access-Control-Allow-Origin", "*")
         self.end_headers()
         self.wfile.write(data)
+
+    def do_OPTIONS(self) -> None:  # noqa: N802 (http.server 约定)
+        """预检请求。带自定义头的跨源请求会先发 OPTIONS。"""
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "*")
+        self.send_header("Access-Control-Max-Age", "600")
+        self.end_headers()
 
     def log_message(self, fmt: str, *args) -> None:
         # 只打印简要请求行，避免刷屏。

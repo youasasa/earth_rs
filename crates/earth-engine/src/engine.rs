@@ -133,6 +133,8 @@ pub struct Engine {
     tile_meshes: TileMeshCache,
     /// 上一帧 LOD 选出的可见瓦片。
     visible_tiles: Vec<TileId>,
+    /// 上一次 3D Tiles 遍历失败的原因（去重日志用，成功后清空）。
+    tiles3d_last_error: Option<String>,
     /// 可选的按瓦片在线影像数据源。
     ///
     /// `None`（默认）时图集内容全部来自整幅等距圆柱贴图的 `crop_uv`；
@@ -227,6 +229,7 @@ impl Engine {
             scheduler: Scheduler::new(budget),
             tile_meshes,
             visible_tiles: Vec::new(),
+            tiles3d_last_error: None,
             tile_source: None,
             tile_delivery: HashMap::new(),
             record_config,
@@ -282,6 +285,18 @@ impl Engine {
         self.tiles3d_models.loaded_count()
     }
 
+    /// 已挂载 tileset 的全部内容 uri（未挂载时为空）。
+    ///
+    /// 给 Web 端用：引擎的 `Tiles3dContentSource::fetch` 是同步的，
+    /// 浏览器只能异步下载，所以页面需要先知道「有哪些内容要下」。
+    /// 这里按 tileset 声明顺序返回，调用方自行去重与限流。
+    pub fn tileset_content_uris(&self) -> Vec<Option<String>> {
+        self.tiles3d_models
+            .tileset()
+            .map(|t| t.content_uris.clone())
+            .unwrap_or_default()
+    }
+
     /// 本帧 3D Tiles 统计。
     pub fn tiles3d_stats(&self) -> Tiles3dStats {
         self.tiles3d_stats
@@ -330,6 +345,35 @@ impl Engine {
                 .from_cartesian(eye)
                 .unwrap_or_else(|| Cartographic::from_degrees(0.0, 0.0, 0.0).unwrap()),
         );
+
+        // **视锥退化兜底**：当注视点正好是地心时，`forward` 与地表法线
+        // `up` 都沿半径方向、几乎平行，叉乘得不到稳定的右向量，
+        // 遍历器会拒绝构建视锥（`InvalidTiles3dInput`）。
+        //
+        // 这在真实数据里也会发生（任何以地心为中心的 tileset）。做法与
+        // Cesium 的 `Camera.frustum` 一致：换一个不平行的参考方向。
+        // 用相机自身的 `heading` 方向（与半径垂直）最自然。
+        let up = if forward.dot(up).abs() > 0.999 {
+            let c = self.camera.to_camera(&self.config.ellipsoid, width, height);
+            match c {
+                // `camera_to_ecef` 的 X 轴（右方向）天然与视线垂直。
+                Ok(cam) => {
+                    let right = DVec3::from_array([
+                        cam.camera_to_ecef.x_axis.x,
+                        cam.camera_to_ecef.x_axis.y,
+                        cam.camera_to_ecef.x_axis.z,
+                    ]);
+                    // `up' = right × forward` 保证三者正交。
+                    right.cross(forward).normalize_or_zero()
+                }
+                Err(_) => up,
+            }
+        } else {
+            up
+        };
+        if up.length_squared() <= 0.0 {
+            return Ok(Tiles3dStats::default());
+        }
 
         let view = earth_streaming::TraversalView {
             camera_position: [eye.x, eye.y, eye.z],
@@ -576,6 +620,26 @@ impl Engine {
         self.tile_delivery.clear();
     }
 
+    /// 让所有瓦片网格失效，下一帧重建。
+    ///
+    /// # 什么时候需要
+    ///
+    /// 地形数据是**渐次到达**的：`DemTerrainProvider` 缓存了新瓦片，但
+    /// 已生成的网格还是按旧高程算的。不主动失效的话，画面会一直用旧
+    /// 几何——表现是「地形数据在缓存里但看不出起伏」，非常难查。
+    ///
+    /// `clear` 会推进 `generation`，`RenderSession::sync_tiles` 据此
+    /// 整批重建 GPU 缓冲。
+    ///
+    /// # 代价
+    ///
+    /// 每次调用都会重建全部可见网格。地形瓦片是批量投递的（每次 9 张
+    /// 一个 3×3 邻域），所以实际调用次数很少；但如果将来改成逐张播报，
+    /// 需要加节流，否则会频繁重建。
+    pub fn invalidate_terrain_meshes(&mut self) {
+        self.tile_meshes.clear();
+    }
+
     /// 已交付的在线瓦片数（诊断）。
     pub fn delivered_tile_count(&self) -> usize {
         self.tile_delivery.len()
@@ -631,8 +695,28 @@ impl Engine {
         self.visible_models.clear();
         self.tiles3d_stats = Tiles3dStats::default();
         if self.tiles3d_models.is_active() {
-            let stats = self.update_tiles3d(camera.eye, width, height)?;
-            self.tiles3d_stats = stats;
+            // **3D Tiles 失败不能拖垮整帧**。
+            //
+            // 遍历器对相机姿态有硬性要求（例如「上方向与前方不能几乎平行」
+            // ——贴近地表时确实可能发生）。用 `?` 把错误抛出去会让地球本体
+            // 也一帧都不画，画面直接全黑，而错误原因跟地球毫无关系。
+            //
+            // 这里降级为「本帧不画模型 + 记一条警告」，与 Cesium 的行为一致：
+            // tileset 出问题只是那组模型消失，地球照常显示。
+            match self.update_tiles3d(camera.eye, width, height) {
+                Ok(stats) => {
+                    self.tiles3d_stats = stats;
+                    self.tiles3d_last_error = None;
+                }
+                Err(e) => {
+                    // 只在首次或错误变化时记，避免每帧刷屏。
+                    let msg = e.to_string();
+                    if self.tiles3d_last_error.as_deref() != Some(msg.as_str()) {
+                        log::warn!("3D Tiles 本帧跳过：{msg}");
+                        self.tiles3d_last_error = Some(msg);
+                    }
+                }
+            }
         }
 
         let cull = cull_tree(&self.scene, &camera);

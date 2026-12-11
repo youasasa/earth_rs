@@ -54,6 +54,8 @@ pub mod tile_fetch;
 pub mod tiles;
 pub mod window;
 
+pub mod delivered_content;
+pub mod delivered_source;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod native;
 #[cfg(target_arch = "wasm32")]
