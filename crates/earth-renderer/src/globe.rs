@@ -74,13 +74,25 @@ const WATER_VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 4] = [
 ];
 
 /// 颜色格式。sRGB 保证 Gamma 正确。
-/// 渲染管线的颜色目标格式。
 ///
-/// **公开**是因为 platform 层配置窗口 Surface 时必须用同一个格式：
-/// wgpu 的 `RenderPipeline` 与 color attachment 格式必须一致，
-/// 不一致会在第一次绘制时报错（或静默给出错误颜色）。
-/// 让两处引用同一个常量，而不是各自硬编码。
+/// 这是**首选**格式，不是唯一可用格式。窗口 Surface 的格式由平台决定
+/// （浏览器 WebGPU 在部分机器上只提供非 sRGB 的 `Bgra8Unorm` /
+/// `Rgba8Unorm`，甚至只给 `Rgba16Float`），管线必须与 Surface 对齐，
+/// 因此 [`GlobeRenderer::new_with_format`] 允许传入实际格式。
+/// 这个常量只用于「格式由本项目自己决定」的场合：离屏渲染、单测。
 pub const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8UnormSrgb;
+
+/// 判断格式是否自带 sRGB 编码。
+///
+/// wgpu 31 没有提供 `TextureFormat::is_srgb()`（早期版本有过），
+/// 所以这里自己匹配一遍。只列 Surface 可能出现的格式——压缩纹理
+/// 不可能作为渲染目标，不需要考虑。
+pub fn format_is_srgb(format: wgpu::TextureFormat) -> bool {
+    matches!(
+        format,
+        wgpu::TextureFormat::Rgba8UnormSrgb | wgpu::TextureFormat::Bgra8UnormSrgb
+    )
+}
 
 /// 相机 uniform。必须与 WGSL 的 `Camera` 结构一致。
 ///
@@ -91,11 +103,29 @@ pub const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8UnormSrg
 struct CameraUniform {
     /// 投影矩阵 P。
     projection: [[f32; 4]; 4],
+    /// `x` = 是否由着色器自己做线性→sRGB 编码（1.0 = 要，0.0 = 不要）。
+    ///
+    /// # 为什么要这个开关
+    ///
+    /// 着色器输出的是**线性**辐射亮度值，正常由 `*Srgb` 格式的硬件做
+    /// 编码。但 Surface 格式由平台决定：浏览器 WebGPU 在部分机器上
+    /// 只给 `Bgra8Unorm` / `Rgba8Unorm`（不带 sRGB），此时硬件不做编码，
+    /// 线性值被当成 sRGB 直接显示 —— 画面明显偏暗、发灰、对比度低。
+    ///
+    /// 这个标志让着色器在格式非 sRGB 时自己乘一遍 gamma，保证两种
+    /// 格式下看到的亮度一致。
+    ///
+    /// 用 `vec4` 而不是单个 `f32`：std140 下结构体尾部的标量会被对齐
+    /// 填充，显式 `vec4` 让 WGSL 与 Rust 的布局不会有歧义。
+    encode_srgb: [f32; 4],
 }
 
 impl CameraUniform {
-    fn new(projection: [[f32; 4]; 4]) -> Self {
-        Self { projection }
+    fn new(projection: [[f32; 4]; 4], encode_srgb: bool) -> Self {
+        Self {
+            projection,
+            encode_srgb: [if encode_srgb { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
+        }
     }
 }
 
@@ -466,6 +496,8 @@ pub struct GlobeRenderer {
     total_indices: u64,
     depth_view: Option<wgpu::TextureView>,
     size: (u32, u32),
+    /// 管线 color target 与渲染目标的格式。Surface 路径下由平台决定。
+    color_format: wgpu::TextureFormat,
     // 分组 2：影像。纹理必须自己持有，否则 bind group 里的 view 会悬空。
     imagery_bgl: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
@@ -477,11 +509,37 @@ pub struct GlobeRenderer {
 }
 
 impl GlobeRenderer {
-    /// 创建渲染器。
+    /// 创建渲染器（使用首选的 [`COLOR_FORMAT`]）。
     ///
     /// 会立即编译着色器并创建管线。着色器有语法错误会在这里暴露，
     /// 而不是等到第一次绘制。
+    ///
+    /// **窗口渲染不要用这个入口**：Surface 的格式由平台决定，必须与管线
+    /// 一致，请改用 [`Self::new_with_format`] 并传入
+    /// `surface.get_capabilities()` 里选出的格式。这个入口只适合离屏
+    /// 渲染（格式由本项目自己创建，天然一致）。
     pub fn new(ctx: &RenderContext, width: u32, height: u32) -> Result<Self, RenderError> {
+        Self::new_with_format(ctx, width, height, COLOR_FORMAT)
+    }
+
+    /// 创建渲染器，管线颜色目标格式由调用方指定。
+    ///
+    /// # 为什么必须能指定
+    ///
+    /// wgpu 要求 `RenderPipeline` 的 color target 格式与 render pass 的
+    /// color attachment 格式**完全一致**。而 Surface 的可选格式是平台给的：
+    /// 浏览器 WebGPU 在部分机器上只提供 `Bgra8Unorm` / `Rgba8Unorm` /
+    /// `Rgba16Float`，**连一个 sRGB 格式都没有**。把管线写死在
+    /// `Bgra8UnormSrgb` 上，这些机器就连一帧都画不出来
+    /// （整个 pass 被判无效，画面全黑）。
+    ///
+    /// 因此格式必须由调用方从 `SurfaceCapabilities` 里挑一个传进来。
+    pub fn new_with_format(
+        ctx: &RenderContext,
+        width: u32,
+        height: u32,
+        color_format: wgpu::TextureFormat,
+    ) -> Result<Self, RenderError> {
         let device = ctx.device();
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -500,7 +558,11 @@ impl GlobeRenderer {
             label: Some("camera bgl"),
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
+                // **必须是 VERTEX | FRAGMENT**：顶点入口只用 projection，
+                // 但片元入口要读 `encode_srgb`（决定是否手动做 sRGB 编码）。
+                // 只写 VERTEX 时片元侧读该缓冲是未定义的——实测整个 pass
+                // 被丢弃、画面全黑，且不报错。
+                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
                     has_dynamic_offset: false,
@@ -619,7 +681,7 @@ impl GlobeRenderer {
                 module: &shader,
                 entry_point: Some("fs_main"),
                 targets: &[Some(wgpu::ColorTargetState {
-                    format: COLOR_FORMAT,
+                    format: color_format,
                     blend: Some(wgpu::BlendState::REPLACE),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
@@ -700,7 +762,7 @@ impl GlobeRenderer {
                     module: &shader,
                     entry_point: Some("fs_main"),
                     targets: &[Some(wgpu::ColorTargetState {
-                        format: COLOR_FORMAT,
+                        format: color_format,
                         // 必须与主管线一致：`BlendMode::None` 对应
                         // `replace`。写 `ALPHA_BLENDING` 会让片元的 rgb
                         // 与 alpha=1 相乘后混到清屏色上，整幅画面变成
@@ -766,7 +828,7 @@ impl GlobeRenderer {
                 module: &shader,
                 entry_point: Some("fs_model"),
                 targets: &[Some(wgpu::ColorTargetState {
-                    format: COLOR_FORMAT,
+                    format: color_format,
                     blend: Some(wgpu::BlendState::REPLACE),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
@@ -806,6 +868,7 @@ impl GlobeRenderer {
             total_indices: 0,
             depth_view: None,
             size: (0, 0),
+            color_format,
             imagery_bgl,
             sampler,
             imagery_texture,
@@ -1113,7 +1176,9 @@ impl GlobeRenderer {
     ///
     /// 传错的后果：几何位置完全错乱，通常表现为「什么都看不到」。
     pub fn set_camera(&self, ctx: &RenderContext, projection: [[f32; 4]; 4]) {
-        let data = CameraUniform::new(projection);
+        // 只有 Surface 格式不带 sRGB 时才让着色器自己编码。
+        // `self.color_format` 在构造时就定了，见 `new_with_format`。
+        let data = CameraUniform::new(projection, !format_is_srgb(self.color_format));
         ctx.queue()
             .write_buffer(&self.camera_uniform, 0, bytemuck::bytes_of(&data));
     }
@@ -1426,7 +1491,9 @@ impl GlobeRenderer {
         let object_bg = &self.object_bind_group;
 
         // 拾取相机用独立的 uniform，不覆盖主画面的投影矩阵。
-        let cam = CameraUniform::new(projection);
+        // 拾取目标是 1×1 的 `R32Uint`（存的是 tile ID，不是颜色），
+        // 所以 sRGB 编码标志必须为 false —— 编码会污染 ID。
+        let cam = CameraUniform::new(projection, false);
         ctx.queue()
             .write_buffer(&pick.camera_uniform, 0, bytemuck::bytes_of(&cam));
 
@@ -1769,6 +1836,19 @@ pub struct OffscreenTarget {
 impl OffscreenTarget {
     /// 创建离屏颜色目标。用于测试与截图。
     pub fn new(ctx: &RenderContext, width: u32, height: u32) -> Self {
+        Self::new_with_format(ctx, width, height, COLOR_FORMAT)
+    }
+
+    /// 用指定格式创建离屏目标。
+    ///
+    /// 非 sRGB 路径（`Bgra8Unorm` 等）测试时必须用这个，让渲染目标的
+    /// 格式与管线的 color target 一致——否则就是被测的那个 bug 本身。
+    pub fn new_with_format(
+        ctx: &RenderContext,
+        width: u32,
+        height: u32,
+        format: wgpu::TextureFormat,
+    ) -> Self {
         let texture = ctx.device().create_texture(&wgpu::TextureDescriptor {
             label: Some("offscreen color"),
             size: wgpu::Extent3d {
@@ -1779,7 +1859,7 @@ impl OffscreenTarget {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: COLOR_FORMAT,
+            format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
             texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2),

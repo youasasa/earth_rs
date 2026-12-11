@@ -33,7 +33,29 @@ struct Camera {
     // 投影矩阵 P（f64 精度算完再降 f32）。
     // **不含**视图旋转——旋转在 Object.linear 里。
     projection: mat4x4<f32>,
+    // x = 1 表示由着色器自己把线性值编码成 sRGB（Surface 格式不带 sRGB 时）。
+    // yzw 保留，仅为对齐。
+    encode_srgb: vec4<f32>,
 };
+
+/// 线性 → sRGB 编码（IEC 61966-2-1）。
+///
+/// 只有在 Surface 格式**不是** `*Srgb` 时才需要手动做：`*Srgb` 格式由
+/// 硬件在写入时自动编码。浏览器 WebGPU 在部分机器上只提供
+/// `Bgra8Unorm` / `Rgba8Unorm`，此时不做这一步画面会明显偏暗发灰。
+///
+/// 用精确分段函数而不是 `pow(c, 1/2.2)`：后者在暗部偏差可达几个色阶，
+/// 而这里正是地球夜面与海洋渐变最需要平滑的区域。
+fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
+    let lo = c * 12.92;
+    let hi = 1.055 * pow(max(c, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.4)) - 0.055;
+    return select(hi, lo, c <= vec3<f32>(0.0031308));
+}
+
+/// 按当前 Surface 格式决定是否需要编码。
+fn encode_for_target(c: vec3<f32>) -> vec3<f32> {
+    return select(c, linear_to_srgb(c), camera.encode_srgb.x > 0.5);
+}
 
 struct Object {
     // 世界→眼空间旋转 R 乘资产局部旋转 A（3×3 扩为 4×4）。
@@ -135,7 +157,7 @@ fn fs_model(in: VsOut) -> @location(0) vec4<f32> {
     let ndotl_back = max(dot(-n, light_dir), 0.0);
     let shade2 = 0.35 + 0.65 * ndotl_back;
     let lit = select(shade, shade2, dot(n, -in.eye_position) < 0.0);
-    return vec4<f32>(object.base_color.rgb * lit, 1.0);
+    return vec4<f32>(encode_for_target(object.base_color.rgb * lit), 1.0);
 }
 
 @fragment
@@ -197,5 +219,5 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     color *= grid_mask;
-    return vec4<f32>(color, 1.0);
+    return vec4<f32>(encode_for_target(color), 1.0);
 }

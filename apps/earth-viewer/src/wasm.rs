@@ -160,7 +160,7 @@ pub async fn start(canvas_id: &str, width: u32, height: u32) -> Result<String, J
 
     let engine = Engine::new(EngineConfig::desktop())
         .map_err(|e| JsValue::from_str(&format!("引擎初始化失败：{e}")))?;
-    let mut renderer = earth_renderer::GlobeRenderer::new(&ctx, px_w, px_h)
+    let mut renderer = earth_renderer::GlobeRenderer::new_with_format(&ctx, px_w, px_h, format)
         .map_err(|e| JsValue::from_str(&format!("渲染器初始化失败：{e}")))?;
     // 上传整球网格作为首帧内容（与原生 `session.upload` 等价）。
     renderer

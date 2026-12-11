@@ -64,7 +64,23 @@ pub struct SurfaceInfo {
     pub alpha_mode: wgpu::CompositeAlphaMode,
 }
 
-/// 从设备支持的格式列表中挑出管线要求的那个。
+/// 从设备支持的格式列表中挑出一个可用的颜色格式。
+///
+/// # 选择顺序
+///
+/// 1. [`COLOR_FORMAT`]（`Bgra8UnormSrgb`）—— 首选，Gamma 正确；
+/// 2. 其他任何 `*Srgb` 格式 —— 颜色空间语义一致，只是通道顺序/位深不同；
+/// 3. `Bgra8Unorm` / `Rgba8Unorm` —— **没有 sRGB 编码**，WebGPU 在部分
+///    浏览器/显卡组合上只提供这些；
+/// 4. 其余任意格式（例如只有 `Rgba16Float` 的 HDR 环境）。
+///
+/// # 为什么第 3、4 步必须存在
+///
+/// 早期版本在缺少 sRGB 格式时直接报错退回。实测某些浏览器的
+/// `getCapabilities().formats` 是 `[Bgra8Unorm, Rgba8Unorm, Rgba16Float]`，
+/// 一个 sRGB 都没有 —— 直接报错等于「这类机器永远打不开页面」。
+/// 格式不理想（线性空间直写会让画面偏暗）远好于完全画不出来，
+/// 所以这里降级而不是拒绝。调用方负责根据是否 sRGB 做必要的补偿。
 ///
 /// 纯函数，可在无 GPU 环境下测试。
 pub fn choose_surface_format(
@@ -73,10 +89,27 @@ pub fn choose_surface_format(
     if available.is_empty() {
         return Err(PlatformError::NoCompatibleFormat);
     }
-    if !available.contains(&COLOR_FORMAT) {
-        return Err(PlatformError::UnsupportedSurfaceFormat(COLOR_FORMAT));
+    if available.contains(&COLOR_FORMAT) {
+        return Ok(COLOR_FORMAT);
     }
-    Ok(COLOR_FORMAT)
+    // 其他 sRGB 格式：颜色语义与首选一致。
+    if let Some(&f) = available
+        .iter()
+        .find(|f| earth_renderer::globe::format_is_srgb(**f))
+    {
+        return Ok(f);
+    }
+    // 8 位非 sRGB：最常见的降级目标，通道顺序要么 BGRA 要么 RGBA。
+    for want in [
+        wgpu::TextureFormat::Bgra8Unorm,
+        wgpu::TextureFormat::Rgba8Unorm,
+    ] {
+        if available.contains(&want) {
+            return Ok(want);
+        }
+    }
+    // 只剩 HDR / 其他格式（例如仅 Rgba16Float）。
+    Ok(available[0])
 }
 
 /// 选择呈现模式。
@@ -142,16 +175,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 只接受管线要求的格式() {
+    fn 优先选srgb格式() {
         assert!(choose_surface_format(&[]).is_err());
-        assert!(matches!(
-            choose_surface_format(&[wgpu::TextureFormat::Rgba8UnormSrgb]),
-            Err(PlatformError::UnsupportedSurfaceFormat(_))
-        ));
+        // 首选格式在场时一定选它。
         let f =
             choose_surface_format(&[wgpu::TextureFormat::Rgba8UnormSrgb, COLOR_FORMAT]).unwrap();
         assert_eq!(f, COLOR_FORMAT);
         assert_eq!(f, wgpu::TextureFormat::Bgra8UnormSrgb);
+        // 首选不在，但有别的 sRGB：选它，而不是报错。
+        assert_eq!(
+            choose_surface_format(&[wgpu::TextureFormat::Rgba8UnormSrgb]).unwrap(),
+            wgpu::TextureFormat::Rgba8UnormSrgb
+        );
+    }
+
+    #[test]
+    fn 没有srgb格式时降级而不是报错() {
+        // 实测的浏览器组合：一个 sRGB 都没有。早期版本在这里直接 Err，
+        // 等于「这类机器永远打不开页面」。
+        let browser = [
+            wgpu::TextureFormat::Bgra8Unorm,
+            wgpu::TextureFormat::Rgba8Unorm,
+            wgpu::TextureFormat::Rgba16Float,
+        ];
+        let f = choose_surface_format(&browser).expect("必须降级成功");
+        assert_eq!(f, wgpu::TextureFormat::Bgra8Unorm);
+        assert!(!earth_renderer::globe::format_is_srgb(f));
+    }
+
+    #[test]
+    fn 只剩hdr格式时也给出可用结果() {
+        let f = choose_surface_format(&[wgpu::TextureFormat::Rgba16Float]).unwrap();
+        assert_eq!(f, wgpu::TextureFormat::Rgba16Float);
     }
 
     #[test]
