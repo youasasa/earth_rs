@@ -50,7 +50,11 @@ struct EarthApp {
 }
 
 /// 日志入口：统一打到浏览器控制台。
-fn log(msg: &str) {
+///
+/// 这里直接调 `console.log` 而不是 `log::info!`，因为它在 `start` 里
+/// 安装 logger 之前就可能被调用（例如适配器信息）。两者都写会让
+/// 控制台出现重复行，所以「安装前」用这条，「安装后」用 `log` 宏。
+fn console(msg: &str) {
     web_sys::console::log_1(&msg.into());
 }
 
@@ -61,6 +65,14 @@ fn log(msg: &str) {
 /// 返回 Err 能让页面把原因显示出来。
 #[wasm_bindgen]
 pub async fn start(canvas_id: &str, width: u32, height: u32) -> Result<String, JsValue> {
+    // **第一件事就是装日志后端**。
+    //
+    // 之前全项目的 `log::info!` / `log::error!` 都因为没人 `set_logger`
+    // 而被静默丢弃，浏览器控制台一片空白。画面全黑时没有任何线索，
+    // 只能靠猜。这一行让「能力探测摘要」「GPU 未捕获错误」「降级警告」
+    // 全部出现在控制台里。
+    earth_platform::web_log::init(log::LevelFilter::Info);
+
     let cfg = WebConfig {
         canvas_id: canvas_id.to_owned(),
         css_width: width.max(1),
@@ -97,17 +109,28 @@ pub async fn start(canvas_id: &str, width: u32, height: u32) -> Result<String, J
             ))
         })?;
     let info = adapter.get_info();
-    log(&format!(
+    console(&format!(
         "earth_rs: adapter = {} / {:?}",
         info.name, info.backend
     ));
 
     let caps = surface.get_capabilities(&adapter);
-    let format = caps
-        .formats
-        .first()
-        .copied()
-        .ok_or_else(|| JsValue::from_str("surface 没有可用格式"))?;
+    // **必须**用 `choose_surface_format` 而不是 `caps.formats.first()`。
+    //
+    // `RenderPipeline` 的 color target 格式在创建时就固定为
+    // `COLOR_FORMAT`（Bgra8UnormSrgb）。而浏览器给的 `caps.formats`
+    // 首选值在不同平台上可能是 `Rgba8Unorm` / `Bgra8Unorm`（不带 sRGB）。
+    // 一旦 surface 配成另一种格式，render pass 的颜色附件与管线不一致，
+    // WebGPU 会把整个 pass 判为无效 —— 表现是**整幅画面全黑、控制台只
+    // 有一行容易被忽略的 validation error**。这正是 Web 端第一次打开
+    // 页面全黑的根因。
+    let format = earth_platform::surface::choose_surface_format(&caps.formats).map_err(|e| {
+        JsValue::from_str(&format!(
+            "surface 不支持项目要求的颜色格式：{e}（浏览器给出的格式：{:?}）",
+            caps.formats
+        ))
+    })?;
+    console(&format!("earth_rs: surface format = {format:?}"));
 
     let ctx = RenderContext::from_adapter(instance, adapter, earth_renderer::CapabilityTier::Basic)
         .await
@@ -118,11 +141,10 @@ pub async fn start(canvas_id: &str, width: u32, height: u32) -> Result<String, J
         format,
         width: px_w,
         height: px_h,
-        present_mode: caps
-            .present_modes
-            .first()
-            .copied()
-            .unwrap_or(wgpu::PresentMode::Fifo),
+        // 固定 `Fifo`：这是 WebGPU 规范里唯一保证支持的模式。
+        // 取 `caps.present_modes.first()` 在某些驱动上会给 `Immediate`，
+        // 那意味着不做垂直同步、且可能整帧被丢弃。
+        present_mode: wgpu::PresentMode::Fifo,
         alpha_mode: caps
             .alpha_modes
             .first()
@@ -163,7 +185,7 @@ pub async fn start(canvas_id: &str, width: u32, height: u32) -> Result<String, J
         "Web 后端就绪：{} / {:?} / canvas {}×{}",
         info.name, info.backend, px_w, px_h
     );
-    log(&text);
+    log::info!("{text}");
     Ok(text)
 }
 
@@ -182,7 +204,7 @@ pub fn render_frame() -> bool {
         let frame = match app.engine.update(app.size.0, app.size.1) {
             Ok(f) => f,
             Err(e) => {
-                log(&format!("update 失败：{e}"));
+                console(&format!("update 失败：{e}"));
                 return false;
             }
         };
@@ -203,7 +225,7 @@ pub fn render_frame() -> bool {
                 return true;
             }
             other => {
-                log(&format!("本帧跳过：surface 状态 {other:?}"));
+                console(&format!("本帧跳过：surface 状态 {other:?}"));
                 return true;
             }
         };
@@ -211,7 +233,7 @@ pub fn render_frame() -> bool {
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
         if let Err(e) = app.renderer.render(&app.ctx, &view) {
-            log(&format!("render 失败：{e}"));
+            console(&format!("render 失败：{e}"));
             return false;
         }
         // wgpu 31 把 `present` 从 `SurfaceTexture` 移到了 `Queue` 上。
@@ -265,7 +287,7 @@ pub fn shutdown() {
     EARTH.with(|cell| {
         *cell.borrow_mut() = None;
     });
-    log("earth_rs: 已释放");
+    console("earth_rs: 已释放");
 }
 
 fn set_text(id: &str, text: &str) {

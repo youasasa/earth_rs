@@ -27,5 +27,12 @@ earth-formats.workspace = true
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 pollster.workspace = true
 
+# Web 上把 GPU 未捕获错误直接打到 console.error。
+# 走 `log` 只到「有人装了 backend 才可见」这一层，而「画面全黑」
+# 这类问题往往正是 logger 没装上导致的，所以这里需要一条不依赖
+# 日志后端的最短路径。
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+web-sys.workspace = true
+
 [lints]
 workspace = true

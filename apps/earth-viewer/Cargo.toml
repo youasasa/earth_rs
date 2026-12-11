@@ -33,6 +33,8 @@ wasm-bindgen-futures.workspace = true
 js-sys.workspace = true
 web-sys.workspace = true
 wgpu.workspace = true
+# Web 入口要装日志后端：`earth_platform::web_log::init(log::LevelFilter::Info)`。
+log.workspace = true
 
 [lints]
 workspace = true

@@ -308,6 +308,13 @@ fn install_error_handler(device: &wgpu::Device, context: &'static str) {
     // 用 Arc 是因为 device 可能在多线程间共享这个 handler。
     device.on_uncaptured_error(std::sync::Arc::new(move |error: wgpu::Error| {
         log::error!("[{context}] GPU 错误：{error}");
+        // Web 上再额外往 `console.error` 打一遍：`log` 的后端要由
+        // 入口程序安装，万一没装（或者被别的东西吞掉），GPU 校验错误
+        // 就彻底不可见了——而这恰恰是「画面全黑但不报错」的典型成因
+        // （例如 surface 格式与管线 color target 不一致）。
+        // 这里做一次双保险，代价只是一行输出。
+        #[cfg(target_arch = "wasm32")]
+        web_sys::console::error_1(&format!("[{context}] GPU 错误：{error}").into());
     }));
 }
 

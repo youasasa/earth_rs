@@ -67,6 +67,8 @@ function show(text, isErr = false) {
 // 帧循环的驱动器只能是 requestAnimationFrame：
 // 浏览器只在这里允许提交帧，用 setTimeout 会被节流到 1 fps。
 let running = false;
+let frames = 0;
+let startedAt = 0;
 function loop() {
   if (!running) return;
   // `render_frame` 返回 false 表示已停止（surface 丢失等）。
@@ -75,11 +77,62 @@ function loop() {
     fps.textContent = '已停止';
     return;
   }
+  frames++;
+  // 启动 2.5 秒后帧数还不到 3，说明基本没画出来（多半是 GPU 校验失败，
+  // 每帧都被丢弃但函数仍返回 true）。这一条比"一直全黑"有用得多：
+  // 至少能区分"根本没跑起来"和"跑起来了但画不出来"。
+  if (frames < 3 && performance.now() - startedAt > 2500) {
+    show('渲染循环已启动，但两秒多只画出了 ' + frames + ' 帧。\n\n' +
+         '按 F12 打开控制台，查找 [ERROR] 开头的行——那通常是\n' +
+         'GPU 校验失败的具体原因（例如 surface 格式与管线不一致）。', true);
+  }
   requestAnimationFrame(loop);
+}
+
+// 启动前的环境体检。返回 null 表示"可以试"，否则返回一段给用户看的说明。
+//
+// 这几条检查各自对应一类**必然全黑**的情形，而且都不会抛异常，
+// 只会静默失败——所以在调 start() 之前先挡掉，能省掉大量猜测。
+function diagnose() {
+  // 1) file:// 协议。ES module 与 fetch 在 file:// 下都被 CORS 拦死，
+  //    报错信息是 "Failed to fetch dynamically imported module"，
+  //    和"WebGPU 不可用"看起来毫无关系，极易误判。
+  if (location.protocol === 'file:') {
+    return '当前是 file:// 协议打开，浏览器会阻止加载 wasm 模块。\n\n' +
+           '请在项目根目录执行：\n' +
+           '    python -m http.server -d web 8080\n' +
+           '然后访问  http://localhost:8080';
+  }
+  // 2) 完全没有 WebGPU（老版本 Chrome / Firefox / Safari）。
+  if (!('gpu' in navigator)) {
+    return '这个浏览器没有 WebGPU（navigator.gpu 不存在）。\n\n' +
+           '需要 Chrome 113+ / Edge 113+。若版本够新，检查是否被\n' +
+           '企业策略或 chrome://flags 里的 WebGPU 开关关掉了。';
+  }
+  return null;
 }
 
 async function boot() {
   try {
+    const problem = diagnose();
+    if (problem) {
+      show(problem, true);
+      fps.textContent = '环境不满足';
+      return;
+    }
+
+    // 3) 有 navigator.gpu 也不代表能拿到适配器（虚拟机、远程桌面、
+    //    被列入 blocklist 的显卡都会失败）。这里先问一次，
+    //    把失败原因说清楚，而不是丢给 start() 里那句笼统的报错。
+    const adapter = await navigator.gpu.requestAdapter();
+    if (!adapter) {
+      show('浏览器支持 WebGPU，但没有可用的 GPU 适配器。\n\n' +
+           '常见原因：虚拟机 / 远程桌面没有透传显卡；显卡驱动过旧；\n' +
+           '或该 GPU 在浏览器的 blocklist 里。', true);
+      fps.textContent = '无 GPU 适配器';
+      return;
+    }
+
     // `init()` 加载并实例化 wasm 模块（wasm-bindgen 生成）。
     await init();
     // 目标 CSS 尺寸：留出上下状态栏的空间。
@@ -89,11 +142,13 @@ async function boot() {
     fps.textContent = text;
     msg.style.display = 'none';
     running = true;
+    frames = 0;
+    startedAt = performance.now();
     requestAnimationFrame(loop);
   } catch (e) {
     // Rust 侧返回的 Err 会变成 JS Error；这比 wasm trap 可读得多。
     show('启动失败：' + (e && e.message ? e.message : e) +
-         '\n\n浏览器需要 WebGPU（Chrome 113+ / Edge 113+）。', true);
+         '\n\n如果控制台（F12）里有 [ERROR] 开头的行，把它贴出来就是最直接的线索。', true);
     running = false;
   }
 }

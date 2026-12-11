@@ -58,6 +58,8 @@ pub mod window;
 pub mod native;
 #[cfg(target_arch = "wasm32")]
 pub mod web;
+#[cfg(target_arch = "wasm32")]
+pub mod web_log;
 
 pub use executor::{InlineExecutor, Task, TaskExecutor, ThreadExecutor};
 pub use surface::{

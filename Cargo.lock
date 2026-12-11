@@ -402,6 +402,7 @@ dependencies = [
  "log",
  "pollster",
  "thiserror 2.0.21",
+ "web-sys",
  "wgpu",
 ]
 
@@ -439,6 +440,7 @@ dependencies = [
  "earth-streaming",
  "glam",
  "js-sys",
+ "log",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
