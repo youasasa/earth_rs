@@ -117,14 +117,30 @@ struct CameraUniform {
     ///
     /// 用 `vec4` 而不是单个 `f32`：std140 下结构体尾部的标量会被对齐
     /// 填充，显式 `vec4` 让 WGSL 与 Rust 的布局不会有歧义。
+    ///
+    /// - `.x`：是否需要手动 sRGB 编码
+    /// - `.y`：**大气散射强度倍数**（0 = 关闭，1 = 正常）
+    /// - `.zw`：保留
     encode_srgb: [f32; 4],
 }
 
 impl CameraUniform {
     fn new(projection: [[f32; 4]; 4], encode_srgb: bool) -> Self {
+        Self::with_atmosphere(projection, encode_srgb, 1.0)
+    }
+
+    /// 带大气强度的构造（测试用）。
+    ///
+    /// `atmosphere` 为 0 时完全关闭辉光，便于与开启态做逐像素差分。
+    fn with_atmosphere(projection: [[f32; 4]; 4], encode_srgb: bool, atmosphere: f32) -> Self {
         Self {
             projection,
-            encode_srgb: [if encode_srgb { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
+            encode_srgb: [
+                if encode_srgb { 1.0 } else { 0.0 },
+                atmosphere.max(0.0),
+                0.0,
+                0.0,
+            ],
         }
     }
 }
@@ -1541,6 +1557,26 @@ impl GlobeRenderer {
         // 只有 Surface 格式不带 sRGB 时才让着色器自己编码。
         // `self.color_format` 在构造时就定了，见 `new_with_format`。
         let data = CameraUniform::new(projection, !format_is_srgb(self.color_format));
+        ctx.queue()
+            .write_buffer(&self.camera_uniform, 0, bytemuck::bytes_of(&data));
+    }
+
+    /// 设置相机并显式指定大气散射强度（`0` = 关闭）。
+    ///
+    /// 只给测试与诊断用：正常渲染走 [`Self::set_camera`]，大气强度恒为 1。
+    /// 存在这个入口是为了能渲染「关掉大气」的对照帧——判据要比较
+    /// 开启前后的差异，而不是猜某个绝对颜色。
+    pub fn set_camera_with_atmosphere(
+        &self,
+        ctx: &RenderContext,
+        projection: [[f32; 4]; 4],
+        atmosphere: f32,
+    ) {
+        let data = CameraUniform::with_atmosphere(
+            projection,
+            !format_is_srgb(self.color_format),
+            atmosphere,
+        );
         ctx.queue()
             .write_buffer(&self.camera_uniform, 0, bytemuck::bytes_of(&data));
     }

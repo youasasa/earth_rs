@@ -797,7 +797,6 @@ mod tests {
     /// 情况下会剧烈跳变，缩放会变成抽搐。
     #[test]
     fn 捏合距离只在两指时有效() {
-        use std::collections::HashMap;
         let mut t = TouchTracker::default();
         // 没有手指
         assert_eq!(t.pinch_distance(), None);
@@ -821,7 +820,8 @@ mod tests {
         // 间距变大（张开）→ 倍率 < 1 → range 变小 → 拉近
         let f = pinch_zoom_factor(100.0, 200.0);
         assert!(f < 1.0, "张开应拉近，实际倍率 {f}");
-        assert!((f - 0.7071).abs() < 1e-3, "sqrt(100/200) ≈ 0.707");
+        // sqrt(100/200) = sqrt(1/2) = FRAC_1_SQRT_2 ≈ 0.7071
+        assert!((f - std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-9);
 
         // 间距变小（收拢）→ 倍率 > 1 → range 变大 → 拉远
         let f = pinch_zoom_factor(200.0, 100.0);

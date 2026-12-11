@@ -72,9 +72,22 @@ fn camera_over_tile_boundary() -> Camera {
     Camera::look_at(eye, DVec3::ZERO, DVec3::Z, 60.0_f64.to_radians(), W, H).expect("相机应可创建")
 }
 
+/// 设置相机与物体变换。
+///
+/// **大气散射显式关闭**（强度 0）。这些用例验证的是几何、图集 slot 采样、
+/// 深度与剔除，判据多为「像素颜色桶数量」「特定位置是否变色」——
+/// 大气给球体边缘加的蓝色渐变会额外制造大量颜色，把这类判据搅乱
+/// （实测：`图集模式下每个瓦片采样各自的slot` 因此失败）。
+///
+/// 大气本身由 `earth-engine` 的「大气辉光只加在边缘且不污染正面」覆盖，
+/// 那里用开/关两态差分，不受其它因素干扰。
 fn setup(r: &GlobeRenderer, ctx: &RenderContext, cam: &Camera) {
     let rel = RelativeTransform::compute(DMat4::IDENTITY, cam.eye, cam.camera_to_ecef).unwrap();
-    r.set_camera(ctx, cam.projection_matrix().unwrap().to_cols_array_2d());
+    r.set_camera_with_atmosphere(
+        ctx,
+        cam.projection_matrix().unwrap().to_cols_array_2d(),
+        0.0,
+    );
     r.set_object(ctx, &rel, COLOR);
 }
 

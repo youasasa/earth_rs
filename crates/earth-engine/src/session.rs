@@ -336,11 +336,49 @@ impl RenderSession {
     /// `FrameState.relative.linear` 里。把 `P·V` 传进来会让平移被旋转两次，
     /// 几何直接飞出视野而没有任何报错。
     pub fn prepare(&mut self, engine: &Engine, frame: &FrameState) -> Result<(), EngineError> {
+        self.prepare_with_atmosphere(engine, frame, 1.0)
+    }
+
+    /// 同 [`Self::prepare`]，但可指定大气散射强度（`0` = 关闭）。
+    ///
+    /// 只给测试与诊断用：判据要比较「开启大气」与「关闭大气」的同一帧，
+    /// 而不是猜某个绝对颜色——地球正面若是海洋，本来就会比陆地蓝，
+    /// 用绝对蓝色作判据会误判。
+    pub fn prepare_with_atmosphere(
+        &mut self,
+        engine: &Engine,
+        frame: &FrameState,
+        atmosphere: f32,
+    ) -> Result<(), EngineError> {
         self.sync_tiles(engine, frame)?;
-        self.renderer.set_camera(&self.ctx, frame.projection);
+        self.renderer
+            .set_camera_with_atmosphere(&self.ctx, frame.projection, atmosphere);
         self.renderer
             .set_object(&self.ctx, &frame.relative, self.base_color);
         Ok(())
+    }
+
+    /// 离屏渲染一帧，可指定大气强度（测试用）。
+    pub fn render_offscreen_with_atmosphere(
+        &mut self,
+        engine: &Engine,
+        frame: &FrameState,
+        atmosphere: f32,
+    ) -> Result<Vec<u8>, EngineError> {
+        let (w, h) = frame.viewport;
+        // 同 `render_offscreen`：深度纹理尺寸必须跟上离屏目标。
+        if self.size != (w, h) {
+            self.resize(w, h)?;
+        }
+        let format = self.renderer.color_format();
+        let target = OffscreenTarget::new_with_format(&self.ctx, w, h, format);
+        assert_eq!(
+            target.format, format,
+            "离屏目标格式与管线不一致，GPU 会丢弃整个 draw"
+        );
+        self.prepare_with_atmosphere(engine, frame, atmosphere)?;
+        self.renderer.render(&self.ctx, &target.view)?;
+        target.read_back(&self.ctx).map_err(EngineError::from)
     }
 
     /// 绘制到任意目标（窗口 Surface 或离屏纹理）。
@@ -367,6 +405,16 @@ impl RenderSession {
     ) -> Result<Vec<u8>, EngineError> {
         debug_assert!(engine.mesh().triangle_count() > 0, "上传的网格不能为空");
         let (w, h) = frame.viewport;
+        // **深度纹理必须与离屏目标的尺寸一致**。
+        //
+        // `OffscreenTarget` 按 `frame.viewport` 建，而深度纹理是
+        // `renderer` 在 `resize` 时按 session 尺寸建的。两者不一致时
+        // GPU 校验失败，整个 pass 被丢弃——读回全黑、零报错。
+        // 会话尺寸与帧尺寸不同的场景不止测试：窗口 resize 的那一帧、
+        // 以及调用方直接传不同尺寸的帧时都会触发。
+        if self.size != (w, h) {
+            self.resize(w, h)?;
+        }
         // **必须用管线自己的格式**。`OffscreenTarget::new` 写死 `COLOR_FORMAT`
         // （Bgra8UnormSrgb），而窗口路径的会话可能按 Surface 的真实格式
         // （Android 上是 Rgba8UnormSrgb）建管线——两者不一致时 GPU 静默
@@ -623,6 +671,31 @@ mod tests {
     use std::sync::Arc;
 
     /// 无 GPU 的环境（CI）返回 None，测试跳过而不是失败。
+    /// GPU 测试的全局串行锁。
+    ///
+    /// # 为什么需要
+    ///
+    /// `cargo test` 默认多线程跑用例，而本文件的 GPU 测试每个都要
+    /// 创建独立的 wgpu Device + 若干纹理/缓冲。实测并发数一多，
+    /// 部分用例会**卡住超过 60 秒**（`静态帧不重复上传瓦片` 就是这样
+    /// 挂的），单独跑却只要 0.95 秒。加锁串行后全部用例 10 秒内跑完。
+    ///
+    /// 这不是「绕过问题」：GPU 本来就是独占资源，多线程同时抢设备
+    /// 在真实应用里也不会发生。让测试串行是回到真实条件。
+    ///
+    /// 用法是在用例**开头**绑定一个局部变量：
+    ///
+    /// ```ignore
+    /// let _gpu = gpu_lock();
+    /// ```
+    ///
+    /// 守卫随局部变量在用例结束时释放。
+    fn gpu_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        // 前一个用例 panic 会让锁中毒，但后续用例仍应能继续跑。
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn try_session() -> Option<RenderSession> {
         RenderSession::new(&EngineConfig::desktop(), 320, 240).ok()
     }
@@ -637,6 +710,7 @@ mod tests {
 
     #[test]
     fn 端到端装配能出图() {
+        let _gpu = gpu_lock();
         let Some(mut session) = try_session() else {
             println!("跳过：无可用 GPU");
             return;
@@ -670,6 +744,7 @@ mod tests {
 
     #[test]
     fn resize后可继续出图() {
+        let _gpu = gpu_lock();
         let Some(mut session) = try_session() else {
             println!("跳过：无可用 GPU");
             return;
@@ -685,6 +760,7 @@ mod tests {
 
     #[test]
     fn 分块lod路径真的上传多段几何并出图() {
+        let _gpu = gpu_lock();
         let Some(mut session) = try_session() else {
             println!("跳过：无可用 GPU");
             return;
@@ -726,6 +802,7 @@ mod tests {
 
     #[test]
     fn 图集模式上传的是图集且静态帧不重复更新纹理() {
+        let _gpu = gpu_lock();
         let Some(mut session) = try_session() else {
             println!("跳过：无可用 GPU");
             return;
@@ -753,6 +830,7 @@ mod tests {
 
     #[test]
     fn 静态帧不重复上传瓦片() {
+        let _gpu = gpu_lock();
         let Some(mut session) = try_session() else {
             println!("跳过：无可用 GPU");
             return;
@@ -770,6 +848,7 @@ mod tests {
 
     #[test]
     fn 拾取合并瓦片id与椭球经纬度且不破坏主画面() {
+        let _gpu = gpu_lock();
         let Some(mut session) = try_session() else {
             println!("跳过：无可用 GPU");
             return;
@@ -900,6 +979,7 @@ mod tests {
 
     #[test]
     fn 三维瓦片模型被遍历选中并真的画出像素() {
+        let _gpu = gpu_lock();
         let Some(mut session) = try_session() else {
             println!("跳过：无可用 GPU");
             return;
@@ -972,6 +1052,7 @@ mod tests {
 
     #[test]
     fn 逐瓦片地形拾取返回真实高程且椭球通道不变() {
+        let _gpu = gpu_lock();
         let Some(mut session) = try_session() else {
             println!("跳过：无可用 GPU");
             return;
@@ -1058,8 +1139,120 @@ mod tests {
         );
     }
 
+    /// 大气散射必须在球体边缘出现，且不污染球体正面。
+    ///
+    /// # 判据的两版迭代（都记在注释里，避免以后重新踩）
+    ///
+    /// **第一版**「边缘的蓝红差 > 中心的蓝红差」——失败，因为球心是
+    /// 海洋，海水本来就比陆地蓝。那个判据测的是贴图内容，不是辉光。
+    ///
+    /// **第二版**用「关大气 / 开大气」差分，但边界靠「非背景色」判定，
+    /// 而 320×240 下地球几乎铺满整幅图，`bounds=0..319`，取到的
+    /// 「边缘像素」其实还是背景，差值恒为 0。
+    ///
+    /// **本版**改用几何上确定的采样点：先算出球体在画面里的**包围盒**
+    /// （用开启大气的帧，辉光本身也在框内），再取包围盒左右两侧紧邻
+    /// 边界的像素。这些点必然落在球体轮廓上。
+    #[test]
+    fn 大气辉光只加在边缘且不污染正面() {
+        let _gpu = gpu_lock();
+        let Some(mut session) = try_session() else {
+            println!("跳过：无可用 GPU");
+            return;
+        };
+        let mut engine = Engine::new(EngineConfig::desktop()).unwrap();
+        session.upload(&engine).unwrap();
+        // 用大一点的画布：地球在画面里占的比例更稳定，边界更好定位。
+        let (w, h) = (640usize, 480usize);
+        let frame = engine.update(w as u32, h as u32).unwrap();
+
+        let on = session
+            .render_offscreen_with_atmosphere(&engine, &frame, 1.0)
+            .unwrap();
+        let off = session
+            .render_offscreen_with_atmosphere(&engine, &frame, 0.0)
+            .unwrap();
+        assert_eq!(on.len(), off.len());
+
+        // `read_back` 返回的是 **BGRA**（不是 RGBA）。实测清屏色
+        // (0.02,0.03,0.06) 编码后在内存里是 [39,48,69]，即 B=39。
+        // 这里统一转成 **BGR** 顺序返回，并与下面同样用 BGR 的 `BG` 比较。
+        let px = |buf: &[u8], x: usize, y: usize| -> [i32; 3] {
+            let i = (y * w + x) * 4;
+            [
+                i32::from(buf[i]),
+                i32::from(buf[i + 1]),
+                i32::from(buf[i + 2]),
+            ]
+        };
+
+        // 用「开启大气」的帧找包围盒：辉光像素也属于球体范围，
+        // 这样取到的左右边界是**含辉光的外沿**。
+        // 背景是清屏色编码后的 (69,48,39)（R,G,B）。判据用「亮度或色相
+        // 明显偏离背景」，而不是精确匹配——sRGB 编码与抗锯齿会让边缘
+        // 像素在背景附近出现几十级渐变。
+        let is_fg = |c: [i32; 3]| {
+            let d = (0..3).map(|k| (c[k] - [69, 48, 39][k]).abs()).sum::<i32>();
+            d > 45
+        };
+        let mut min_x = w;
+        let mut max_x = 0usize;
+        let mut min_y = h;
+        let mut max_y = 0usize;
+        for y in 0..h {
+            for x in 0..w {
+                if is_fg(px(&on, x, y)) {
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        assert!(
+            max_x > min_x + 60 && max_y > min_y + 60,
+            "球体包围盒异常：x {min_x}..{max_x} y {min_y}..{max_y}"
+        );
+
+        // 水平中线：取包围盒左右各向内 4~10 px。
+        let row = (min_y + max_y) / 2;
+        let edge_xs: Vec<usize> = (min_x + 4..min_x + 11)
+            .chain(max_x.saturating_sub(10)..max_x.saturating_sub(3))
+            .collect();
+        // 中心：球心 ±20 px。
+        let cx = (min_x + max_x) / 2;
+        let center_xs: Vec<usize> = (cx - 20..cx + 20).collect();
+
+        let blueness_delta = |xs: &[usize]| -> f64 {
+            let n = xs.len() as f64;
+            xs.iter()
+                .map(|&x| {
+                    let a = px(&on, x, row);
+                    let b = px(&off, x, row);
+                    // px 返回 BGR：索引 0 是蓝、2 是红。
+                    f64::from(a[0] - b[0]) - f64::from(a[2] - b[2])
+                })
+                .sum::<f64>()
+                / n
+        };
+
+        let edge = blueness_delta(&edge_xs);
+        let center = blueness_delta(&center_xs);
+
+        assert!(
+            edge > 6.0,
+            "开启大气后球体边缘应变蓝，实际蓝红增量只有 {edge:.1}\
+             （包围盒 x {min_x}..{max_x} y {min_y}..{max_y}，中线 y={row}）"
+        );
+        assert!(
+            center.abs() < 4.0,
+            "地球正面不该被辉光污染，实际蓝红增量 {center:.1}（应接近 0）"
+        );
+    }
+
     #[test]
     fn 关闭lod时单网格仍可出图() {
+        let _gpu = gpu_lock();
         let Some(mut session) = try_session() else {
             println!("跳过：无可用 GPU");
             return;
@@ -1340,6 +1533,7 @@ mod tests {
     /// 斜视 60°，点云在画面里会偏）。
     #[test]
     fn 点云被遍历选中并真的画出像素() {
+        let _gpu = gpu_lock();
         let Some(mut session) = try_session() else {
             println!("跳过：无可用 GPU");
             return;
@@ -1407,6 +1601,7 @@ mod tests {
     /// 看起来和「没画」完全一样——这是最容易漏的一类降级。
     #[test]
     fn 无颜色点云按白色绘制() {
+        let _gpu = gpu_lock();
         let Some(mut session) = try_session() else {
             println!("跳过：无可用 GPU");
             return;
@@ -1482,6 +1677,7 @@ mod tests {
     /// 点云与三角形模型可以同时存在（真实 tileset 常有两者）。
     #[test]
     fn 点云与模型共存时不互相吞掉() {
+        let _gpu = gpu_lock();
         let Some(mut session) = try_session() else {
             println!("跳过：无可用 GPU");
             return;
@@ -1552,6 +1748,7 @@ mod tests {
     /// 照样有差异，只有颜色不对。
     #[test]
     fn 带贴图的模型真的采样了贴图() {
+        let _gpu = gpu_lock();
         let Some(mut session) = try_session() else {
             println!("跳过：无可用 GPU");
             return;
@@ -1633,6 +1830,7 @@ mod tests {
     /// 两者差 45 个色阶，阈值取中间即可稳定区分。
     #[test]
     fn 贴图按srgb解码而不是当线性值() {
+        let _gpu = gpu_lock();
         let Some(mut session) = try_session() else {
             println!("跳过：无可用 GPU");
             return;
@@ -1702,6 +1900,7 @@ mod tests {
     /// 无贴图的模型会被 1×1 白图乘一遍，base_color 被冲淡。
     #[test]
     fn 无贴图模型仍按base_color着色() {
+        let _gpu = gpu_lock();
         let Some(mut session) = try_session() else {
             println!("跳过：无可用 GPU");
             return;
