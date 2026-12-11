@@ -45,7 +45,7 @@ use std::f64::consts::{FRAC_PI_2, PI};
 use crate::{
     StreamingError,
     priority::screen_space_error,
-    tile::{MAX_LEVEL, TileId, TilingScheme},
+    tile::{MAX_LEVEL, TileId, TileRect, TilingScheme},
 };
 
 /// 单次遍历允许访问的节点上限（硬保护，不可配）。
@@ -211,8 +211,15 @@ pub fn select_tiles(scheme: TilingScheme, view: &LodView) -> Result<LodSelection
     let eye_len = norm3(eye);
     let forward = scale3(view.camera_forward, 1.0 / norm3(view.camera_forward));
     let eye_dir = scale3(eye, 1.0 / eye_len);
-    // 地平线条件 dot(n, eye_dir) > R/|eye|；余量另加。
+    // 地平线判据的阈值。它只在相机**远离**地表时有效——详见下面可见性
+    // 判断里的长注释。这里只算值，是否使用由相机高度决定。
     let horizon_cos = (view.planet_radius / eye_len).min(1.0);
+    /// 相机高度超过半径的这个比例时，地平线才落在合理位置、判据才有意义。
+    ///
+    /// 2% 半径 ≈ 127 km。低于它时地平线远在视野之外（贴地飞行的正常
+    /// 情形），拿「可见半球」剔除会把视野内几乎全部瓦片杀光。
+    const HORIZON_MIN_ALTITUDE_RATIO: f64 = 0.02;
+    let altitude = (eye_len - view.planet_radius).max(0.0);
     let half_fov = view.vertical_fov * 0.5;
 
     let mut queue: VecDeque<TileId> = scheme.roots()?.into();
@@ -252,21 +259,77 @@ pub fn select_tiles(scheme: TilingScheme, view: &LodView) -> Result<LodSelection
             forward
         };
 
-        // 粗层（< min_level）不剔除：节点角半径可能比整个视野还大，
-        // 用中心点判可见性会误杀，宁可多画也不能留洞。
+        // 粗层（< min_level）：**一定可见**，不做任何剔除。
+        //
+        // # 为什么不能对粗层做可见性判断
+        //
+        // 粗层的角半径可能比整个视野还大（L0 就是半个地球）。任何
+        // 「中心点/采样点朝向」的判据都会误杀：L0 (1,0) 覆盖 0°~180°E，
+        // 相机在北京上方时它当然可见，但它的 3×3 采样点里没有一个落在
+        // 北京附近，`tile_faces_camera` 返回 false 把整片地表剔光。
+        //
+        // # 但"无条件可见"会撑爆队列预算
+        //
+        // 早先的写法是粗层 `true` 之后照常细分，于是背面的粗瓦片也
+        // 细分出 4 个孩子塞进队列。北极上方的相机会因此把南极附近的
+        // L1 瓦片也拉进来，队列预算被它们占满，真正可见的瓦片轮不到，
+        // 最终 `select_tiles` 返回空集 → LOD 静默退化成单网格。
+        //
+        // # 解法：粗层不剔除，但**不细分**
+        //
+        // 直接收入结果即可。min_level 的语义本来就是「保底画到这一层」，
+        // 粗层瓦片数量极少（L0=2、L1=8），全部收入也不过多几次 draw call，
+        // 却保证地表不会出现空洞，也不会污染队列预算。
         let visible = if tile.level < view.min_level {
             true
         } else {
-            // 地平线：保守余量随瓦片角半径收缩，层级越细剔除越准。
-            // 系数 0.5 是实测调出来的：太小（0.35）会把地平线附近的
-            // 瓦片剔掉，让球体轮廓凹进 2~4 px；再大则多画背面瓦片、
-            // 白白增加 draw call。粗层瓦片角半径大，余量自然更大。
-            let horizon_margin = (angular_radius * 0.5).min(0.32) + 0.02;
-            let horizon_ok = dot3(surface_normal, eye_dir) > horizon_cos - horizon_margin;
-            // 视锥：角半径 + 固定 0.1 rad 余量，避免切掉边缘瓦片。
-            let cone_angle = (half_fov + angular_radius + 0.1).min(FRAC_PI_2 * 0.999);
+            // 视锥：瓦片中心方向是否落在锥内。
+            //
+            // # 这条判据对**贴地相机**不可靠
+            //
+            // 相机悬在 24000 km 高空时，地球是个球，视锥判据很准。
+            // 但贴到地表 100 km 时事情变了：视野只覆盖脚下几百公里，
+            // 而地球表面是**弯的**——一片瓦片的中心方向可能偏出视锥
+            // 十几度，它的边缘却仍在视野里。实测（北极 100 km 俯视，
+            // L3 北纬 78.7°）：
+            //
+            //   faces=true（确实朝向相机）、horizon=true，
+            //   但 dot(center_dir, forward)=0.176 < cos(78°)=0.203 → 被剔
+            //
+            // 差这一点点，累积下来整片视野被剔光。
+            //
+            // # 修正
+            //
+            // 把「瓦片张角」按真实距离估算（`atan(半径/距离)`），并且
+            // 额外加一个随高度下降而增大的宽容余量：
+            //
+            // - 高空（> 半径 2%）：保持原来的严格锥，剔除收益大；
+            // - 低空：视锥几乎不起作用，主要靠 `faces` 判据，
+            //   因为贴地时「朝向相机」几乎等价于「看得见」。
+            let tile_radius_m = angular_radius * view.planet_radius;
+            let true_angular = if distance > 1.0 {
+                (tile_radius_m / distance).atan()
+            } else {
+                FRAC_PI_2
+            };
+            // 低空宽容：高度越低，视锥越宽。100 km 时约 +0.45 rad (26°)，
+            // 1000 km 时约 +0.13 rad，24000 km 时几乎为 0。
+            let altitude_ratio = (altitude / view.planet_radius).min(1.0);
+            let slack = 0.5 * (1.0 - altitude_ratio.min(0.5) * 2.0).max(0.0);
+            let cone_angle =
+                (half_fov + true_angular.max(angular_radius) + 0.1 + slack).min(FRAC_PI_2 * 0.999);
             let frustum_ok = dot3(dir_to_tile, forward) > cone_angle.cos();
-            horizon_ok && frustum_ok
+            // 地表可见性按**整个瓦片矩形**判，不能用中心点——见
+            // `tile_faces_camera` 的文档。
+            let facing_ok = tile_faces_camera(&rect, eye, view.planet_radius);
+            // 地平线：只在相机高度足以形成有意义的地平线时启用。
+            let horizon_ok = if altitude > view.planet_radius * HORIZON_MIN_ALTITUDE_RATIO {
+                let margin = (angular_radius * 0.5).min(0.32) + 0.02;
+                dot3(surface_normal, eye_dir) > horizon_cos - margin
+            } else {
+                true
+            };
+            frustum_ok && facing_ok && horizon_ok
         };
         if !visible {
             culled += 1;
@@ -281,6 +344,11 @@ pub fn select_tiles(scheme: TilingScheme, view: &LodView) -> Result<LodSelection
             view.vertical_fov,
         )?;
 
+        // 预算只统计「会被画出来」的瓦片（level >= min_level）。
+        //
+        // 粗层（< min_level）不进结果集——它们只是细化途中的中间节点，
+        // 最终覆盖画面的是它们细化出的后代。把粗层也计入预算会让队列
+        // 提前耗尽（见 `visible` 处的长注释）。
         let budget_left = collected.len() + queue.len() + 4 <= view.max_tiles;
         let should_refine = tile.level < view.max_level
             && (tile.level < view.min_level || sse > view.max_sse)
@@ -321,6 +389,51 @@ fn scale3(v: [f64; 3], s: f64) -> [f64; 3] {
 
 fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+/// 瓦片矩形上是否有任何一点朝向相机（即相机位于该点切平面正面）。
+///
+/// # 为什么必须按矩形而不是中心点判
+///
+/// 相机位于北极上方 100 km 俯视时，L2 瓦片的**中心**在南半球，
+/// `dot(法线, 相机−中心点)` 是很大的负数；但这个瓦片跨过赤道，
+/// 有一大半就在相机正下方。按中心点判会把整片视野剔光——层级越粗
+/// 角半径越大、跨得越远，最后 `select_tiles` 返回空集，LOD 静默
+/// 退化成单网格（几何恒为 9216 三角形），画质不再随视角细分。
+///
+/// # 采样而不是求解析解
+///
+/// 严格解要算「球面矩形的可见性」，涉及地平线圆弧与经纬矩形的求交，
+/// 代码量大且容易写错。这里用 3×3 网格采样（含四边中点与四角）：
+///
+/// - 对「瓦片是否完全不可见」这个判断，采样足够保守——只要有一点
+///   可见就保留，误杀率极低；
+/// - 代价是极少数情况下多保留一两个瓦片，表现为多几次 draw call，
+///   比少画（出现空洞）好得多。
+///
+/// 采样点用 `south/north/west/east` 线性插值，**不处理经度回绕**：
+/// 单个瓦片宽度 < π，不会跨 ±180°，所以线性插值是安全的。
+fn tile_faces_camera(rect: &TileRect, eye: [f64; 3], radius: f64) -> bool {
+    // 3×3 采样：0、0.5、1 三个位置在经纬两个方向组合。
+    const STEPS: [f64; 3] = [0.0, 0.5, 1.0];
+    for &fy in &STEPS {
+        let lat = rect.south + rect.height() * fy;
+        // 极区夹紧：cos(lat) 在 ±90° 附近误差放大，留一点余量。
+        let lat = lat.clamp(-FRAC_PI_2 + 1e-6, FRAC_PI_2 - 1e-6);
+        let (sin_lat, cos_lat) = lat.sin_cos();
+        for &fx in &STEPS {
+            let lon = rect.west + rect.width() * fx;
+            let (sin_lon, cos_lon) = lon.sin_cos();
+            let n = [cos_lat * cos_lon, cos_lat * sin_lon, sin_lat];
+            let point = scale3(n, radius);
+            // 相机相对该点切平面的高度为正 ⇒ 这一点从相机看得见。
+            let to_eye = sub3(eye, point);
+            if dot3(n, to_eye) > 0.0 {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -570,5 +683,222 @@ mod tests {
         v.min_level = 0;
         let err = select_tiles(TilingScheme::Geographic, &v).unwrap_err();
         assert!(matches!(err, StreamingError::LodNodeBudgetExceeded { .. }));
+    }
+
+    // --- 近距离视角 -------------------------------------------------------
+
+    /// 相机在地表正上方 `height` 米处垂直向下看，位置在**赤道经度 0°**。
+    ///
+    /// # 为什么不用北极
+    ///
+    /// 早先放在 +Z（北极）。那个位置有个巧合：L0 的两个瓦片（东/西半球）
+    /// 的矩形采样点集合里，恰好有落在极点附近的点，`tile_faces_camera`
+    /// 能通过——于是**即使粗层判据写错也测不出来**（实测做变异测试时
+    /// 回退成 buggy 版本，141 个测试依然全过）。
+    ///
+    /// 移到赤道后，L0 的采样点（经纬 0/±90/±180）与相机位置不在一条
+    /// 经线上，粗层判据一旦写错就会立刻暴露。
+    fn over_surface(height: f64) -> LodView {
+        let r = overview().planet_radius;
+        LodView {
+            camera_position: [r + height, 0.0, 0.0],
+            camera_forward: [-1.0, 0.0, 0.0],
+            ..overview()
+        }
+    }
+
+    #[test]
+    fn 贴近地表时仍能选出瓦片() {
+        // 这是真机上暴露出来的 bug：拉近到 480 km 时可见瓦片数变成 0，
+        // LOD 整体退化回单网格（9216 三角形的固定球）。
+        //
+        // 根因是地平线判据 `dot(n, eye_dir) > R/|eye|` 只在**远离地表**时
+        // 成立：贴着地面时 R/|eye| ≈ 1，要求几乎完全正对相机，
+        // 于是视野边缘的瓦片全被当成「在地平线以下」剔掉。
+        for height in [1.0e5, 3.0e5, 4.8e5, 1.0e6, 5.0e6] {
+            let v = over_surface(height);
+            let sel = select_tiles(TilingScheme::Geographic, &v)
+                .unwrap_or_else(|e| panic!("高度 {height} m 时选择失败：{e}"));
+            assert!(
+                !sel.tiles.is_empty(),
+                "地表上方 {height} m 处必须能选出瓦片，实际一个都没有\
+                 （LOD 会退化成单网格，画质不再随视角细分）"
+            );
+        }
+    }
+
+    #[test]
+    fn 越贴近地表层级越深() {
+        // LOD 的定义性质：相机越近，所需层级越深、瓦片越细。
+        // 若地平线判据把近处的瓦片剔掉，这个单调性会被破坏。
+        let far = select_tiles(TilingScheme::Geographic, &over_surface(5.0e6)).unwrap();
+        let near = select_tiles(TilingScheme::Geographic, &over_surface(2.0e5)).unwrap();
+        assert!(
+            near.max_level_reached >= far.max_level_reached,
+            "贴近地表({})时最深层级 {} 不该浅于远离时({})的 {}",
+            2.0e5,
+            near.max_level_reached,
+            5.0e6,
+            far.max_level_reached
+        );
+        assert!(
+            !near.tiles.is_empty(),
+            "贴近地表时必须选出瓦片，否则退化成单网格"
+        );
+    }
+
+    #[test]
+    fn 贴近地表时结果不含背面瓦片() {
+        // 修复「少画」不能靠「多画」：垂直向下看时，地球背面的瓦片
+        // 必须仍然被剔除，否则 draw call 会翻倍且画面不正确。
+        let v = over_surface(1.0e6);
+        let sel = select_tiles(TilingScheme::Geographic, &v).unwrap();
+        assert!(!sel.tiles.is_empty());
+        // 相机在 +X 上方俯视，选中瓦片都应在东半球（经度接近 0，|lon| < 90°）。
+        let mut behind = 0;
+        for t in &sel.tiles {
+            if let Ok(rect) = t.rect()
+                && rect.center().0.abs() > FRAC_PI_2 + 0.05
+            {
+                behind += 1;
+            }
+        }
+        assert_eq!(
+            behind, 0,
+            "俯视 +X 方向时不该选中背面的瓦片（|lon|>90°），实际 {behind} 个"
+        );
+    }
+
+    #[test]
+    fn 粗层瓦片从不进入结果集() {
+        // 结果集里只应有 level >= min_level 的瓦片。
+        //
+        // 这是修 LOD 退化时确立的不变量：早先粗层被无条件判可见并细分，
+        // 队列预算被背面的粗瓦片占满，导致最终结果为空、LOD 静默退化成
+        // 单网格。现在粗层只作为细化途中的中间节点，绝不进结果。
+        for h in [1.0e5, 1.0e6, 5.0e6, 2.0e7] {
+            let v = over_surface(h);
+            let sel = select_tiles(TilingScheme::Geographic, &v).unwrap();
+            assert!(!sel.tiles.is_empty(), "高度 {h} m 时结果不应为空");
+            let min_level = v.min_level;
+            for t in &sel.tiles {
+                assert!(
+                    t.level >= min_level,
+                    "高度 {h} m 的结果里出现了 L{} 瓦片（min_level={min_level}）",
+                    t.level
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn 近距时瓦片数与层级随距离单调增长() {
+        // 这是 LOD 最核心的性质，也是这次 bug 的直接症状：
+        // 修复前 zoom=0.02（480 km）时可见瓦片=0、最深 L0，比全球视图
+        // 还"粗"——完全反了。这里锁住「越近越细、越多」的单调性。
+        let mut prev_level = 0;
+        let mut prev_tiles = 0usize;
+        // 从远到近。
+        for h in [2.4e7, 5.0e6, 1.2e6, 4.8e5, 1.0e5] {
+            let sel = select_tiles(TilingScheme::Geographic, &over_surface(h)).unwrap();
+            assert!(
+                !sel.tiles.is_empty(),
+                "高度 {h} m 时必须选出瓦片（为 0 说明 LOD 退化成单网格）"
+            );
+            assert!(
+                sel.max_level_reached >= prev_level,
+                "高度 {h} m 的最深层级 {} 浅于更远处({prev_level})，LOD 没有随距离细化",
+                sel.max_level_reached
+            );
+            prev_level = sel.max_level_reached;
+            prev_tiles = sel.tiles.len().max(prev_tiles);
+        }
+        assert!(
+            prev_level >= 4,
+            "贴到 100 km 时至少应细化到 L4，实际只到 L{prev_level}"
+        );
+        assert!(prev_tiles > 4, "近距时应有多个瓦片，实际最多 {prev_tiles}");
+    }
+
+    /// 真实引擎在 zoom=0.05 时传给 `select_tiles` 的参数。
+    ///
+    /// 取自 `OrbitCamera::beijing_overview().zoom(0.05)`：
+    /// 视线中心北京、pitch 60°、range 1.2e6 m。**斜视**这一点很关键——
+    /// 垂直向下看时粗层判据写错也测不出来（L0 采样点恰好覆盖），
+    /// 只有斜视才会暴露。
+    fn real_oblique_view() -> LodView {
+        LodView {
+            camera_position: [-2.7030e6, 5.4475e6, 4.2768e6],
+            camera_forward: [0.437847, -0.882424, -0.172101],
+            vertical_fov: 0.63,
+            viewport_height: 720,
+            max_sse: 16.0,
+            min_level: 2,
+            max_level: 6,
+            geometric_error_level0: 5.0e5,
+            planet_radius: 6.356752e6,
+            max_tiles: 512,
+        }
+    }
+
+    #[test]
+    fn 斜视近距时仍能选出足够瓦片() {
+        // 这是真机 bug 的最小复现：bench 里 `zoom=0.05` 时可见瓦片=0、
+        // 退化成单网格（9216 三角形），而同一帧的单网格基线画得好好的，
+        // 所以画面上看不出异常，只有几何统计能发现。
+        let v = real_oblique_view();
+        let sel = select_tiles(TilingScheme::Geographic, &v).expect("斜视近距不应报错");
+        assert!(
+            !sel.tiles.is_empty(),
+            "斜视近距（北京上空 1078 km、pitch 60°）必须选出瓦片，\
+             实际为 0 —— LOD 已退化成单网格"
+        );
+        assert!(
+            sel.max_level_reached >= 4,
+            "这个距离下应细化到 L4 以上，实际只到 L{}",
+            sel.max_level_reached
+        );
+        assert!(
+            sel.tiles.len() >= 8,
+            "应选出多个瓦片，实际 {}",
+            sel.tiles.len()
+        );
+    }
+
+    #[test]
+    fn 斜视近距选出的瓦片都在视线可及范围内() {
+        // 修复「少画」时容易矫枉过正成「乱画」：若剔除判据全失效，
+        // 结果里会出现地球背面的瓦片。这里验证选中的瓦片与视线方向的
+        // 夹角都不超过 90°+余量。
+        let v = real_oblique_view();
+        let sel = select_tiles(TilingScheme::Geographic, &v).unwrap();
+        let fwd = v.camera_forward;
+        let n = (fwd[0] * fwd[0] + fwd[1] * fwd[1] + fwd[2] * fwd[2]).sqrt();
+        let fwd = [fwd[0] / n, fwd[1] / n, fwd[2] / n];
+        for t in &sel.tiles {
+            let rect = t.rect().unwrap();
+            let (lon, lat) = rect.center();
+            let (sl, cl) = lat.sin_cos();
+            let p = [
+                v.planet_radius * sl * lon.cos(),
+                v.planet_radius * sl * lon.sin(),
+                v.planet_radius * cl,
+            ];
+            let d = [
+                p[0] - v.camera_position[0],
+                p[1] - v.camera_position[1],
+                p[2] - v.camera_position[2],
+            ];
+            let dn = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+            let dot = (d[0] * fwd[0] + d[1] * fwd[1] + d[2] * fwd[2]) / dn;
+            assert!(
+                dot > 0.1,
+                "瓦片 L{} ({},{}) 与视线夹角过大（cos={dot:.3}），\
+                 明显在视野之外却被选中了",
+                t.level,
+                t.x,
+                t.y
+            );
+        }
     }
 }

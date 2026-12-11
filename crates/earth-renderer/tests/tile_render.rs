@@ -47,6 +47,23 @@ fn camera_over_earth() -> Camera {
     Camera::look_at(eye, DVec3::ZERO, DVec3::Z, 60.0_f64.to_radians(), W, H).expect("相机应可创建")
 }
 
+/// 距地表 1500 km 的斜视相机。
+///
+/// 用于需要模型占据可观像素的测试：20000 km 高空下几百公里的立方体
+/// 只有二十来个像素，颜色统计会被噪声主导。
+fn near_camera() -> Camera {
+    let e = Ellipsoid::WGS84;
+    Camera::look_at(
+        e.to_cartesian(Cartographic::from_degrees(116.39, 39.91, 1.5e6).unwrap()),
+        e.to_cartesian(Cartographic::from_degrees(116.39, 39.91, 0.0).unwrap()),
+        DVec3::Z,
+        60.0_f64.to_radians(),
+        W,
+        H,
+    )
+    .expect("相机应可创建")
+}
+
 /// 视线正对 level-1 瓦片边界（经度 90°、纬度 0°），
 /// 用于验证拾取 ID 会随像素跨瓦片而切换。
 fn camera_over_tile_boundary() -> Camera {
@@ -805,4 +822,173 @@ fn half_coverage(pixels: &[u8]) -> (usize, usize) {
         }
     }
     (left, right)
+}
+
+// ---------------------------------------------------------------------------
+// 逐模型材质色
+// ---------------------------------------------------------------------------
+//
+// 这组测试抓的是「所有模型被涂成同一个颜色」这个 bug。
+//
+// 单看 `upload_models` 的签名（每个 `ModelDraw` 都带 `base_color`）会以为
+// 它天然生效，但实测发现：只要写 uniform 时用了外层的 `color` 参数而不是
+// `m.base_color`，编译、运行、画面**全都正常**，只是颜色不对——典型的
+// 静默 bug。只有真的读像素才能发现。
+
+/// 统计画面里「以某个色相为主」的像素数。
+///
+/// 判据是最强通道与次强通道之差超过 `margin`，这样对光照明暗不敏感：
+/// 红色立方体的亮面与暗面都在 R 通道上显著领先 G/B。
+fn dominant_pixels(pixels: &[u8], channel: usize, margin: i32) -> usize {
+    let mut n = 0;
+    for px in pixels.as_chunks::<4>().0 {
+        // 读回是 BGRA8：0=B, 1=G, 2=R。
+        let v = [px[0] as i32, px[1] as i32, px[2] as i32];
+        let me = v[channel];
+        let others: i32 = v
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != channel)
+            .map(|(_, x)| *x)
+            .max()
+            .unwrap_or(0);
+        if me > 30 && me - others > margin {
+            n += 1;
+        }
+    }
+    n
+}
+
+#[test]
+fn 两个模型各自用自己的材质色而不是共用同一个() {
+    let Some(ctx) = try_ctx() else {
+        println!("跳过：无可用 GPU");
+        return;
+    };
+    let mut r = GlobeRenderer::new(&ctx, W, H).expect("渲染器应可创建");
+    // 必须用**近距**相机：`camera_over_earth` 在 20000 km 高空，
+    // 250 km 的立方体在 1280×720 画面里只有 20 来个像素，统计量太小，
+    // 断言会被噪声左右。1500 km 高度下同一立方体占到几百像素。
+    let cam = near_camera();
+    setup(&r, &ctx, &cam);
+
+    let e = Ellipsoid::WGS84;
+    let carto = Cartographic::from_degrees(116.39, 39.91, 0.0).unwrap();
+    let center = e.to_cartesian(carto);
+    let enu = e.east_north_up_rotation(carto);
+    // 偏移放大到 1.6e6，让两块在近距画面上仍分居左右。
+    let west = center + (enu * DVec3::new(-1.0, 0.0, 0.0)) * 1.6e6;
+    let east = center + (enu * DVec3::new(1.0, 0.0, 0.0)) * 1.6e6;
+    let box_mesh = unit_box(6.0e5);
+
+    // 纯红与纯蓝：色相差距最大，最不容易被光照混淆。
+    let red: [f32; 4] = [0.95, 0.05, 0.05, 1.0];
+    let blue: [f32; 4] = [0.05, 0.05, 0.95, 1.0];
+    let models = [
+        ModelDraw {
+            mesh: &box_mesh,
+            transform: translation_matrix(west),
+            relative: RelativeTransform::compute(
+                translation_dmat(west),
+                cam.eye,
+                cam.camera_to_ecef,
+            )
+            .unwrap(),
+            base_color: red,
+        },
+        ModelDraw {
+            mesh: &box_mesh,
+            transform: translation_matrix(east),
+            relative: RelativeTransform::compute(
+                translation_dmat(east),
+                cam.eye,
+                cam.camera_to_ecef,
+            )
+            .unwrap(),
+            base_color: blue,
+        },
+    ];
+    // 注意外层 color 故意给一个既不是红也不是蓝的值：若实现误用了它，
+    // 下面的红/蓝断言会同时失败，一眼看出是「没读 per-model 颜色」。
+    r.upload_models(&ctx, &models, [0.2, 0.8, 0.3, 1.0])
+        .expect("上传应成功");
+
+    let pixels = render_pixels(&ctx, &r, &cam);
+    let n_red = dominant_pixels(&pixels, 2, 25);
+    let n_blue = dominant_pixels(&pixels, 0, 25);
+    let n_green = dominant_pixels(&pixels, 1, 25);
+
+    assert!(
+        n_red > 50,
+        "应画出偏红的像素（西侧模型的材质色），实际 {n_red}"
+    );
+    assert!(
+        n_blue > 50,
+        "应画出偏蓝的像素（东侧模型的材质色），实际 {n_blue}"
+    );
+    // 外层 color 是绿色；若它盖掉了 per-model 颜色，绿色像素会占多数。
+    // 盒体本身没有绿色分量，出现大量绿色只能说明用错了颜色源。
+    assert!(
+        n_green < n_red.min(n_blue),
+        "绿色像素 {n_green} 不该多于红 {n_red} / 蓝 {n_blue}——\
+         说明 per-model 颜色被外层的全局 color 覆盖了"
+    );
+}
+
+#[test]
+fn 相同颜色的两个模型与共用颜色结果一致() {
+    // 反向对照：两个模型都给白色时，画面不该出现任何明显的色偏。
+    // 这能证明上一条测试里"红/蓝差异"确实来自 base_color，
+    // 而不是光照方向造成的巧合。
+    let Some(ctx) = try_ctx() else {
+        println!("跳过：无可用 GPU");
+        return;
+    };
+    let mut r = GlobeRenderer::new(&ctx, W, H).expect("渲染器应可创建");
+    let cam = near_camera();
+    setup(&r, &ctx, &cam);
+
+    let e = Ellipsoid::WGS84;
+    let carto = Cartographic::from_degrees(116.39, 39.91, 0.0).unwrap();
+    let center = e.to_cartesian(carto);
+    let enu = e.east_north_up_rotation(carto);
+    let west = center + (enu * DVec3::new(-1.0, 0.0, 0.0)) * 1.6e6;
+    let east = center + (enu * DVec3::new(1.0, 0.0, 0.0)) * 1.6e6;
+    let box_mesh = unit_box(6.0e5);
+    let white: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
+
+    let models = [
+        ModelDraw {
+            mesh: &box_mesh,
+            transform: translation_matrix(west),
+            relative: RelativeTransform::compute(
+                translation_dmat(west),
+                cam.eye,
+                cam.camera_to_ecef,
+            )
+            .unwrap(),
+            base_color: white,
+        },
+        ModelDraw {
+            mesh: &box_mesh,
+            transform: translation_matrix(east),
+            relative: RelativeTransform::compute(
+                translation_dmat(east),
+                cam.eye,
+                cam.camera_to_ecef,
+            )
+            .unwrap(),
+            base_color: white,
+        },
+    ];
+    r.upload_models(&ctx, &models, white).expect("上传应成功");
+    let pixels = render_pixels(&ctx, &r, &cam);
+
+    // 白色在等量光照下三通道接近，色偏应当很小。
+    let n_red = dominant_pixels(&pixels, 2, 60);
+    let n_blue = dominant_pixels(&pixels, 0, 60);
+    assert!(
+        n_red < 30 && n_blue < 30,
+        "白色模型不该有明显色偏，实际 红={n_red} 蓝={n_blue}"
+    );
 }

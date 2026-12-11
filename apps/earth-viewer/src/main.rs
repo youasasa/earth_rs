@@ -833,6 +833,19 @@ fn run_bench(frames: usize, width: u32, height: u32) -> Result<(), Box<dyn std::
         };
         let config = apply_env_overrides(config);
         let mut engine = build_engine(config, &source)?;
+        // 近距视角：分块 LOD 的收益（视锥剔除、按需细分）只在拉近时才体现，
+        // 全球视图下 19 个 draw call 反而比单网格的 1 个更贵。没有这个
+        // 开关就只能测到 "LOD 更慢" 这个片面结论。
+        if let Some(factor) = std::env::var("EARTH_ZOOM")
+            .ok()
+            .and_then(|s| s.parse::<f64>().ok())
+        {
+            engine.camera_mut().zoom(factor);
+            println!(
+                "  视角：拉近倍率 {factor}（距中心 {:.3e} m）",
+                engine.camera().range
+            );
+        }
         let mut session = RenderSession::new(engine.config(), width, height)?;
         if let Some(src) = &source {
             let probe = engine.update(width, height)?;

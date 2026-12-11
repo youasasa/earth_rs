@@ -562,4 +562,125 @@ mod tests {
         assert_eq!(earth_formats::glb::mat4_mul(identity(), m), m);
         assert_eq!(earth_formats::glb::mat4_mul(m, identity()), m);
     }
+
+    // --- 材质端到端 -------------------------------------------------------
+
+    /// 把 `cube_glb` 的 JSON 里插入一段 materials，并让 primitive 引用它。
+    ///
+    /// 直接改字节比重新构造整个 GLB 简单：JSON 块用空格补齐到 4 字节，
+    /// 只要重算块长度与总长度即可。
+    fn glb_with_material(material_json: &str) -> Vec<u8> {
+        let glb = cube_glb([0.0, 0.0, 0.0], 200.0);
+        // 定位 JSON 块：header(12) + chunkLen(4) + chunkType(4)。
+        let json_len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+        let json_start = 20;
+        let json_end = json_start + json_len;
+        let json = String::from_utf8(glb[json_start..json_end].to_vec()).unwrap();
+        let rest = &glb[json_end..];
+
+        // 注入 materials，并给 primitive 加 "material":0。
+        let injected = json
+            .replacen(
+                r#""scenes""#,
+                &format!(r#""materials":[{material_json}],"scenes""#),
+                1,
+            )
+            .replacen(r#""indices":1}"#, r#""indices":1,"material":0}"#, 1);
+        let mut jb = injected.trim_end().as_bytes().to_vec();
+        while jb.len() % 4 != 0 {
+            jb.push(b' ');
+        }
+        let total = 12 + 8 + jb.len() + rest.len();
+        let mut out = Vec::new();
+        out.extend_from_slice(&earth_formats::glb::GLB_MAGIC.to_le_bytes());
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&(total as u32).to_le_bytes());
+        out.extend_from_slice(&(jb.len() as u32).to_le_bytes());
+        out.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+        out.extend_from_slice(&jb);
+        out.extend_from_slice(rest);
+        out
+    }
+
+    fn 带材质的b3dm世界(material_json: &str) -> (Arc<TilesetJson>, MemoryContentSource) {
+        let r = 6_378_137.0_f64;
+        let text = format!(
+            r#"{{"asset":{{"version":"1.0"}},"geometricError":1000,
+              "root":{{"boundingVolume":{{"box":[{r},0,0, 1000,0,0, 0,1000,0, 0,0,1000]}},
+                       "geometricError":1000,
+                       "transform":[1,0,0,0, 0,1,0,0, 0,0,1,0, {r},0,0,1],
+                       "content":{{"uri":"L0.b3dm"}}}}}}"#
+        );
+        let tileset = Arc::new(parse_tileset_json(&text).unwrap());
+        let mut src = MemoryContentSource::new();
+        let glb = glb_with_material(material_json);
+        src.insert("L0.b3dm", earth_formats::b3dm::build_b3dm(&glb, 1, &[]));
+        (tileset, src)
+    }
+
+    #[test]
+    fn 材质颜色从b3dm一路传到模型基元() {
+        // 这是端到端的主干：解析 → TileModel → ModelPrimitive.base_color。
+        // 单测 glb.rs 只证明"解析出了材质"，证明不了它没在这一层丢掉。
+        let (tileset, src) = 带材质的b3dm世界(
+            r#"{"pbrMetallicRoughness":{"baseColorFactor":[0.9,0.15,0.15,1.0]}}"#,
+        );
+        let mut cache = Tiles3dModelCache::new();
+        cache.attach(tileset, Arc::new(src));
+        let model = cache.ensure(0).unwrap().expect("应解析出模型");
+        assert_eq!(model.primitives.len(), 1);
+        assert_eq!(model.primitives[0].base_color, [0.9, 0.15, 0.15, 1.0]);
+    }
+
+    #[test]
+    fn 无材质时模型基元是白色() {
+        let (tileset, src) = 构造b3dm世界();
+        let mut cache = Tiles3dModelCache::new();
+        cache.attach(tileset, Arc::new(src));
+        let model = cache.ensure(0).unwrap().expect("应解析出模型");
+        assert_eq!(
+            model.primitives[0].base_color,
+            earth_formats::glb::GlbMaterial::DEFAULT_BASE_COLOR,
+            "没有材质时必须回退到白色，否则所有模型会被涂成同一个颜色"
+        );
+    }
+
+    #[test]
+    fn 两个tile的模型各自保留自己的颜色() {
+        // 真实 tileset 里不同 tile 的颜色必须互不干扰——
+        // 若缓冲槽位或缓存串了，会出现"后加载的 tile 覆盖前者颜色"。
+        let r = 6_378_137.0_f64;
+        let text = format!(
+            r#"{{"asset":{{"version":"1.0"}},"geometricError":1000,
+              "root":{{"boundingVolume":{{"box":[0,0,0, 2e9,0,0, 0,2e9,0, 0,0,2e9]}},
+                       "geometricError":1000,
+                       "children":[
+                         {{"boundingVolume":{{"box":[{r},0,0, 1000,0,0, 0,1000,0, 0,0,1000]}},
+                           "geometricError":1,
+                           "transform":[1,0,0,0, 0,1,0,0, 0,0,1,0, {r},0,0,1],
+                           "content":{{"uri":"a.b3dm"}}}},
+                         {{"boundingVolume":{{"box":[{nr},0,0, 1000,0,0, 0,1000,0, 0,0,1000]}},
+                           "geometricError":1,
+                           "transform":[1,0,0,0, 0,1,0,0, 0,0,1,0, {nr},0,0,1],
+                           "content":{{"uri":"b.b3dm"}}}}
+                       ]}}}}"#,
+            // `{-r}` 不是合法的格式参数（会被当成表达式），用命名参数传负值。
+            nr = -r
+        );
+        let tileset = Arc::new(parse_tileset_json(&text).unwrap());
+        let mut src = MemoryContentSource::new();
+        let red =
+            glb_with_material(r#"{"pbrMetallicRoughness":{"baseColorFactor":[0.9,0.1,0.1,1.0]}}"#);
+        let blue =
+            glb_with_material(r#"{"pbrMetallicRoughness":{"baseColorFactor":[0.1,0.1,0.95,1.0]}}"#);
+        src.insert("a.b3dm", earth_formats::b3dm::build_b3dm(&red, 1, &[]));
+        src.insert("b.b3dm", earth_formats::b3dm::build_b3dm(&blue, 1, &[]));
+
+        let mut cache = Tiles3dModelCache::new();
+        cache.attach(tileset, Arc::new(src));
+        let a = cache.ensure(1).unwrap().expect("tile 1 应有模型");
+        let b = cache.ensure(2).unwrap().expect("tile 2 应有模型");
+        assert_eq!(a.primitives[0].base_color, [0.9, 0.1, 0.1, 1.0]);
+        assert_eq!(b.primitives[0].base_color, [0.1, 0.1, 0.95, 1.0]);
+    }
 }
