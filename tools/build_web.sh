@@ -53,5 +53,10 @@ echo
 echo "完成。产物："
 ls -lh web/pkg/ | sed 's/^/  /'
 echo
-echo "本地预览： python -m http.server -d web 8080   # http://localhost:8080"
+# 不要提示 `python -m http.server`：在 Content-Type 注册表被改坏的系统上，
+# 它会把 .js 发成 text/plain，浏览器严格 MIME 检查直接拒绝加载 ES module，
+# 报错是 "Expected a JavaScript-or-Wasm module script…"。serve_web.py
+# 在进程内覆盖了扩展名映射，不依赖系统注册表。
+echo "本地预览（MIME 正确，必须用这个而不是 python -m http.server）："
+echo "  python tools/serve_web.py 8080        # http://localhost:8080"
 echo "需要支持 WebGPU 的浏览器（Chrome/Edge 113+）。"
