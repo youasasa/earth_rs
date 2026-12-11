@@ -294,6 +294,22 @@ pub struct ModelDraw<'a> {
     pub base_color_texture: Option<earth_formats::glb::GlbTexture>,
 }
 
+/// FXAA 后处理所需的一组资源。
+///
+/// 主场景渲染到 `texture`，随后一条全屏 pass 采样它并写到真正的目标。
+/// 纹理与绑定组必须一起持有：`BindGroup` 只保存视图引用，纹理 drop 后
+/// 采样结果未定义。
+struct FxaaTarget {
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    bind_group: wgpu::BindGroup,
+    params: wgpu::Buffer,
+    size: (u32, u32),
+}
+
+/// FXAA 参数 uniform 的字节数（`vec2 + f32 + f32`，按 16 字节对齐）。
+const FXAA_PARAMS_BYTES: u64 = 16;
+
 /// 一份模型贴图的 GPU 资源。
 ///
 /// 纹理与绑定组必须一起持有：`BindGroup` 内部只保存视图引用，纹理本身
@@ -590,6 +606,21 @@ pub struct GlobeRenderer {
     tiles: Vec<GpuMesh>,
     total_indices: u64,
     depth_view: Option<wgpu::TextureView>,
+    /// FXAA 用的中间颜色纹理（主场景先画到这里，再后处理到真正的目标）。
+    ///
+    /// 只有启用 FXAA 时才存在；关闭时主场景直接画到传入的 view，
+    /// 零额外开销、零行为变化。
+    fxaa_target: Option<FxaaTarget>,
+    /// FXAA 全屏 pass 的管线。
+    fxaa_pipeline: wgpu::RenderPipeline,
+    /// FXAA 的绑定组布局（纹理 + 采样器 + uniform）。
+    fxaa_bgl: wgpu::BindGroupLayout,
+    /// 是否启用 FXAA。
+    ///
+    /// 默认开启。关掉它的唯一理由是测试：抗锯齿会改变边缘像素，
+    /// 而几何/slot 采样类用例要的是「原样」的像素。见
+    /// [`Self::set_fxaa_enabled`]。
+    fxaa_enabled: bool,
     size: (u32, u32),
     /// 管线 color target 与渲染目标的格式。Surface 路径下由平台决定。
     color_format: wgpu::TextureFormat,
@@ -1081,6 +1112,86 @@ impl GlobeRenderer {
                 cache: None,
             });
 
+        // --- FXAA 全屏后处理管线 -------------------------------------
+        //
+        // 独立于主场景的所有管线：它只读一张纹理、只写一个颜色目标，
+        // 不需要相机/物体 uniform，也不参与深度测试与拾取。
+        let fxaa_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("fxaa bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: std::num::NonZeroU64::new(FXAA_PARAMS_BYTES),
+                    },
+                    count: None,
+                },
+            ],
+        });
+
+        let fxaa_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("fxaa shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/fxaa.wgsl").into()),
+        });
+
+        let fxaa_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("fxaa layout"),
+            bind_group_layouts: &[Some(&fxaa_bgl)],
+            ..Default::default()
+        });
+
+        let fxaa_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("fxaa pipeline"),
+            layout: Some(&fxaa_layout),
+            vertex: wgpu::VertexState {
+                module: &fxaa_shader,
+                entry_point: Some("vs_fxaa"),
+                // 不需要顶点缓冲：全屏三角形由 vertex_index 生成。
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &fxaa_shader,
+                entry_point: Some("fs_fxaa"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: color_format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                ..Default::default()
+            },
+            // FXAA 不参与深度：它读的是一张已经合成好的 2D 图。
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
         let pick = PickPass::new(ctx, &camera_bgl, &object_bgl)?;
 
         let mut renderer = Self {
@@ -1099,6 +1210,10 @@ impl GlobeRenderer {
             tiles: Vec::new(),
             total_indices: 0,
             depth_view: None,
+            fxaa_target: None,
+            fxaa_pipeline,
+            fxaa_bgl,
+            fxaa_enabled: true,
             size: (0, 0),
             color_format,
             imagery_bgl,
@@ -1613,6 +1728,23 @@ impl GlobeRenderer {
 
         self.depth_view = Some(texture.create_view(&wgpu::TextureViewDescriptor::default()));
         self.size = (width, height);
+
+        // FXAA 的中间纹理必须与深度纹理同尺寸。
+        self.fxaa_target = Some(create_fxaa_target(ctx, width, height, self.color_format, &self.fxaa_bgl));
+    }
+
+    /// 开关 FXAA（测试与诊断用）。
+    ///
+    /// 默认开启。关闭后主场景直接画到传入的 view，与加入 FXAA 之前
+    /// 逐字节一致——几何、图集 slot 采样这类用例需要「原样」的像素，
+    /// 而抗锯齿必然改变边缘像素。
+    pub fn set_fxaa_enabled(&mut self, enabled: bool) {
+        self.fxaa_enabled = enabled;
+    }
+
+    /// 当前是否启用 FXAA。
+    pub fn fxaa_enabled(&self) -> bool {
+        self.fxaa_enabled
     }
 
     /// 更新物体的完整相对变换与颜色。
@@ -1776,11 +1908,18 @@ impl GlobeRenderer {
                 label: Some("earth encoder"),
             });
 
+        // 启用 FXAA 时主场景先画到中间纹理，最后一条全屏 pass 做抗锯齿
+        // 再写进 `target`；关闭时直接画 `target`，行为与加入 FXAA 前一致。
+        let scene_target: &wgpu::TextureView = match (&self.fxaa_target, self.fxaa_enabled) {
+            (Some(t), true) if t.size == self.size => &t.view,
+            _ => target,
+        };
+
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("earth pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: target,
+                    view: scene_target,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
@@ -1888,6 +2027,39 @@ impl GlobeRenderer {
                     pass.draw_indexed(0..mesh.index_count, 0, 0..1);
                 }
             }
+        }
+
+        // --- FXAA 后处理 ------------------------------------------------
+        //
+        // 只在「主场景画到了中间纹理」时才跑。`scene_target` 与 `target`
+        // 是同一个 view 的情况（FXAA 关闭）必须跳过，否则会把同一张图
+        // 自己采样自己、再叠加一遍，画面整体变亮。
+        if let Some(fx) = &self.fxaa_target
+            && self.fxaa_enabled
+            && fx.size == self.size
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("fxaa pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target,
+                    resolve_target: None,
+                    // 不清屏：FXAA 的输出覆盖整个目标，清屏纯属浪费。
+                    // 用 Load 而不是 Clear 也保证了三顶点三角形没覆盖到的
+                    // 极端像素（理论上不存在）不会变成黑点。
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.fxaa_pipeline);
+            pass.set_bind_group(0, &fx.bind_group, &[]);
+            pass.draw(0..3, 0..1);
         }
 
         ctx.queue().submit(Some(encoder.finish()));
@@ -2099,6 +2271,91 @@ fn make_object_bind_group(
             }),
         }],
     })
+}
+
+/// 创建 FXAA 的中间颜色纹理与配套绑定组。
+///
+/// 格式与管线颜色目标一致（`color_format`），这样主场景可以直接画上去；
+/// 若用别的格式，GPU 会因格式不匹配丢弃整个 draw。
+fn create_fxaa_target(
+    ctx: &RenderContext,
+    width: u32,
+    height: u32,
+    format: wgpu::TextureFormat,
+    bgl: &wgpu::BindGroupLayout,
+) -> FxaaTarget {
+    let texture = ctx.device().create_texture(&wgpu::TextureDescriptor {
+        label: Some("fxaa color"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        // RENDER_ATTACHMENT：主场景要画上去；TEXTURE_BINDING：FXAA 要读它。
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+        texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2),
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+    // 线性过滤是 FXAA 的核心：它靠「取非整数位置的邻居」来判断边缘走向，
+    // 最近邻会让采样落在同一个像素上，边缘检测直接失效。
+    let sampler = ctx.device().create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("fxaa sampler"),
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        // 屏幕空间采样，不该在边界重复或夹边：Clamp 更安全。
+        address_mode_u: wgpu::AddressMode::ClampToEdge,
+        address_mode_v: wgpu::AddressMode::ClampToEdge,
+        ..Default::default()
+    });
+
+    let params = ctx.device().create_buffer(&wgpu::BufferDescriptor {
+        label: Some("fxaa params"),
+        size: FXAA_PARAMS_BYTES,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    // 1/w, 1/h, edge_threshold, blend_max
+    let data: [f32; 4] = [
+        1.0 / width.max(1) as f32,
+        1.0 / height.max(1) as f32,
+        0.031,
+        1.0,
+    ];
+    ctx.queue()
+        .write_buffer(&params, 0, bytemuck::cast_slice(&data));
+
+    let bind_group = ctx.device().create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("fxaa bind group"),
+        layout: bgl,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(&sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: params.as_entire_binding(),
+            },
+        ],
+    });
+
+    FxaaTarget {
+        texture,
+        view,
+        bind_group,
+        params,
+        size: (width, height),
+    }
 }
 
 fn create_imagery_texture(

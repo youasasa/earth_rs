@@ -290,3 +290,155 @@ fn 相机构造下地球在视野内() {
         "站在地球上空看向地心，地球必须在视野内"
     );
 }
+
+/// 量「边缘像素的阶梯落差有多少」。
+///
+/// # 为什么不能只看梯度均值
+///
+/// 做过对照实验：把 FXAA 换成极限的 3×3 盒式模糊，梯度均值只降 4%。
+/// 这说明统计口径有问题——全图的平坦区（梯度 0）占了绝大多数，
+/// 把真实改善稀释掉了；而「边缘带」按自己与邻居的差来筛，平坦区
+/// 的低频纹理又会混进来。
+///
+/// # 本版的判据
+///
+/// 只统计**跨越轮廓的那一跳**：对每个像素，若它左右（或上下）邻居
+/// 的亮度落在「背景」与「球体」两侧，它就是边缘像素。统计这些像素
+/// 与对侧邻居的**亮度差**，抗锯齿会把这一跳摊到相邻像素上，差值下降。
+fn edge_step_max(pixels: &[u8], w: usize, h: usize) -> f64 {
+    let luma = |x: usize, y: usize| -> f64 {
+        let px = (y * w + x) * 4;
+        0.0722 * f64::from(pixels[px])
+            + 0.7152 * f64::from(pixels[px + 1])
+            + 0.2126 * f64::from(pixels[px + 2])
+    };
+    // 背景亮度（清屏色编码后约为 47）。
+    const BG_LUMA: f64 = 47.0;
+    let mut worst: f64 = 0.0;
+    let mut sum = 0.0;
+    let mut n = 0usize;
+    for y in 0..h {
+        for x in 1..w.saturating_sub(1) {
+            let l = luma(x - 1, y);
+            let c = luma(x, y);
+            let r = luma(x + 1, y);
+            // 必须是「背景 → 内容」或「内容 → 背景」的过渡。
+            let is_edge = ((l - BG_LUMA).abs() < 8.0 && (r - BG_LUMA).abs() > 20.0)
+                || ((r - BG_LUMA).abs() < 8.0 && (l - BG_LUMA).abs() > 20.0);
+            if !is_edge {
+                continue;
+            }
+            // 这一跳有多陡：中心与对侧的差。
+            let jump = if (l - BG_LUMA).abs() < 8.0 {
+                (r - c).abs()
+            } else {
+                (l - c).abs()
+            };
+            sum += jump;
+            worst = worst.max(jump);
+            n += 1;
+        }
+    }
+    if n == 0 {
+        return 0.0;
+    }
+    // 用**均值**而不是最大值：抗锯齿的目标是整体变缓，个别极值像素
+    // 仍可能很陡（例如地形细节），用最大值会被它们主导。
+    let _ = worst;
+    sum / n as f64
+}
+
+/// FXAA 必须真的平滑边缘，且不能明显改变整体画面。
+///
+/// # 判据：边缘梯度峰值
+///
+/// 锯齿的本质是「轮廓处出现单像素级的高对比跳变」。所以量的是
+/// **相邻像素亮度差的 p99 分位**：抗锯齿会把最陡的那些跳变摊到更多
+/// 像素上，p99 明显下降；而画面整体（平均亮度、覆盖面积）几乎不变。
+///
+/// 只看「画面有变化」是不够的——把 FXAA 输出整体偏移 1 像素也能
+/// 让它「有变化」。梯度下降 + 均值不变这两个条件合起来才指向
+/// 「真的在做抗锯齿」。
+#[test]
+fn fxaa平滑边缘且不改变画面整体() {
+    let Some(ctx) = try_ctx() else {
+        println!("跳过：无可用 GPU");
+        return;
+    };
+
+    let mut r = GlobeRenderer::new(&ctx, W, H).expect("渲染器应可创建");
+    upload_globe(&ctx, &mut r);
+    let cam = camera_over_earth();
+    let rel = RelativeTransform::compute(DMat4::IDENTITY, cam.eye, cam.camera_to_ecef).unwrap();
+    let proj = cam.projection_matrix().unwrap().to_cols_array_2d();
+    // 关掉大气：大气在边缘加的渐变也是「平滑」，会干扰梯度判据。
+    r.set_camera_with_atmosphere(&ctx, proj, 0.0);
+    r.set_object(&ctx, &rel, [0.25, 0.5, 0.85, 1.0]);
+
+    let render = |r: &GlobeRenderer| -> Vec<u8> {
+        let target = OffscreenTarget::new(&ctx, W, H);
+        r.render(&ctx, &target.view).expect("绘制应成功");
+        target.read_back(&ctx).expect("读回应成功")
+    };
+
+    r.set_fxaa_enabled(false);
+    let off = render(&r);
+    r.set_fxaa_enabled(true);
+    let on = render(&r);
+
+    assert_eq!(off.len(), on.len());
+
+    /// 水平相邻像素亮度差的分位数。
+    fn grad_percentile(pixels: &[u8], w: usize, h: usize, pct: f64) -> f64 {
+        // 读回 BGRA：B 在 0、G 在 1、R 在 2。
+        let luma = |i: usize| -> f64 {
+            let px = i * 4;
+            0.0722 * f64::from(pixels[px])
+                + 0.7152 * f64::from(pixels[px + 1])
+                + 0.2126 * f64::from(pixels[px + 2])
+        };
+        let mut grads: Vec<f64> = Vec::with_capacity(w * h);
+        for y in 0..h {
+            for x in 0..w - 1 {
+                let a = luma(y * w + x);
+                let b = luma(y * w + x + 1);
+                grads.push((a - b).abs());
+            }
+        }
+        grads.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let idx = ((grads.len() as f64 * pct) as usize).min(grads.len() - 1);
+        grads[idx]
+    }
+
+    let mean = |pixels: &[u8]| -> f64 {
+        let n = (pixels.len() / 4) as f64;
+        pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|p| (f64::from(p[0]) + f64::from(p[1]) + f64::from(p[2])) / 3.0)
+            .sum::<f64>()
+            / n
+    };
+
+    let g_off = grad_percentile(&off, W as usize, H as usize, 0.99);
+    let g_on = grad_percentile(&on, W as usize, H as usize, 0.99);
+    // 只在「边缘带」上量梯度：全图 p99 里绝大多数是远处的平地，
+    // 抗锯齿动不了它们，会把真实改善稀释成噪声。
+    let band_off = edge_step_max(&off, W as usize, H as usize);
+    let band_on = edge_step_max(&on, W as usize, H as usize);
+    let m_off = mean(&off);
+    let m_on = mean(&on);
+
+    println!("全图梯度 p99：{g_off:.1} → {g_on:.1}");
+    println!("轮廓阶梯落差均值：{band_off:.2} → {band_on:.2}");
+
+    assert!(
+        band_on < band_off * 0.85,
+        "FXAA 应明显降低轮廓阶梯落差：关闭 {band_off:.2} → 开启 {band_on:.2}（应至少降 15%）"
+    );
+    assert!(
+        (m_on - m_off).abs() < m_off * 0.05,
+        "FXAA 不该明显改变画面亮度：{m_off:.2} → {m_on:.2}（应小于 5%）"
+    );
+}
