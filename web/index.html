@@ -22,6 +22,19 @@
     margin: auto; display: block; max-width: 100%; max-height: 100%;
     background: #05070a; border-radius: 6px;
     box-shadow: 0 8px 40px rgba(0, 0, 0, .6);
+    /* 把指针/手势的所有默认行为交给页面自己处理。
+     *
+     * `touch-action: none` 是这里最关键的一条：它告诉浏览器「这块区域
+     * 的所有触摸手势都由脚本处理，不要自己拿去滚动/缩放/双指缩放」。
+     * 不写的话，触摸板上的双指操作可能被识别成页面滚动手势——那会让
+     * 光标处的拖拽逻辑收到不完整的 pointer 序列。
+     *
+     * `user-select: none` 防止拖拽时选中页面文字（表现为蓝色高亮块）。 */
+    touch-action: none;
+    user-select: none;
+    -webkit-user-select: none;
+    /* 去掉长按弹出的系统菜单（移动端/触摸板长按都适用）。 */
+    -webkit-touch-callout: none;
   }
   #msg {
     position: absolute; inset: auto 0 0 0; padding: 10px 14px;
@@ -42,6 +55,10 @@
     <span id="fps">初始化中…</span>
     <button id="selftest">自检</button>
     <button id="reset">重置</button>
+    <!-- 诊断入口：把最近 20 个指针事件显示出来。
+         用来区分「页面自己画的东西」和「系统/驱动在页面之上叠的覆盖层」。
+         如果连这里都看不到右键事件，说明事件根本没到页面。 -->
+    <button id="diag" title="显示最近收到的指针事件">事件</button>
   </div>
 
   <div id="stage">
@@ -368,6 +385,63 @@ document.getElementById('reset').onclick = () => {
   running = false;
   shutdown();
   setTimeout(boot, 50);
+};
+
+// --- 事件诊断 -------------------------------------------------------------
+//
+// 用途：区分「弹出的是页面里的东西」还是「系统覆盖层」。
+//
+// 「无效手势」这类提示有可能来自两个地方：
+//   1. 页面自己画的（我们的代码里没有这种文案，但可能某处注入了）；
+//   2. 操作系统 / 触摸板驱动 / 鼠标厂商软件，**画在浏览器之上**。
+//
+// 判据很简单：点「事件」按钮后，用右键点一下画面，看这里有没有记录。
+//   - 有 pointerdown(button=2) → 事件到了页面，页面这一层是好的，
+//     弹出来的东西在页面之外（系统覆盖层）。
+//   - 什么都没有 → 事件被系统吞掉了，根本没到浏览器。
+//
+// 记录保存在内存里（最多 20 条），点按钮时打印出来。
+const EVLOG = [];
+function logEv(kind, e) {
+  EVLOG.push({
+    t: Math.round(performance.now()),
+    kind,
+    btn: e.button,
+    buttons: e.buttons,
+    ptype: e.pointerType || '-',
+    x: Math.round(e.clientX),
+    y: Math.round(e.clientY),
+    target: e.target && (e.target.id || e.target.tagName),
+  });
+  if (EVLOG.length > 20) EVLOG.shift();
+}
+
+// 记录在 window 的 capture 阶段，保证看到的是"到达页面的第一手"。
+for (const [kind, ctl] of [
+  ['pointerdown', true], ['pointerup', true], ['pointermove', false],
+  ['contextmenu', true], ['mousedown', true], ['mouseup', true],
+]) {
+  window.addEventListener(kind, (e) => logEv(kind, e), { capture: ctl });
+}
+
+document.getElementById('diag').onclick = () => {
+  const lines = EVLOG.length
+    ? EVLOG.map((r) =>
+        `${String(r.t).padStart(6)}ms ${r.kind.padEnd(12)} ` +
+        `btn=${r.btn} buttons=${r.buttons} ${r.ptype.padEnd(6)} ` +
+        `(${r.x},${r.y}) → ${r.target}`)
+    : ['（还没有任何事件记录）'];
+
+  show(
+    '最近收到的指针事件（共 ' + EVLOG.length + ' 条）：\n\n' +
+    lines.join('\n') +
+    '\n\n判读方法：\n' +
+    '· 用右键点一下画面，再点这个按钮。\n' +
+    '· 若出现 pointerdown btn=2 / contextmenu → 事件到了页面，\n' +
+    '  弹出的「无效手势」来自系统或驱动，不在页面里。\n' +
+    '· 若一条都没有 → 事件在到达浏览器之前就被系统吞掉了。\n' +
+    '· 若 pointerType 是 touch 而不是 mouse → 设备被识别成触摸设备。'
+  );
 };
 
 // --- 画布交互 -------------------------------------------------------------
