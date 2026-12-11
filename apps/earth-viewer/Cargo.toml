@@ -11,6 +11,7 @@ name = "earth-viewer"
 path = "src/main.rs"
 
 [dependencies]
+glam.workspace = true
 earth-core.workspace = true
 earth-math.workspace = true
 earth-formats.workspace = true

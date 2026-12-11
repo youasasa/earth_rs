@@ -30,14 +30,16 @@ use std::time::Instant;
 use earth_core::compat::{CESIUM_BASELINE, CESIUM_BASELINE_COMMIT};
 use earth_core::conventions::{axes, ellipsoid, precision};
 use earth_engine::{
-    Engine, EngineConfig, FrameState, ProceduralTerrainProvider, RenderSession, TerrainProvider,
-    extent_from_rect, geographic_rect,
+    Engine, EngineConfig, FrameState, OrbitCamera, ProceduralTerrainProvider, RenderSession,
+    TerrainProvider, extent_from_rect, geographic_rect,
 };
 use earth_formats::{sphere, terrain::Heightmap};
+use earth_math::camera::Camera;
 use earth_math::ellipsoid::{Cartographic, Ellipsoid};
 use earth_platform::{DiskMosaicTileSource, DiskTileCache, Platform, WindowConfig};
 use earth_renderer::{CapabilityTier, RenderContext};
 use earth_streaming::{TilingScheme, arcgis_world_imagery, tile_at};
+use glam::DVec3;
 
 /// 在线影像资源路径（由 `tools/fetch_imagery.py` 从 Esri World Imagery 获取）。
 const IMAGERY_FILE: &str = "assets/earth_equirect.ppm";
@@ -47,6 +49,8 @@ const TILE_CACHE_DIR: &str = "assets/tiles";
 #[cfg(not(target_arch = "wasm32"))]
 const FETCH_SCRIPT: &str = "tools/fetch_tiles.py";
 const FETCH_SPEC: &str = "assets/tiles/_fetch.tsv";
+/// 3D Tiles 演示用 tileset.json 路径（`--write-demo` 时生成）。
+const TILESET_DEMO: &str = "assets/tileset_demo/tileset.json";
 
 fn main() {
     if let Err(e) = dispatch() {
@@ -86,6 +90,11 @@ fn dispatch() -> Result<(), Box<dyn std::error::Error>> {
             let h = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(600);
             run_bench(n, w, h)?;
         }
+        Some("tiles3d") => {
+            let path = args.get(1).map(String::as_str).unwrap_or(TILESET_DEMO);
+            let rebuild = args.iter().any(|a| a == "--write-demo");
+            run_tiles3d(path, rebuild)?;
+        }
         Some("help") | Some("--help") | Some("-h") => print_usage(),
         Some(other) => {
             print_usage();
@@ -107,6 +116,9 @@ fn print_usage() {
     println!("  cargo run -p earth-viewer -- window              原生窗口（拖拽/滚轮/Esc）");
     println!("  cargo run -p earth-viewer -- pick [X] [Y] [W] [H] 拾取像素 → 瓦片 ID + 经纬度");
     println!("  cargo run -p earth-viewer -- bench [N] [W] [H]    性能基准（LOD vs 单网格 A/B）");
+    println!(
+        "  cargo run -p earth-viewer -- tiles3d [JSON]       3D Tiles 树遍历（缺省用内置演示 tileset）"
+    );
     println!("  cargo run -p earth-viewer -- help                 本帮助");
     println!();
     println!("环境变量：");
@@ -714,6 +726,222 @@ fn run_window_mode() -> Result<(), Box<dyn std::error::Error>> {
     let dyn_source: Option<Arc<dyn earth_engine::TileDataSource>> =
         source.map(|s| s as Arc<dyn earth_engine::TileDataSource>);
     earth_platform::run_window(WindowConfig::desktop(), engine_config, dyn_source)?;
+    Ok(())
+}
+
+/// 3D Tiles 演示 tileset：北京上空一块 200 km 见方的城市区域。
+///
+/// 用固定数据而不是随机数，保证每次生成逐字节相同、可做 A/B 与截图比对。
+/// 结构对应真实地形/城市 tileset 的典型形状：根 + 4 层四叉树，
+/// 每层 4 个子节点、分四个象限，`geometricError` 每层减半（规范建议），
+/// 只有叶子带 `content`。中间层 `REPLACE`，符合「子全部就绪才让位」的语义。
+fn demo_tileset_json() -> String {
+    // 北京（116.4°E, 39.9°N）的 WGS84 ECEF 中心。
+    let lon = 116.4_f64.to_radians();
+    let lat = 39.9_f64.to_radians();
+    let r = 6_378_137.0_f64;
+    let (sl, cl) = lat.sin_cos();
+    let (so, co) = lon.sin_cos();
+    let c = [r * cl * co, r * cl * so, r * sl];
+    // 局部东/北方向（球面近似，演示足够）。
+    let east = [-so, co, 0.0];
+    let north = [-sl * co, -sl * so, cl];
+    let up = [cl * co, cl * so, sl];
+
+    let root_half = 1.0e5_f64;
+    // 根几何误差取 200 km 量级：相机在 2.2 倍包围球半径（约 311 km）处，
+    // 根节点 SSE = 2e5·720/(1.1e5·2·tan18°) ≈ 3.6e5 px，远大于 16，
+    // 因此会一路细化到叶子。若只给 512 m，根 SSE 只有 1 px，整棵树都不细化。
+    let root_ge = 2.0e5_f64;
+
+    /// 局部 ENU 基（东 / 北 / 上），沿子树递归时保持不变。
+    #[derive(Clone, Copy)]
+    struct Basis {
+        east: [f64; 3],
+        north: [f64; 3],
+        up: [f64; 3],
+    }
+
+    /// 递归生成一个节点。
+    fn node(c: [f64; 3], basis: Basis, half: f64, ge: f64, depth: u32, level: u32) -> String {
+        let Basis { east, north, up } = basis;
+        let thickness = half * 0.05;
+        let mut s = format!(
+            "{{\"boundingVolume\":{{\"box\":[{cx:.3},{cy:.3},{cz:.3},{ax:.3},{ay:.3},{az:.3},{bx:.3},{by:.3},{bz:.3},{ux:.3},{uy:.3},{uz:.3}]}},\"geometricError\":{ge:.3},\"refine\":\"REPLACE\"",
+            cx = c[0],
+            cy = c[1],
+            cz = c[2],
+            ax = east[0] * half,
+            ay = east[1] * half,
+            az = east[2] * half,
+            bx = north[0] * half,
+            by = north[1] * half,
+            bz = north[2] * half,
+            ux = up[0] * thickness,
+            uy = up[1] * thickness,
+            uz = up[2] * thickness,
+        );
+        if depth == level {
+            s.push_str(&format!(
+                ",\"content\":{{\"uri\":\"L{level}/{ge:.0}.b3dm\"}}"
+            ));
+        } else {
+            let child_half = half * 0.5;
+            let mut children = Vec::with_capacity(4);
+            for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                let child_c = [
+                    c[0] + (east[0] * sx + north[0] * sy) * child_half,
+                    c[1] + (east[1] * sx + north[1] * sy) * child_half,
+                    c[2] + (east[2] * sx + north[2] * sy) * child_half,
+                ];
+                children.push(node(child_c, basis, child_half, ge * 0.5, depth + 1, level));
+            }
+            s.push_str(",\"children\":[");
+            s.push_str(&children.join(","));
+            s.push(']');
+        }
+        s.push('}');
+        s
+    }
+
+    let root = node(c, Basis { east, north, up }, root_half, root_ge, 0, 3);
+    format!(
+        "{{\"asset\":{{\"version\":\"1.0\",\"generator\":\"earth_rs demo\"}},\"geometricError\":{root_ge:.1},\"root\":{root}}}"
+    )
+}
+
+/// 运行 3D Tiles 树遍历并把结果打印成可读报告。
+fn run_tiles3d(path: &str, write_demo: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let path = PathBuf::from(path);
+    if write_demo || !path.is_file() {
+        if !write_demo {
+            return Err(format!(
+                "找不到 {}；加 --write-demo 可生成内置演示 tileset",
+                path.display()
+            )
+            .into());
+        }
+        if let Some(dir) = path.parent()
+            && !dir.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(&path, demo_tileset_json())?;
+        println!("  已生成演示 tileset：{}", path.display());
+    }
+
+    let text = std::fs::read_to_string(&path)?;
+    let parsed = earth_formats::tiles3d_json::parse_tileset_json(&text)?;
+    println!("  文件：{}", path.display());
+    println!(
+        "  版本 {} / 节点 {} / 带内容 {} / 最大深度 {} / 根几何误差 {:.1} m",
+        parsed.version,
+        parsed.tileset.tiles.len(),
+        parsed.content_count(),
+        parsed.max_depth(),
+        parsed.root_geometric_error
+    );
+
+    // 相机：视线中心取根包围球中心，距离 = 2.2 倍包围球半径，
+    // 这样整块区域的张角约 2·atan(1/2.2) ≈ 49°，落在 60° 视场内。
+    let sphere = parsed.tileset.tiles[0]
+        .bounding_volume
+        .bounding_sphere(6_378_137.0)?;
+    let ellipsoid = Ellipsoid::WGS84;
+    let carto = ellipsoid
+        .from_cartesian(DVec3::from_slice(&sphere.center))
+        .ok_or_else(|| "根包围球中心不在椭球附近，无法确定视线中心".to_string())?;
+    let orbit = OrbitCamera::new(
+        carto.longitude.to_degrees(),
+        carto.latitude.to_degrees(),
+        sphere.radius * 2.2,
+    )?;
+    let cam = orbit.to_camera(&ellipsoid, 1280, 720)?;
+    let (fwd, up) = (cam.forward(), cam.up());
+
+    let view = earth_streaming::TraversalView {
+        camera_position: [cam.eye.x, cam.eye.y, cam.eye.z],
+        camera_forward: [fwd.x, fwd.y, fwd.z],
+        camera_up: [up.x, up.y, up.z],
+        vertical_fov: Camera::cesium_fov(1280, 720),
+        viewport_height: 720,
+        viewport_width: 1280,
+        planet_radius: ellipsoid.semi_minor,
+    };
+    println!(
+        "  相机：{:.4}°E {:.4}°N 上方 {:.0} km，fov {:.1}°",
+        carto.longitude.to_degrees(),
+        carto.latitude.to_degrees(),
+        orbit.range / 1e3,
+        view.vertical_fov.to_degrees()
+    );
+
+    let defaults = earth_streaming::TraversalConfig::cesium_defaults();
+    let skip = earth_streaming::TraversalConfig {
+        skip_level_of_detail: true,
+        ..defaults
+    };
+    for (label, cfg) in [
+        ("base（Cesium 默认参数）", defaults),
+        ("skipLevelOfDetail", skip),
+    ] {
+        let t0 = Instant::now();
+        let sel = earth_streaming::select_tiles_3d(&parsed.tileset, &view, &cfg)?;
+        let dt = t0.elapsed();
+        println!();
+        println!("  [{label}]");
+        println!(
+            "    选中 {} / 请求 {} / 访问 {} / 细化 {} / 剔除 {} / 跳过 {} / 耗时 {:.3} ms",
+            sel.selected.len(),
+            sel.requested.len(),
+            sel.visited,
+            sel.refined,
+            sel.culled,
+            sel.skipped,
+            dt.as_secs_f64() * 1e3
+        );
+        println!(
+            "    最深树深 {} / 最大 SSE {:.1} px / 有效阈值 {:.1} px / 层级分布 {:?}",
+            sel.max_level_reached, sel.max_sse, sel.adjusted_sse, sel.level_histogram
+        );
+        println!(
+            "    Cesium 对照：maximumScreenSpaceError={:.0} cacheBytes={} baseScreenSpaceError={:.0} skipLevels={}",
+            cfg.maximum_screen_space_error,
+            cfg.cache_bytes,
+            cfg.base_screen_space_error,
+            cfg.skip_levels
+        );
+
+        // 模拟流式加载：每轮把上一轮请求的节点标记为已到，直到不再有新请求。
+        // 这正是引擎里 `scheduler.complete` 做的事，这里用它验证遍历会收敛，
+        // 并观察 REPLACE 细化「子未就绪时父顶替 → 子到齐后父让位」的全过程。
+        let mut tree = parsed.tileset.clone();
+        earth_formats::tiles3d_json::estimate_content_bytes(&mut tree, 1 << 20);
+        let mut rounds = 0;
+        loop {
+            let cur = earth_streaming::select_tiles_3d(&tree, &view, &cfg)?;
+            if cur.requested.is_empty() || rounds >= 12 {
+                println!(
+                    "    加载完成（{rounds} 轮）：选中 {} 个，最深树深 {}，层级分布 {:?}",
+                    cur.selected.len(),
+                    cur.max_level_reached,
+                    cur.level_histogram
+                );
+                break;
+            }
+            for &id in &cur.requested {
+                tree.set_content_ready(id, true)?;
+            }
+            println!(
+                "    第 {} 轮：请求 {} 个 → 标记到达，选中 {} 个（其中父顶替 {} 个）",
+                rounds + 1,
+                cur.requested.len(),
+                cur.selected.len(),
+                cur.ancestors.len()
+            );
+            rounds += 1;
+        }
+    }
     Ok(())
 }
 

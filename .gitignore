@@ -28,6 +28,7 @@ assets/*.png
 # EARTH_ONLINE=1 的 viewer 读取。属第三方影像数据，不随代码发布；
 # 缓存缺失时 viewer 会重新生成清单并抓取，在线瓦片未就绪时引擎回退离线裁切影像。
 assets/tiles/
+assets/tileset_demo/
 
 # 工程内部数据（第三方参考缓存 + 工作笔记），不随代码发布
 .workbuddy/

@@ -4,7 +4,7 @@
 
 对标基线：**CesiumJS 1.146**（commit `b8d3a36`）。
 
-> **项目状态：端到端链路已打通，贴上真实卫星影像，实现分块 LOD 四叉树渲染、按瓦片影像图集、按瓦片的在线影像加载与脏 slot 增量上传、完整逐瓦片 `TerrainProvider`（`childTileMask` 上采样 / 水印 / 裙边 / 地形夸张），以及 Cesium 式 GPU ID 拾取 + 椭球射线拾取 + 地形高程拾取。** 9 个 crate 全部落地，能离屏渲染出带真实地表纹理的地球，并能打开原生交互窗口（左键拖拽旋转地球、右键调倾角、滚轮缩放、Esc 退出）。**463 个测试通过**，clippy 零警告，fmt 干净，`wasm32-unknown-unknown` 全 workspace 编译通过。
+> **项目状态：端到端链路已打通，贴上真实卫星影像，实现分块 LOD 四叉树渲染、按瓦片影像图集、按瓦片的在线影像加载与脏 slot 增量上传、完整逐瓦片 `TerrainProvider`（`childTileMask` 上采样 / 水印 / 裙边 / 地形夸张）、Cesium 式 GPU ID 拾取 + 椭球射线拾取 + 地形高程拾取，以及 **3D Tiles 树遍历**（包围体 / `ADD`·`REPLACE` 细化 / `skipLevelOfDetail` / 缓存预算与 `tileset.json` 解析）。** 9 个 crate 全部落地，能离屏渲染出带真实地表纹理的地球，并能打开原生交互窗口（左键拖拽旋转地球、右键调倾角、滚轮缩放、Esc 退出）。**506 个测试通过**，clippy 零警告，fmt 干净，`wasm32-unknown-unknown` 全 workspace 编译通过。
 >
 > 影像有两条来源：① `tools/fetch_imagery.py` 从 Esri World Imagery `export` 一次请求取整幅等距圆柱影像；② `EARTH_ONLINE=1` 走 `tools/fetch_tiles.py` 按瓦片下载 ArcGIS `MapServer/tile` 的 Web Mercator 瓦片，经重投影写入图集。没有数据文件时自动回退到程序化离线底图，CI 与无网环境不受影响。
 >
@@ -12,7 +12,7 @@
 >
 > 可选地形位移由全局量化高程图驱动，对标 Cesium `HeightmapTerrainData` 的 `heightScale` / `heightOffset` 语义，默认关闭。
 >
-> 尚未实现：真实地形数据源（当前 `TerrainProvider` 用程序化高程，与 Esri 影像不是同一套真实 DEM）、3D Tiles 树遍历、Web/Android 运行后端。地球本体仍是程序化经纬网格；在线瓦片的网络请求由平台层 Python 脚本承担（Rust 侧保持纯 CPU、零网络依赖），Web 目标下需换成浏览器 fetch。
+> 尚未实现：真实地形数据源（当前 `TerrainProvider` 用程序化高程，与 Esri 影像不是同一套真实 DEM）、3D Tiles **内容解码与渲染**（`.b3dm` / `.glb` / `.pnts` 解码与瓦片绘制；树遍历与 `tileset.json` 解析已完成）、Web/Android 运行后端。地球本体仍是程序化经纬网格；在线瓦片的网络请求由平台层 Python 脚本承担（Rust 侧保持纯 CPU、零网络依赖），Web 目标下需换成浏览器 fetch。
 
 ---
 
@@ -21,7 +21,7 @@
 需要 Rust 1.90+。
 
 ```bash
-cargo test --workspace                        # 463 个测试
+cargo test --workspace                        # 506 个测试
 cargo run -p earth-viewer                     # 自检（无 GPU 也能跑）
 cargo run -p earth-viewer -- render 800 600   # 离屏渲染 → earth_render.ppm
 cargo run -p earth-viewer -- render 800 600 0 40   # 指定视线中心经纬度（度）
@@ -411,6 +411,66 @@ P_pick = S · T · P
 
 ---
 
+## 3D Tiles 树遍历
+
+`earth-streaming::tiles3d` 是**任意形状树**的遍历器，与 `lod::select_tiles` 的 Globe 四叉树分开。两者不能合并：Globe 瓦片是规则的、几何误差按 `ge0 / 2^level` 推出来；3D Tiles 的树由 `tileset.json` 描述，每个节点自带 `boundingVolume` 与 `geometricError`，细化语义还分 `ADD` / `REPLACE`。
+
+| 模块 | 职责 |
+|---|---|
+| `earth-streaming::tiles3d` | 包围体（`box` / `sphere` / `region`）→ 外接球、视锥剔除、SSE、base / skip 两套遍历、缓存预算与卸载候选 |
+| `earth-formats::tiles3d_json` | `tileset.json` → `Tileset3D`，处理 `transform` 继承、`refine` 缺省、版本校验、扩展拒绝 |
+
+```
+parse_tileset_json → Tileset3D
+  → select_tiles_3d(tree, view, config)
+       → selected（本帧要画）
+       → requested（内容未加载，按 SSE 降序）
+       → ancestors（顶替空洞的已加载祖先）
+       → unload_candidates（超缓存预算）
+```
+
+```bash
+cargo run -q -p earth-viewer -- tiles3d assets/tileset_demo/tileset.json --write-demo
+```
+
+冒烟输出（内置 4 层 × 4 叉 = 85 节点、64 个叶子带内容，相机在包围球半径 2.2 倍处）：
+
+```
+版本 1.0 / 节点 85 / 带内容 64 / 最大深度 3 / 根几何误差 200000.0 m
+[base（Cesium 默认参数）]
+  选中 0 / 请求 27 / 访问 27 / 细化 11 / 剔除 0 / 跳过 0 / 耗时 0.043 ms
+  第 1 轮：请求 45 个 → 标记到达，选中 0 个（其中父顶替 0 个）
+  加载完成（1 轮）：选中 20 个，最深树深 3，层级分布 {2: 4, 3: 16}
+[skipLevelOfDetail]
+  选中 0 / 请求 21 / 访问 27 / 细化 11 / 剔除 0 / 跳过 6 / 耗时 0.009 ms
+```
+
+首帧「选中 0」是**正确**行为：全部内容都未加载，遍历把节点放进请求队列而不是假装能画；模拟内容到达后收敛到 20 个节点、最深树深 3。`skipLevelOfDetail` 下请求数从 27 降到 21、产生 6 个被跳过的节点——这就是它省内存的来源。
+
+### 与 CesiumJS 1.146 对齐的参数（默认值逐项取自 1.146 `ConstructorOptions`）
+
+| 参数 | Cesium 默认 | earth_rs | 说明 |
+|---|---|---|---|
+| `maximumScreenSpaceError` | 16 | 16 | `ge·h/(d·2tan(fov/2))`，`d` 取到包围球**表面** |
+| `cacheBytes` | 512 MiB | 512 MiB | 超出后给卸载候选 |
+| `maximumCacheOverflowBytes` | 512 MiB | 512 MiB | 允许超出的额外头寸 |
+| `skipLevelOfDetail` | false | false | 关闭时走 base traversal |
+| `baseScreenSpaceError` | 1024 | 1024 | 高于此值才进「基础遍历」，其余可跳过 |
+| `skipScreenSpaceErrorFactor` | 16 | 16 | 跳过判定的 SSE 倍率 |
+| `skipLevels` | 1 | 1 | 最少跳过的层级 |
+| `cullWithChildrenBounds` | true | true | 父节点用子节点包围球并集剔除 |
+| `loadSiblings` | false | false | 是否总是下载不可见兄弟 |
+| `dynamicScreenSpaceError*` | true / 2e-4 / 24 / 0.25 | 同 | 街景远处降分辨率（`fog` 近似） |
+
+### 写在代码里、不写在文档里的四个坑
+
+1. **视锥平面的符号**。右/上平面的内侧法线是 `cos(h)·n̂ + sin(h)·f̂`，不是 `−`；写成减号时视锥沿该轴**反向张开**，外侧的点全判可见、正前方的点反被判出界，画面全空却零报错。`视锥侧平面随宽高比变化` 与 `视锥剔除相机背后的球` 两个测试钉住它。
+2. **`REPLACE` 必须等所有可见子就绪**才让位；否则会先让位、再发现子没到，画面出现空洞。`ADD` 则相反，父永远保留并继续下探。
+3. **`cullWithChildrenBounds` 与「挪动包围体」测试相冲**：父节点用的是「自己 + 子节点」的并集，只改根的位置时并集仍盖住整棵树，断言「应当剔除」必然失败——测试里要显式关掉这个优化。
+4. **固定 `box` 外接球是 `|u+v+w|`**，不是最大半轴。用最大半轴会漏掉盒子角，视锥边缘的节点会闪烁。
+
+---
+
 ## 性能基准与 Cesium 比对
 
 `cargo run -q -p earth-viewer -- bench 60 800 600` 在同一进程、同一 GPU、同一影像、同一视口下跑两种模式各 60 帧，预热 3 帧排除着色器编译与网格生成的冷启动偏差。计时分两段：`CPU 装配` = `Engine::update`（LOD / 剔除 / 调度 / 网格生成），`渲染 + 读回` = `render_offscreen`（GPU 提交 + 同步 + 像素拷贝）。
@@ -452,6 +512,8 @@ P_pick = S · T · P
 | 地形误差 | `getEstimatedLevelZeroGeometricErrorForAHeightmap`，level0 / `2^level` | 同公式，L0 = 626172 m（32 格点、quality=1.0） |
 | 裙边 / 水印 | `createMesh` 的 `skirtHeight` + `waterMask` | `skirt_height=1000 m`、方形 `Vec<u8>` 水印 |
 | 地形拾取 | `Globe.pick` 与地形网格求交 | `ray_mesh_intersection`（Möller–Trumbore），返回真实高程 |
+| 3D Tiles 遍历 | `Cesium3DTilesetBaseTraversal` / `SkipTraversal` | `tiles3d::select_tiles_3d`，两套策略同名同语义 |
+| 3D Tiles 解析 | `Cesium3DTile` 递归 + `defaultValue` 继承 | `tiles3d_json::parse_tileset_json`，`transform` / `geometricError` / `refine` 逐项对齐 |
 
 跨语言绝对帧时间不可直接比较（浏览器 JS + WebGL vs 原生 Rust + wgpu，且 Cesium 带地形/影像双层瓦片与网络 IO）。**可比的是「瓦片数 / draw call / 几何量」随相机距离的变化趋势**：本项目拉近诊断显示 `eye=2.4e7 → L2/14 片`、`1.0e7 → L3/26 片`、`8.0e6 → L4/4 片`——层级随距离变深，而瓦片数先增后减（地球张角超过 fov 后可见区域反而变小），与 Cesium 的 SSE 细化行为一致。这也是测试里断言「层级变深」而不是「瓦片数增加」的原因。
 
@@ -518,7 +580,7 @@ P_pick = S · T · P
 
 ## 测试与 CI
 
-**463 个测试**：core 11 / math 50（含 4 个拾取视锥与椭球拾取单测）/ formats 88（含 17 个图集单测、9 个全局高程图单测、9 个逐瓦片高程数据单测、6 个地形网格单测、6 个裙边网格单测）/ streaming 103（含 13 个影像 URL 模板单测）/ renderer 28 + 3 影像集成 + 7 离屏集成 + 8 多瓦片绘制（含 2 个 GPU ID 拾取测试）/ scene 37 / engine 99（含 13 个 TerrainProvider / 射线求交单测、3 个 provider 缓存单测、2 个拾取会话测试）+ 1 doctest / platform 28（含 5 个瓦片磁盘缓存单测）。
+**506 个测试**：core 11 / math 50（含 4 个拾取视锥与椭球拾取单测）/ formats 98（含 17 个图集单测、9 个全局高程图单测、9 个逐瓦片高程数据单测、6 个地形网格单测、6 个裙边网格单测、**10 个 `tileset.json` 解析单测**）/ streaming 136（含 13 个影像 URL 模板单测、**33 个 3D Tiles 遍历单测**）/ renderer 28 + 3 影像集成 + 7 离屏集成 + 8 多瓦片绘制（含 2 个 GPU ID 拾取测试）/ scene 37 / engine 99（含 13 个 TerrainProvider / 射线求交单测、3 个 provider 缓存单测、2 个拾取会话测试）+ 1 doctest / platform 28（含 5 个瓦片磁盘缓存单测）。
 
 真实 GPU 相关的测试用「有设备才跑」的条件跳过（`try_ctx()` 返回 `None` 时打印跳过而不是失败），所以无显卡的 CI 也能绿。集成测试覆盖真实绘制、Reverse-Z 遮挡、读回字节序、引擎端到端出图（断言非背景像素数），以及影像上传前后的画面差异、非 256 对齐宽度、纯色纹理确实参与着色、清除影像后恢复初始帧。
 

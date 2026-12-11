@@ -26,6 +26,7 @@
 //! | [`cache`] | 按字节计容量的 LRU 缓存 |
 //! | [`scheduler`] | 把上面串成一帧内可驱动的状态机 |
 //! | [`lod`] | 四叉树 LOD 选择：按 SSE 递归细化 + 背面剔除，产出本帧可见瓦片 |
+//! | [`tiles3d`] | 3D Tiles 树遍历：包围体 / ADD·REPLACE 细化 / skip LOD / 缓存预算 |
 //!
 //! # 一帧
 //!
@@ -58,6 +59,7 @@ pub mod priority;
 pub mod request;
 pub mod scheduler;
 pub mod tile;
+pub mod tiles3d;
 
 pub use budget::{BudgetSnapshot, ResourceBudget};
 pub use cache::{CacheStats, InsertOutcome, LruCache};
@@ -71,6 +73,15 @@ pub use priority::{RequestPriority, screen_space_error};
 pub use request::{Request, RequestId, RequestQueue, RequestState, RequestStats};
 pub use scheduler::{Completion, Scheduler, SchedulerStats};
 pub use tile::{MAX_LEVEL, TileId, TileRect, TilingScheme, WEB_MERCATOR_MAX_LATITUDE, tile_at};
+pub use tiles3d::{
+    BoundingSphere, BoundingVolume, CESIUM_DEFAULT_BASE_SCREEN_SPACE_ERROR,
+    CESIUM_DEFAULT_CACHE_BYTES, CESIUM_DEFAULT_DYNAMIC_SSE_DENSITY,
+    CESIUM_DEFAULT_DYNAMIC_SSE_FACTOR, CESIUM_DEFAULT_DYNAMIC_SSE_HEIGHT_FALLOFF,
+    CESIUM_DEFAULT_MAXIMUM_CACHE_OVERFLOW_BYTES, CESIUM_DEFAULT_MAXIMUM_SCREEN_SPACE_ERROR,
+    CESIUM_DEFAULT_SKIP_LEVELS, CESIUM_DEFAULT_SKIP_SCREEN_SPACE_ERROR_FACTOR, MAX_TRAVERSAL_NODES,
+    Refine, Tile3D, Tileset3D, TraversalConfig, TraversalSelection, TraversalView,
+    dynamic_sse_adjustment, memory_adjusted_sse, select_tiles_3d,
+};
 
 use earth_core::EarthError;
 use thiserror::Error;
@@ -200,6 +211,19 @@ pub enum StreamingError {
         limit: usize,
     },
 
+    /// 3D Tiles 树 / 包围体 / 遍历参数非法。
+    #[error("3D Tiles 输入非法：{0}")]
+    InvalidTiles3dInput(String),
+
+    /// 3D Tiles 遍历访问的节点数或选中数超过硬上限。
+    #[error("3D Tiles 遍历访问 {visited} 个节点，超过上限 {limit}")]
+    Tiles3dNodeBudgetExceeded {
+        /// 实际访问数。
+        visited: usize,
+        /// 上限。
+        limit: usize,
+    },
+
     /// 影像 URL 模板非法（未知占位符、缺少必要占位符、层级越界等）。
     #[error("影像 URL 模板非法：{0}")]
     InvalidImageryTemplate(String),
@@ -300,6 +324,11 @@ mod tests {
             },
             StreamingError::InvalidLodInput("零向量".into()),
             StreamingError::LodNodeBudgetExceeded {
+                visited: 100_001,
+                limit: 100_000,
+            },
+            StreamingError::InvalidTiles3dInput("空树".into()),
+            StreamingError::Tiles3dNodeBudgetExceeded {
                 visited: 100_001,
                 limit: 100_000,
             },

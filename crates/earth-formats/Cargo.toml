@@ -10,9 +10,11 @@ description = "几何与格式：程序化网格生成、glTF/GLB、b3dm/pnts/i3
 bytemuck.workspace = true
 glam.workspace = true
 thiserror.workspace = true
+serde_json.workspace = true
 
 earth-core.workspace = true
 earth-math.workspace = true
+earth-streaming.workspace = true
 
 [lints]
 workspace = true
