@@ -18,9 +18,11 @@
 //! `Instance::create_surface`，wgpu 的 `Surface` 会**持有**这个 `Arc`，
 //! 从而得到 `'static` 生命周期，全程无需 unsafe。
 
+use earth_math::ellipsoid::Ellipsoid;
 use earth_renderer::{GlobeRenderer, OffscreenTarget, RenderContext};
+use earth_streaming::TileId;
 
-use crate::{Engine, EngineConfig, EngineError, FrameState};
+use crate::{Engine, EngineConfig, EngineError, FrameState, PickResult};
 
 /// 一个已绑定 GPU 设备的渲染会话。
 pub struct RenderSession {
@@ -182,6 +184,68 @@ impl RenderSession {
         self.renderer.render(&self.ctx, &target.view)?;
         let pixels = target.read_back(&self.ctx)?;
         Ok(pixels)
+    }
+
+    /// 拾取屏幕上的整数像素 `(x, y)`，返回 GPU 命中的瓦片与射线经纬度。
+    ///
+    /// # 两条通道
+    ///
+    /// 1. 先 [`Self::prepare`] 保证几何 / 相机 / 相对变换已同步；
+    /// 2. 用 [`frame.camera.pick_projection`](earth_math::camera::Camera::pick_projection)
+    ///    把视锥缩到该像素，跑 1×1 的 `R32Uint` ID pass（Cesium `Scene.pick`）；
+    /// 3. 用 [`frame.camera.pick_ellipsoid`](earth_math::camera::Camera::pick_ellipsoid)
+    ///    做解析椭球求交（Cesium `Globe.pick` / `Camera.pickEllipsoid`）。
+    ///
+    /// `x`/`y` 是整数像素索引，原点在左上角；内部自动加 0.5 取像素中心，
+    /// 与 `pick_ray` / `pick_projection` 的连续窗口坐标口径对齐。
+    /// 越界或 GPU 未命中返回 `Ok(None)`，不视为错误。
+    pub fn pick(
+        &mut self,
+        engine: &Engine,
+        frame: &FrameState,
+        x: u32,
+        y: u32,
+    ) -> Result<Option<PickResult>, EngineError> {
+        let (w, h) = frame.viewport;
+        if x >= w || y >= h {
+            return Ok(None);
+        }
+        self.prepare(engine, frame)?;
+
+        // ID 与 renderer 里已上传的几何段一一对应；分块 LOD 下就是可见瓦片集。
+        let n = self.renderer.tile_count();
+        if n == 0 {
+            return Ok(None);
+        }
+        let ids: Vec<u32> = (1..=n as u32).collect();
+        let tiles: Vec<TileId> =
+            if engine.config().tile_lod.enabled && n == frame.visible_tiles.len() {
+                frame.visible_tiles.clone()
+            } else {
+                Vec::new()
+            };
+
+        let fx = f64::from(x) + 0.5;
+        let fy = f64::from(y) + 0.5;
+        let Some(projection) = frame.camera.pick_projection(fx, fy) else {
+            return Ok(None);
+        };
+        let id = self
+            .renderer
+            .pick_at(&self.ctx, projection.to_cols_array_2d(), &ids)?;
+        if id == 0 {
+            return Ok(None);
+        }
+
+        let e = Ellipsoid::WGS84;
+        let position = frame.camera.pick_ellipsoid(&e, fx, fy);
+        let cartographic = position.and_then(|p| e.from_cartesian(p));
+        Ok(Some(PickResult {
+            pick_id: id,
+            tile: tiles.get((id - 1) as usize).copied(),
+            position,
+            cartographic,
+        }))
     }
 
     /// 视口尺寸变化（窗口 resize 时调用）。
@@ -373,6 +437,47 @@ mod tests {
         assert_eq!(f2.stats.tiles_generated, 0);
         session.render_offscreen(&engine, &f2).unwrap();
         assert_eq!(session.tile_count(), count, "可见集不变不应重建几何");
+    }
+
+    #[test]
+    fn 拾取合并瓦片id与椭球经纬度且不破坏主画面() {
+        let Some(mut session) = try_session() else {
+            println!("跳过：无可用 GPU");
+            return;
+        };
+        let mut engine = Engine::with_defaults().unwrap();
+        session.upload(&engine).unwrap();
+        let frame = engine.update(320, 240).unwrap();
+
+        let hit = session
+            .pick(&engine, &frame, 160, 120)
+            .unwrap()
+            .expect("画面中心应命中地球");
+        assert!(hit.pick_id >= 1);
+        assert!(hit.tile.is_some(), "分块 LOD 下应能定位到瓦片");
+        let c = hit.cartographic.expect("中心射线应命中椭球");
+        assert!(c.longitude.to_degrees().abs() <= 180.0);
+        assert!(c.latitude.to_degrees().abs() <= 90.0);
+        assert!(c.height.abs() < 1.0, "解析椭球拾取高度应为 0");
+        assert!(hit.summary().contains("瓦片"));
+
+        // 背景与越界都不算错误，返回 None。
+        assert!(session.pick(&engine, &frame, 2, 2).unwrap().is_none());
+        assert!(session.pick(&engine, &frame, 320, 120).unwrap().is_none());
+
+        // 拾取后主画面仍正常（独立相机 uniform 生效）。
+        let pixels = session.render_offscreen(&engine, &frame).unwrap();
+        let mut non_bg = 0usize;
+        for px in pixels.as_chunks::<4>().0 {
+            let dist = ((f64::from(px[0]) - 69.0).powi(2)
+                + (f64::from(px[1]) - 48.0).powi(2)
+                + (f64::from(px[2]) - 39.0).powi(2))
+            .sqrt();
+            if dist > 6.0 {
+                non_bg += 1;
+            }
+        }
+        assert!(non_bg > 1000, "拾取后主画面异常，实际 {non_bg}");
     }
 
     #[test]

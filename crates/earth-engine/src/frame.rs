@@ -11,9 +11,11 @@
 
 use earth_formats::atlas::AtlasRegion;
 use earth_math::camera::Camera;
+use earth_math::ellipsoid::Cartographic;
 use earth_math::relative::RelativeTransform;
 use earth_renderer::CommandGraph;
 use earth_streaming::TileId;
+use glam::DVec3;
 
 /// 一帧的统计。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -87,6 +89,59 @@ pub struct FrameState {
     pub dirty_atlas_regions: Vec<AtlasRegion>,
     /// 统计。
     pub stats: FrameStats,
+}
+
+/// 一次拾取的结果，合并 Cesium 的两条通道。
+///
+/// - GPU ID pass（`Scene.pick` 口径）回答「点中了哪段几何 / 哪个瓦片」；
+/// - 屏幕射线 × WGS84 椭球（`Globe.pick` / `Camera.pickEllipsoid` 口径）
+///   回答「点中的经纬度与 ECEF 坐标」。
+///
+/// 后者用解析椭球求交，**不含地形高程**：即使 GPU 命中的是有起伏的
+/// 地形瓦片，`height` 仍是 0。这与 Cesium 的 `Camera.pickEllipsoid`
+/// 语义一致；真实地形拾取需要射线与高程网格求交，属后续工作。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PickResult {
+    /// GPU 返回的拾取 ID（从 1 开始）。恒非 0：0 表示未命中，用 `None` 表达。
+    pub pick_id: u32,
+    /// 命中的瓦片；单网格 / 未启用分块 LOD 时为 `None`。
+    pub tile: Option<TileId>,
+    /// 射线与椭球面的交点（ECEF，米）。
+    pub position: Option<DVec3>,
+    /// 交点对应的经纬度与高度（弧度 / 米）。
+    pub cartographic: Option<Cartographic>,
+}
+
+impl PickResult {
+    /// 经度（度）。
+    pub fn longitude_degrees(&self) -> Option<f64> {
+        self.cartographic.map(|c| c.longitude.to_degrees())
+    }
+
+    /// 纬度（度）。
+    pub fn latitude_degrees(&self) -> Option<f64> {
+        self.cartographic.map(|c| c.latitude.to_degrees())
+    }
+
+    /// 可读摘要，用于自检与调试输出。
+    pub fn summary(&self) -> String {
+        let lon = self
+            .longitude_degrees()
+            .map(|v| format!("{v:.4}°"))
+            .unwrap_or_else(|| "—".into());
+        let lat = self
+            .latitude_degrees()
+            .map(|v| format!("{v:.4}°"))
+            .unwrap_or_else(|| "—".into());
+        let tile = self
+            .tile
+            .map(|t| format!("{:?}", t))
+            .unwrap_or_else(|| "整球网格".into());
+        format!(
+            "ID {} | 瓦片 {} | 经度 {} / 纬度 {}",
+            self.pick_id, tile, lon, lat
+        )
+    }
 }
 
 impl FrameState {

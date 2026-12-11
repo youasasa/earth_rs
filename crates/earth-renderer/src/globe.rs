@@ -102,6 +102,213 @@ struct GpuMesh {
     index_count: u32,
 }
 
+/// 拾取目标格式：`u32` 直接写物体 ID，不做 RGBA8 编解码。
+pub const PICK_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Uint;
+
+/// 拾取 ID uniform 的字节数，必须与 `pick.wgsl` 的 `PickId` 一致。
+const PICK_ID_BYTES: u64 = 16;
+
+/// Cesium 式 1×1 拾取 pass 的全部资源。
+///
+/// 与颜色 pass 完全隔离：独立的相机 uniform（拾取视锥投影）、独立的
+/// 1×1 颜色/深度附件，因此拾取不会污染主画面的 uniform 或深度缓冲。
+struct PickPass {
+    pipeline: wgpu::RenderPipeline,
+    camera_uniform: wgpu::Buffer,
+    camera_bind_group: wgpu::BindGroup,
+    id_bgl: wgpu::BindGroupLayout,
+    ids: wgpu::Buffer,
+    id_bind_group: wgpu::BindGroup,
+    id_capacity: usize,
+    /// 动态偏移步长，等于 `min_uniform_buffer_offset_alignment`（通常 256）。
+    stride: u32,
+    color_texture: wgpu::Texture,
+    color_view: wgpu::TextureView,
+    // 必须持有纹理本身，否则 view 会悬空；字段本身不需要被读取。
+    #[allow(dead_code, reason = "仅用于保持 1×1 深度纹理的存活")]
+    depth_texture: wgpu::Texture,
+    depth_view: wgpu::TextureView,
+}
+
+impl PickPass {
+    fn new(
+        ctx: &RenderContext,
+        camera_bgl: &wgpu::BindGroupLayout,
+        object_bgl: &wgpu::BindGroupLayout,
+    ) -> Result<Self, RenderError> {
+        let device = ctx.device();
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("pick shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/pick.wgsl").into()),
+        });
+
+        let id_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("pick id bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: std::num::NonZeroU64::new(PICK_ID_BYTES),
+                },
+                count: None,
+            }],
+        });
+
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("pick pipeline layout"),
+            bind_group_layouts: &[Some(camera_bgl), Some(object_bgl), Some(&id_bgl)],
+            immediate_size: 0,
+        });
+
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("pick pipeline"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                // 只用 position，但 stride 仍是完整 Vertex 的 32 字节：
+                // pick pass 与颜色 pass 画的是同一批顶点缓冲。
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: earth_formats::Vertex::STRIDE,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &[wgpu::VertexAttribute {
+                        offset: 0,
+                        shader_location: 0,
+                        format: wgpu::VertexFormat::Float32x3,
+                    }],
+                })],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: PICK_FORMAT,
+                    // 整数格式不允许混合。
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Greater),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let camera_uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("pick camera uniform"),
+            size: std::mem::size_of::<CameraUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let camera_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pick camera bind group"),
+            layout: camera_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: camera_uniform.as_entire_binding(),
+            }],
+        });
+
+        let stride = device.limits().min_uniform_buffer_offset_alignment;
+        let (ids, id_bind_group, id_capacity) = make_id_buffer(ctx, &id_bgl, 64, stride);
+
+        let color_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("pick color"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: PICK_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+            texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2),
+        });
+        let color_view = color_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let depth_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("pick depth"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+            texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2),
+        });
+        let depth_view = depth_texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+        Ok(Self {
+            pipeline,
+            camera_uniform,
+            camera_bind_group,
+            id_bgl,
+            ids,
+            id_bind_group,
+            id_capacity,
+            stride,
+            color_texture,
+            color_view,
+            depth_texture,
+            depth_view,
+        })
+    }
+}
+
+/// 分配一段「每 slot 一个 ID」的动态偏移 uniform 缓冲。
+fn make_id_buffer(
+    ctx: &RenderContext,
+    bgl: &wgpu::BindGroupLayout,
+    capacity: usize,
+    stride: u32,
+) -> (wgpu::Buffer, wgpu::BindGroup, usize) {
+    let size = u64::from(stride) * capacity as u64;
+    let buffer = ctx.device().create_buffer(&wgpu::BufferDescriptor {
+        label: Some("pick ids"),
+        size,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let bind_group = ctx.device().create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("pick id bind group"),
+        layout: bgl,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer: &buffer,
+                offset: 0,
+                // 绑定范围只取一个 PickId（16 字节）；实际读哪一段由
+                // set_bind_group 的 dynamic offset 决定。
+                size: std::num::NonZeroU64::new(PICK_ID_BYTES),
+            }),
+        }],
+    });
+    (buffer, bind_group, capacity)
+}
+
 /// 地球表面渲染器。
 ///
 /// 持有管线与屏幕尺寸相关的资源。屏幕尺寸变化时需要重建深度纹理，
@@ -130,6 +337,8 @@ pub struct GlobeRenderer {
     imagery_texture: wgpu::Texture,
     imagery_bind_group: wgpu::BindGroup,
     imagery_size: (u32, u32),
+    /// 1×1 GPU ID 拾取 pass，与颜色 pass 资源隔离。
+    pick: PickPass,
 }
 
 impl GlobeRenderer {
@@ -342,6 +551,8 @@ impl GlobeRenderer {
             }],
         });
 
+        let pick = PickPass::new(ctx, &camera_bgl, &object_bgl)?;
+
         let mut renderer = Self {
             pipeline,
             camera_uniform,
@@ -357,6 +568,7 @@ impl GlobeRenderer {
             imagery_texture,
             imagery_bind_group,
             imagery_size: (1, 1),
+            pick,
         };
         renderer.resize(ctx, width, height);
         Ok(renderer)
@@ -705,6 +917,172 @@ impl GlobeRenderer {
 
         ctx.queue().submit(Some(encoder.finish()));
         Ok(())
+    }
+
+    /// 执行一次 GPU ID 拾取 pass，把每个瓦片的 ID 写进 1×1 的 `R32Uint` 目标。
+    ///
+    /// # 为什么用 dynamic offset 而不是逐次 `write_buffer`
+    ///
+    /// `queue.write_buffer` 在**提交点**执行，而 render pass 里的多次
+    /// `draw_indexed` 属于同一次提交。若在 pass 里每画一个瓦片就改同一个
+    /// uniform，所有绘制都会读到最后一次写的值——典型且不报错的静默 bug。
+    /// 正确做法是每段几何占一个 256 字节对齐的 slot，用
+    /// `set_bind_group(2, ..., &[offset])` 在录制时切换绑定范围。
+    ///
+    /// `ids` 必须与 [`Self::tile_count`] 等长，与 [`Self::upload_tiles`]
+    /// 的顺序一一对应；`0` 保留给「不可拾取 / 未命中」。
+    pub fn render_pick(
+        &mut self,
+        ctx: &RenderContext,
+        projection: [[f32; 4]; 4],
+        ids: &[u32],
+    ) -> Result<(), RenderError> {
+        if self.tiles.is_empty() {
+            return Err(RenderError::InvalidHandle("尚未上传网格，无法拾取".into()));
+        }
+        if ids.len() != self.tiles.len() {
+            return Err(RenderError::Upload(format!(
+                "拾取 ID 数 {} 与几何段数 {} 不一致",
+                ids.len(),
+                self.tiles.len()
+            )));
+        }
+
+        let pick = &mut self.pick;
+        let tiles = &self.tiles;
+        let object_bg = &self.object_bind_group;
+
+        // 拾取相机用独立的 uniform，不覆盖主画面的投影矩阵。
+        let cam = CameraUniform::new(projection);
+        ctx.queue()
+            .write_buffer(&pick.camera_uniform, 0, bytemuck::bytes_of(&cam));
+
+        if ids.len() > pick.id_capacity {
+            let cap = (ids.len() * 2).max(pick.id_capacity * 2);
+            let (buf, bg, capacity) = make_id_buffer(ctx, &pick.id_bgl, cap, pick.stride);
+            pick.ids = buf;
+            pick.id_bind_group = bg;
+            pick.id_capacity = capacity;
+        }
+
+        let stride = pick.stride as usize;
+        let mut data = vec![0u8; stride * ids.len()];
+        for (i, &id) in ids.iter().enumerate() {
+            data[i * stride..i * stride + 4].copy_from_slice(&id.to_le_bytes());
+        }
+        ctx.queue().write_buffer(&pick.ids, 0, &data);
+
+        let mut encoder = ctx
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("pick encoder"),
+            });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("pick pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &pick.color_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        // R32Uint 清成 0；wgpu 按格式的 sample_type 把
+                        // Color 的 f64 分量转成 u32（见 wgpu-hal conv）。
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 0.0,
+                            g: 0.0,
+                            b: 0.0,
+                            a: 0.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &pick.depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        // 与主 pass 相同的 Reverse-Z 清屏值。
+                        load: wgpu::LoadOp::Clear(0.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+
+            pass.set_pipeline(&pick.pipeline);
+            pass.set_bind_group(0, &pick.camera_bind_group, &[]);
+            pass.set_bind_group(1, object_bg, &[]);
+            for (i, mesh) in tiles.iter().enumerate() {
+                let offset = (i as u32).saturating_mul(pick.stride);
+                pass.set_bind_group(2, &pick.id_bind_group, &[offset]);
+                pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+                pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+            }
+        }
+        ctx.queue().submit(Some(encoder.finish()));
+        Ok(())
+    }
+
+    /// 读回 1×1 拾取目标的 ID。`0` 表示该像素没有命中任何几何。
+    pub fn read_pick(&self, ctx: &RenderContext) -> Result<u32, RenderError> {
+        let buffer = ctx.device().create_buffer(&wgpu::BufferDescriptor {
+            label: Some("pick readback"),
+            size: 256,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = ctx
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("pick readback encoder"),
+            });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.pick.color_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    // 单行拷贝也填 256 对齐值，避免不同后端的宽松校验差异。
+                    bytes_per_row: Some(256),
+                    rows_per_image: Some(1),
+                },
+            },
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        ctx.queue().submit(Some(encoder.finish()));
+
+        let slice = buffer.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        ctx.wait_idle();
+        let data = slice
+            .get_mapped_range()
+            .map_err(|e| RenderError::Upload(format!("拾取读回失败：{e}")))?;
+        let id = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+        drop(data);
+        buffer.unmap();
+        Ok(id)
+    }
+
+    /// 渲染拾取视锥并读回 ID，一次调用完成 Cesium `Scene.pick` 的 GPU 部分。
+    pub fn pick_at(
+        &mut self,
+        ctx: &RenderContext,
+        projection: [[f32; 4]; 4],
+        ids: &[u32],
+    ) -> Result<u32, RenderError> {
+        self.render_pick(ctx, projection, ids)?;
+        self.read_pick(ctx)
     }
 
     /// 当前是否可绘制。

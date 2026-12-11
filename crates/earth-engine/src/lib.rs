@@ -77,7 +77,7 @@ pub mod tiles;
 
 pub use config::{EngineConfig, TileLodConfig};
 pub use engine::Engine;
-pub use frame::{FrameState, FrameStats};
+pub use frame::{FrameState, FrameStats, PickResult};
 pub use online_tiles::{
     MAX_MOSAIC_TILES, Mosaic, MosaicTile, TileDataSource, extent_from_rect,
     reproject_to_geographic, tile_fetch_plan,

@@ -31,7 +31,7 @@ use earth_core::conventions::ellipsoid as wgs84;
 
 use crate::MathError;
 use crate::bounds::BoundingSphere;
-use crate::ellipsoid::Cartographic;
+use crate::ellipsoid::{Cartographic, Ellipsoid};
 
 /// 投影方式。
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -436,6 +436,97 @@ impl Camera {
         }
     }
 
+    /// 生成「拾取视锥」投影矩阵：让像素 `(x, y)` 成为 1×1 视口的唯一像素。
+    ///
+    /// # 为什么需要它
+    ///
+    /// CesiumJS 的 `Scene.pick` 不做全屏 ID pass，而是把视锥缩到鼠标附近
+    /// 的一个像素、渲染到 1×1 的 framebuffer（`Picking.js` 的
+    /// `createPickPerspective` / `getPickPerspective`）。这样顶点着色器仍
+    /// 处理全部几何，但光栅化只发生在一个像素上，读回也只有 4 字节。
+    ///
+    /// CPU 侧等价做法：在 **clip 空间**左乘 `S · T`：
+    ///
+    /// ```text
+    /// ndc_x = 2x/w - 1               目标点的 NDC（与 pick_ray 同口径）
+    /// ndc_y = 1 - 2y/h
+    /// T: clip.xy -= (ndc_x, ndc_y) · clip.w   平移（乘 w，因为是齐次坐标）
+    /// S: clip.xy *= (w, h)                  一个像素宽 2/w → 放大到 2
+    /// P_pick = S · T · P
+    /// ```
+    ///
+    /// 第 4 行保持 `(0,0,0,1)`，所以 `clip.w` 与深度完全不变，
+    /// Reverse-Z 的 `0..1` 深度范围与 `Greater` 比较原样可用。
+    /// 缩放因子是 `(w, h)` 而不是 `(w/2, h/2)`：原 NDC 里一个像素宽
+    /// `2/w`，要放大到覆盖 `[-1,1]` 的 2 个单位，倍率正是 `w`。
+    ///
+    /// `x`/`y` 与 [`Self::pick_ray`] **完全一致**：连续的窗口坐标，原点
+    /// 在左上角，`(w/2, h/2)` 才是画面中心。若手上是整数像素索引
+    /// `(px, py)`，调用方应传 `(px+0.5, py+0.5)` 取该像素中心；
+    /// 不留这个半像素差，GPU ID 与射线拾取会错开一格。
+    pub fn pick_projection(&self, x: f64, y: f64) -> Option<Mat4> {
+        let p = self.projection_matrix().ok()?;
+        let w = self.viewport_width as f64;
+        let h = self.viewport_height as f64;
+        if !(w > 0.0 && h > 0.0) {
+            return None;
+        }
+        let ndc_x = 2.0 * x / w - 1.0;
+        let ndc_y = 1.0 - 2.0 * y / h;
+        if !ndc_x.is_finite() || !ndc_y.is_finite() {
+            return None;
+        }
+        // 列主序：S 是 diag(w, h, 1, 1)，T 的第 4 列是 (-ndc_x, -ndc_y, 0, 1)。
+        // S·T 的第 4 列因此是 (-w·ndc_x, -h·ndc_y, 0, 1)。
+        let st = Mat4::from_cols_array(&[
+            w as f32,
+            0.0,
+            0.0,
+            0.0, // 第 1 列
+            0.0,
+            h as f32,
+            0.0,
+            0.0, // 第 2 列
+            0.0,
+            0.0,
+            1.0,
+            0.0, // 第 3 列
+            -(w * ndc_x) as f32,
+            -(h * ndc_y) as f32,
+            0.0,
+            1.0, // 第 4 列
+        ]);
+        Some(st * p)
+    }
+
+    /// 屏幕像素射线与椭球面的交点（ECEF，米）。
+    ///
+    /// 对标 Cesium `Camera.pickEllipsoid(windowPosition, ellipsoid)` 与
+    /// `Globe.pick` 的椭球退化情形：这里**不做地形高程求交**，
+    /// 只给出 WGS84 椭球面上的点，因此 `height` 恒为 0。
+    /// GPU ID pass 回答「点中了哪个瓦片」，这个回答「点中的经纬度」，
+    /// 两者正好形成 Cesium 的两条拾取通道。
+    pub fn pick_ellipsoid(&self, ellipsoid: &Ellipsoid, x: f64, y: f64) -> Option<DVec3> {
+        let (origin, direction) = self.pick_ray(x, y)?;
+        let t = ellipsoid.ray_intersection(origin, direction)?;
+        let p = origin + direction * t;
+        if !p.is_finite() {
+            return None;
+        }
+        Some(p)
+    }
+
+    /// 屏幕像素射线与椭球面的交点（经纬度 + 高度）。
+    pub fn pick_ellipsoid_cartographic(
+        &self,
+        ellipsoid: &Ellipsoid,
+        x: f64,
+        y: f64,
+    ) -> Option<Cartographic> {
+        let p = self.pick_ellipsoid(ellipsoid, x, y)?;
+        ellipsoid.from_cartesian(p)
+    }
+
     /// 相机当前位置对应的地理坐标（若在地心附近则 `None`）。
     pub fn position_cartographic(
         &self,
@@ -713,5 +804,95 @@ mod tests {
             0.0,
             0.0
         )));
+    }
+
+    /// 把一个眼空间点用给定投影矩阵投到 NDC。
+    fn project_ndc(p: Mat4, eye: DVec3) -> (f64, f64, f64, f32) {
+        let clip = p * glam::Vec4::new(eye.x as f32, eye.y as f32, eye.z as f32, 1.0);
+        (
+            f64::from(clip.x / clip.w),
+            f64::from(clip.y / clip.w),
+            f64::from(clip.z / clip.w),
+            clip.w,
+        )
+    }
+
+    #[test]
+    fn 拾取视锥只覆盖目标像素() {
+        let cam = test_camera();
+        let w = f64::from(cam.viewport_width);
+        let h = f64::from(cam.viewport_height);
+        let p = cam.projection_matrix().unwrap();
+        let eye = DVec3::new(1.0e5, 2.0e5, -2.0e7);
+        let (nx, ny, nz, cw) = project_ndc(p, eye);
+        assert!(nx.abs() < 1.0 && ny.abs() < 1.0, "测试点应在视锥内");
+
+        // 由原 NDC 反算连续窗口坐标，再取所在整数像素（原点左上角）
+        let fx = (nx + 1.0) * 0.5 * w;
+        let fy = (1.0 - ny) * 0.5 * h;
+        let x = fx.floor();
+        let y = fy.floor();
+        let cx = x + 0.5;
+        let cy = y + 0.5;
+        let pp = cam.pick_projection(cx, cy).unwrap();
+        let (px, py, pz, pw) = project_ndc(pp, eye);
+        assert!(px.abs() <= 1.0 + 1e-4, "目标像素内 NDC.x 越界：{px}");
+        assert!(py.abs() <= 1.0 + 1e-4, "目标像素内 NDC.y 越界：{py}");
+        // clip.w 与深度不变：Reverse-Z 口径保持
+        assert!((pw - cw).abs() / cw.abs() < 1e-5);
+        assert!((pz - nz).abs() < 1e-5, "pick 不应改变深度");
+
+        // 目标像素中心的射线在 pick 视锥下应落在 1×1 正中心
+        let (_o, d) = cam.pick_ray(cx, cy).unwrap();
+        let de = cam.camera_to_ecef.transpose() * d;
+        let center_eye = de / -de.z; // 归一化到眼空间 z = -1
+        let (qx, qy, _, _) = project_ndc(pp, center_eye);
+        assert!(
+            qx.abs() < 2e-3 && qy.abs() < 2e-3,
+            "像素中心应在拾取视锥正中，实际 ({qx}, {qy})"
+        );
+
+        // 相邻像素必须落在缩小后的视锥之外
+        let (rx, _, _, _) = project_ndc(cam.pick_projection(cx + 1.0, cy).unwrap(), eye);
+        let (_, dy, _, _) = project_ndc(cam.pick_projection(cx, cy + 1.0).unwrap(), eye);
+        // 相邻像素中心相对目标中心相差 2 个 NDC 单位；再叠加测试点与
+        // 像素中心最多 1 个单位的偏差，范围理论上是 [1, 3]，只需 > 1。
+        assert!(rx.abs() > 1.0 + 1e-4, "右邻像素应被排除，实际 {rx}");
+        assert!(dy.abs() > 1.0 + 1e-4, "下邻像素应被排除，实际 {dy}");
+    }
+
+    #[test]
+    fn 拾取视锥在零视口与非有限坐标下返回none() {
+        let mut cam = test_camera();
+        assert!(cam.pick_projection(400.0, 300.0).is_some());
+        assert!(cam.pick_projection(f64::NAN, 300.0).is_none());
+        cam.viewport_width = 0;
+        assert!(cam.pick_projection(400.0, 300.0).is_none());
+    }
+
+    #[test]
+    fn 屏幕中心椭球拾取回到地表且高度为零() {
+        let e = crate::ellipsoid::Ellipsoid::WGS84;
+        let cam = test_camera();
+        let (w, h) = (
+            f64::from(cam.viewport_width),
+            f64::from(cam.viewport_height),
+        );
+        let hit = cam.pick_ellipsoid(&e, w * 0.5, h * 0.5).unwrap();
+        assert!((hit.x - e.semi_major).abs() < 1.0, "应命中近侧赤道点");
+        assert!(hit.y.abs() < 1.0 && hit.z.abs() < 1.0);
+        let c = cam
+            .pick_ellipsoid_cartographic(&e, w * 0.5, h * 0.5)
+            .unwrap();
+        assert!(c.longitude.abs() < 1e-6);
+        assert!(c.latitude.abs() < 1e-6);
+        assert!(c.height.abs() < 1.0, "椭球拾取高度应为 0");
+    }
+
+    #[test]
+    fn 远离地球的射线拾取返回none() {
+        let e = crate::ellipsoid::Ellipsoid::WGS84;
+        let cam = test_camera();
+        assert!(cam.pick_ellipsoid(&e, -1.0e5, -1.0e5).is_none());
     }
 }

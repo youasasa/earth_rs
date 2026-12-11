@@ -4,7 +4,7 @@
 
 对标基线：**CesiumJS 1.146**（commit `b8d3a36`）。
 
-> **项目状态：端到端链路已打通，贴上真实卫星影像，实现分块 LOD 四叉树渲染、按瓦片影像图集、按瓦片的在线影像加载与脏 slot 增量上传，以及可选的地形高程位移。** 9 个 crate 全部落地，能离屏渲染出带真实地表纹理的地球，并能打开原生交互窗口（左键拖拽旋转地球、右键调倾角、滚轮缩放、Esc 退出）。**424 个测试通过**，clippy 零警告，fmt 干净，`wasm32-unknown-unknown` 全 workspace 编译通过。
+> **项目状态：端到端链路已打通，贴上真实卫星影像，实现分块 LOD 四叉树渲染、按瓦片影像图集、按瓦片的在线影像加载与脏 slot 增量上传、可选的地形高程位移，以及 Cesium 式 GPU ID 拾取 + 椭球射线拾取。** 9 个 crate 全部落地，能离屏渲染出带真实地表纹理的地球，并能打开原生交互窗口（左键拖拽旋转地球、右键调倾角、滚轮缩放、Esc 退出）。**431 个测试通过**，clippy 零警告，fmt 干净，`wasm32-unknown-unknown` 全 workspace 编译通过。
 >
 > 影像有两条来源：① `tools/fetch_imagery.py` 从 Esri World Imagery `export` 一次请求取整幅等距圆柱影像；② `EARTH_ONLINE=1` 走 `tools/fetch_tiles.py` 按瓦片下载 ArcGIS `MapServer/tile` 的 Web Mercator 瓦片，经重投影写入图集。没有数据文件时自动回退到程序化离线底图，CI 与无网环境不受影响。
 >
@@ -12,7 +12,7 @@
 >
 > 可选地形位移由全局量化高程图驱动，对标 Cesium `HeightmapTerrainData` 的 `heightScale` / `heightOffset` 语义，默认关闭。
 >
-> 尚未实现：完整的逐瓦片 `TerrainProvider` 与真实地形数据、3D Tiles 树遍历、GPU 拾取、Web/Android 运行后端。地球本体仍是程序化经纬网格；在线瓦片的网络请求由平台层 Python 脚本承担（Rust 侧保持纯 CPU、零网络依赖），Web 目标下需换成浏览器 fetch。
+> 尚未实现：完整的逐瓦片 `TerrainProvider` 与真实地形数据（拾取目前用解析椭球求交，不含地形高程）、3D Tiles 树遍历、Web/Android 运行后端。地球本体仍是程序化经纬网格；在线瓦片的网络请求由平台层 Python 脚本承担（Rust 侧保持纯 CPU、零网络依赖），Web 目标下需换成浏览器 fetch。
 
 ---
 
@@ -21,12 +21,13 @@
 需要 Rust 1.90+。
 
 ```bash
-cargo test --workspace                        # 424 个测试
+cargo test --workspace                        # 431 个测试
 cargo run -p earth-viewer                     # 自检（无 GPU 也能跑）
 cargo run -p earth-viewer -- render 800 600   # 离屏渲染 → earth_render.ppm
 cargo run -p earth-viewer -- render 800 600 0 40   # 指定视线中心经纬度（度）
 cargo run -p earth-viewer -- window           # 打开原生交互窗口
 cargo run -p earth-viewer -- bench 60 800 600 # 同机 A/B 性能基准
+cargo run -p earth-viewer -- pick 640 360     # 拾取像素 → 瓦片 ID + 经纬度
 EARTH_NO_LOD=1 cargo run -p earth-viewer -- render 800 600  # 单网格基线出图
 EARTH_NO_ATLAS=1 cargo run -p earth-viewer -- render 800 600  # 共享整幅贴图出图
 EARTH_ONLINE=1 cargo run -p earth-viewer -- render 1200 800  # 在线瓦片影像出图
@@ -177,11 +178,11 @@ GeoExtent（Geographic 瓦片 bbox）
 | `earth-math` | WGS84、坐标变换、相机、包围体、相机相对渲染 | ✅ 完成 |
 | `earth-formats` | 顶点/网格契约、程序化椭球网格、影像数据、影像图集、地形高程数据层 | ✅ 部分（GLB / b3dm 待做） |
 | `earth-streaming` | 瓦片坐标、SSE 优先级、预算、取消、LRU 缓存、调度器、影像 URL 模板 | ✅ 完成 |
-| `earth-renderer` | wgpu 设备协商、管线、命令图、纹理采样与局部上传、真实绘制与读回 | ✅ 完成（拾取待做） |
+| `earth-renderer` | wgpu 设备协商、管线、命令图、纹理采样与局部上传、真实绘制、1×1 ID 拾取与读回 | ✅ 完成 |
 | `earth-scene` | 场景树、Visitor、视锥剔除、LOD、命令录制 | ✅ 完成 |
-| `earth-engine` | 引擎装配、轨道相机、帧状态、影像配置、在线瓦片重投影、地形开关、GPU 会话 | ✅ 完成 |
+| `earth-engine` | 引擎装配、轨道相机、帧状态、影像配置、在线瓦片重投影、地形开关、GPU 会话与拾取 | ✅ 完成 |
 | `earth-platform` | winit 窗口、Surface 配置、任务执行器、瓦片磁盘缓存 | ✅ 原生桌面 / ⬜ Web·Android |
-| `apps/earth-viewer` | 自检 / 离屏出图 / 交互窗口 / 在线影像探测与预取 / 性能基准 | ✅ 完成 |
+| `apps/earth-viewer` | 自检 / 离屏出图 / 交互窗口 / 在线影像探测与预取 / 性能基准 / 像素拾取 | ✅ 完成 |
 
 ---
 
@@ -330,6 +331,54 @@ p  = p0 + n · h
 
 ---
 
+## GPU 拾取与射线拾取
+
+`cargo run -p earth-viewer -- pick [X] [Y] [W] [H]` 把 Cesium 的两条拾取通道合成一次调用：
+
+```text
+Scene.pick 口径  → 1×1 R32Uint ID pass → 命中的几何段 / 瓦片
+Globe.pick 口径  → 屏幕射线 × WGS84 椭球 → 经纬度与 ECEF 坐标
+```
+
+**缩小视锥，而不是全屏 ID pass。** 对标 Cesium `Picking.js` 的 `createPickPerspective`：`Camera::pick_projection` 在 **clip 空间**左乘 `S·T`，把鼠标那一个像素放大成整个 `[-1,1]` NDC 范围，渲染到 1×1 framebuffer：
+
+```text
+ndc = (2x/w − 1, 1 − 2y/h)              与 pick_ray 完全同口径
+T:   clip.xy -= ndc · clip.w            齐次坐标下平移
+S:   clip.xy *= (w, h)                  一个像素宽 2/w → 放大到 2
+P_pick = S · T · P
+```
+
+第 4 行保持 `(0,0,0,1)`，`clip.w` 与 Reverse-Z 的 `0..1` 深度、`Greater` 比较原样可用。顶点着色器仍处理全部瓦片，省掉的是光栅化面积与读回量（恒定 4 字节），这一点与 Cesium 的 pick pass 一致。`x`/`y` 是连续窗口坐标，整数像素索引由 `RenderSession::pick` 内部加 0.5 取中心——不留这个半像素差，GPU ID 与射线会错开一格。
+
+`shaders/pick.wgsl` 的顶点变换链与 `earth.wgsl` **逐字一致**，片元只输出 `u32` 到 `R32Uint`（不做 RGBA8 编解码，也不受 sRGB 转换影响）。每个瓦片一个 256 字节对齐的 ID slot，用 `set_bind_group(2, ..., &[offset])` 的 **dynamic offset** 切换：在 pass 里逐 draw 调 `queue.write_buffer` 改同一个 uniform 是典型静默 bug——写操作在提交点执行，所有 `draw_indexed` 都会读到最后一个值。拾取用独立的相机 uniform 与 1×1 颜色/深度附件，不污染主画面的投影矩阵与深度缓冲。
+
+`RenderSession::pick` 返回 `PickResult { pick_id, tile, position, cartographic }`，GPU 未命中或越界返回 `None`。默认视角 1280×720 的实测交叉验证：
+
+| 像素 | GPU ID / 瓦片 | 射线经纬度 | 瓦片 bbox |
+|---|---|---|---|
+| `(640, 360)` | 14 / `L2 x6 y2` | 116.4883°E, 16.0384°N | lon [90,135], lat [0,45] |
+| `(640, 260)` | 14 / `L2 x6 y2` | 116.5081°E, 35.7112°N | lon [90,135], lat [0,45] |
+| `(640, 460)` | 13 / `L2 x6 y1` | 116.4862°E, −3.6725°N | lon [90,135], lat [−45,0] |
+| `(10, 10)` | 未命中 | — | 画面外 |
+
+经度纬度都落在 GPU ID 对应瓦片的 bbox 内；`EARTH_NO_LOD=1` 退化为 `ID 1 / 整球网格`，`EARTH_TERRAIN=1`、`EARTH_ONLINE=1` 结果一致。GPU 集成测试把「不同像素命中不同 ID」和「ID 对应瓦片包含射线经纬度」都钉成断言。
+
+与 CesiumJS 1.146 的对照：
+
+| 项目 | CesiumJS 1.146 | earth_rs |
+|---|---|---|
+| 拾取目标 | `Picking.js` 的 1×1 `pickFramebuffer` | 1×1 `R32Uint` + 1×1 `Depth32Float` |
+| 视锥 | `createPickPerspective` 缩到鼠标像素 | `Camera::pick_projection` 的 clip 空间 `S·T` |
+| ID 编码 | `PickId` → RGBA 颜色写进颜色缓冲 | `u32` 直接写 `R32Uint` |
+| 读回 | `readPixels` 同步 | `copy_texture_to_buffer` + `map_async`，恒定 4 字节 |
+| 坐标求交 | `Camera.pickEllipsoid`；`Globe.pick` 在开地形时与地形网格求交 | `Camera::pick_ellipsoid` 解析椭球求交，`height` 恒为 0 |
+| 额外开销 | 一次 pick pass + 同步读回 | 同口径；本机实测 `12～14 ms`（含等 GPU 队列清空，非纯绘制耗时） |
+
+**差异要说清**：Cesium 的 `Globe.pick` 在启用地形时给出的是带高程的地表点，本项目只有解析椭球交点，因此地形模式下 `cartographic.height` 仍是 0；真实地形拾取需要射线与高程网格求交，属后续工作。
+
+---
+
 ## 性能基准与 Cesium 比对
 
 `cargo run -q -p earth-viewer -- bench 60 800 600` 在同一进程、同一 GPU、同一影像、同一视口下跑两种模式各 60 帧，预热 3 帧排除着色器编译与网格生成的冷启动偏差。计时分两段：`CPU 装配` = `Engine::update`（LOD / 剔除 / 调度 / 网格生成），`渲染 + 读回` = `render_offscreen`（GPU 提交 + 同步 + 像素拷贝）。
@@ -400,7 +449,7 @@ p  = p0 + n · h
 5. **拖拽只改 `heading`/`pitch` 会让北极钉在画面上方。** `OrbitCamera.center` 不随拖拽移动时，相机只是绕一个固定地表点公转，加上 up 恒取北向，地球看起来只绕地轴自转，用户会觉得「一直以北极为中心」。拖拽必须移动视线中心（`pan`）。
 6. **全球视图 `look_at` 地表点会让球偏出画面中心。** 相机应看向地心；对准地表 center 点时球心偏移约 `a/range`（默认 25% 屏宽），画面像「球被推到左上角」，却完全没有报错。
 
-另外：wgpu 读回的是 **BGRA8 sRGB**，不是 RGBA；`!(x > 0.0)` 形式的判定会放过 NaN，必须正向判定。
+另外：wgpu 读回的是 **BGRA8 sRGB**，不是 RGBA；`!(x > 0.0)` 形式的判定会放过 NaN，必须正向判定；pick pass 里逐 draw 调 `queue.write_buffer` 改同一个 uniform 会让所有绘制读到最后一次写的值（改用 dynamic offset）；`pick_ray` 与 `pick_projection` 差半像素会让 GPU ID 与射线经纬度错开一格。
 
 ---
 
@@ -431,11 +480,11 @@ p  = p0 + n · h
 
 ## 测试与 CI
 
-**424 个测试**：core 11 / math 46 / formats 73（含 17 个图集单测、9 个地形高程单测、6 个地形网格单测）/ streaming 103（含 13 个影像 URL 模板单测）/ renderer 28 + 3 影像集成 + 7 离屏集成 + 6 多瓦片绘制 / scene 37 / engine 81（含 8 个在线瓦片重投影单测、3 个在线数据源假数据测试、1 个地形开关测试）+ 1 doctest / platform 28（含 5 个瓦片磁盘缓存单测）。
+**431 个测试**：core 11 / math 50（含 4 个拾取视锥与椭球拾取单测）/ formats 73（含 17 个图集单测、9 个地形高程单测、6 个地形网格单测）/ streaming 103（含 13 个影像 URL 模板单测）/ renderer 28 + 3 影像集成 + 7 离屏集成 + 8 多瓦片绘制（含 2 个 GPU ID 拾取测试）/ scene 37 / engine 82（含 8 个在线瓦片重投影单测、3 个在线数据源假数据测试、1 个地形开关测试、1 个拾取会话测试）+ 1 doctest / platform 28（含 5 个瓦片磁盘缓存单测）。
 
 真实 GPU 相关的测试用「有设备才跑」的条件跳过（`try_ctx()` 返回 `None` 时打印跳过而不是失败），所以无显卡的 CI 也能绿。集成测试覆盖真实绘制、Reverse-Z 遮挡、读回字节序、引擎端到端出图（断言非背景像素数），以及影像上传前后的画面差异、非 256 对齐宽度、纯色纹理确实参与着色、清除影像后恢复初始帧。
 
-分块 LOD 的 GPU 集成测试（`earth-renderer/tests/tile_render.rs`）会验证每个瓦片**真的被绘制**而不是重复画第一个：全量瓦片的画面覆盖率必须明显大于单瓦片、且接近整球单网格；另外覆盖空瓦片集合与非法网格被安全拒绝、「每个瓦片采样各自的图集 slot」的纯色 A/B，以及「局部上传只更新脏 slot 区域」的红→蓝 A/B。引擎层的端到端测试验证分块路径真的上传多段几何并出图、图集模式下上传的是图集且静态帧不重复写纹理、关闭 LOD 后单网格仍可出图；在线数据源的假数据测试覆盖未就绪时保留离线占位、交付真实 PPM 字节且渐次收敛、跨帧脏区域按版本合并不丢失。地形层的单测覆盖量化解码、双线性插值与经度环绕、极值统计、程序化高程范围，以及沿法线位移、差分法线朝外、UV/索引不变、相邻瓦片逐位无缝、极区退化、零高程退化与缓存启用/关闭后的失效恢复。
+分块 LOD 的 GPU 集成测试（`earth-renderer/tests/tile_render.rs`）会验证每个瓦片**真的被绘制**而不是重复画第一个：全量瓦片的画面覆盖率必须明显大于单瓦片、且接近整球单网格；另外覆盖空瓦片集合与非法网格被安全拒绝、「每个瓦片采样各自的图集 slot」的纯色 A/B，以及「局部上传只更新脏 slot 区域」的红→蓝 A/B。引擎层的端到端测试验证分块路径真的上传多段几何并出图、图集模式下上传的是图集且静态帧不重复写纹理、关闭 LOD 后单网格仍可出图；在线数据源的假数据测试覆盖未就绪时保留离线占位、交付真实 PPM 字节且渐次收敛、跨帧脏区域按版本合并不丢失。地形层的单测覆盖量化解码、双线性插值与经度环绕、极值统计、程序化高程范围，以及沿法线位移、差分法线朝外、UV/索引不变、相邻瓦片逐位无缝、极区退化、零高程退化与缓存启用/关闭后的失效恢复。拾取层的纯 CPU 单测钉住「拾取视锥只覆盖目标像素、clip.w 与 Reverse-Z 深度不变、椭球交点高度为 0」；GPU 集成测试则验证不同像素命中不同 ID、ID 对应瓦片 bbox 包含射线经纬度、ID 数量不匹配被拒绝、超过初始 slot 容量可扩容，以及拾取后主画面仍正常出图。
 
 GitHub Actions 四个 job：fmt + clippy（`-D warnings`）、Win/Linux/macOS 三平台测试、wasm32 全 workspace 检查、依赖审计（允许失败但不静默）。
 

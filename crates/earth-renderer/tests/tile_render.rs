@@ -47,6 +47,14 @@ fn camera_over_earth() -> Camera {
     Camera::look_at(eye, DVec3::ZERO, DVec3::Z, 60.0_f64.to_radians(), W, H).expect("相机应可创建")
 }
 
+/// 视线正对 level-1 瓦片边界（经度 90°、纬度 0°），
+/// 用于验证拾取 ID 会随像素跨瓦片而切换。
+fn camera_over_tile_boundary() -> Camera {
+    let e = Ellipsoid::WGS84;
+    let eye = e.to_cartesian(Cartographic::from_degrees(90.0, 0.0, 2.0e7).expect("坐标合法"));
+    Camera::look_at(eye, DVec3::ZERO, DVec3::Z, 60.0_f64.to_radians(), W, H).expect("相机应可创建")
+}
+
 fn setup(r: &GlobeRenderer, ctx: &RenderContext, cam: &Camera) {
     let rel = RelativeTransform::compute(DMat4::IDENTITY, cam.eye, cam.camera_to_ecef).unwrap();
     r.set_camera(ctx, cam.projection_matrix().unwrap().to_cols_array_2d());
@@ -430,4 +438,118 @@ fn 局部上传只更新脏slot区域() {
         height: 4,
     }];
     assert!(r.update_imagery_regions(&ctx, atlas.image(), &bad).is_err());
+}
+
+#[test]
+fn 拾取pass逐瓦片写入各自编号且不污染主画面() {
+    let Some(ctx) = try_ctx() else {
+        println!("跳过：无可用 GPU");
+        return;
+    };
+    let cam = camera_over_tile_boundary();
+    let mut r = GlobeRenderer::new(&ctx, W, H).unwrap();
+    let tiles = global_tiles();
+    let refs: Vec<&Mesh> = tiles.iter().collect();
+    r.upload_tiles(&ctx, &refs, COLOR).unwrap();
+    setup(&r, &ctx, &cam);
+
+    let ids: Vec<u32> = (1..=tiles.len() as u32).collect();
+    // 3×3 采样覆盖可见半球，验证 dynamic offset 让每段几何写出自己的 ID。
+    let mut hits = std::collections::BTreeSet::new();
+    let mut center_id = 0u32;
+    for iy in 0..3 {
+        for ix in 0..3 {
+            // 地球在 2e7 高度下只占画面中心约 ±0.43 NDC，采样必须收窄到
+            // [0.32, 0.68]，否则射线根本打不到椭球（CPU 与 GPU 都是 0）。
+            let px = 0.32 + 0.18 * ix as f64;
+            let py = 0.32 + 0.18 * iy as f64;
+            let pp = cam
+                .pick_projection(W as f64 * px, H as f64 * py)
+                .unwrap()
+                .to_cols_array_2d();
+            let id = r.pick_at(&ctx, pp, &ids).unwrap();
+            // CPU 射线（Globe.pick 口径）与 GPU ID（Scene.pick 口径）
+            // 必须对齐：射线命中时 GPU 也要命中，且 ID 对应的瓦片矩形
+            // 必须包含该经纬度。
+            let c =
+                cam.pick_ellipsoid_cartographic(&Ellipsoid::WGS84, W as f64 * px, H as f64 * py);
+            if let Some(c) = c {
+                assert!(id != 0, "CPU 射线命中但 GPU ID 为 0");
+                let x = (id - 1) % NX as u32;
+                let y = (id - 1) / NX as u32;
+                let lon = c.longitude.to_degrees();
+                let lat = c.latitude.to_degrees();
+                let west = -180.0 + 90.0 * x as f64;
+                let south = -90.0 + 90.0 * y as f64;
+                assert!(
+                    lon >= west - 1e-6
+                        && lon <= west + 90.0 + 1e-6
+                        && lat >= south - 1e-6
+                        && lat <= south + 90.0 + 1e-6,
+                    "GPU 瓦片 {id} 与 CPU 射线 ({lon:.2}, {lat:.2}) 不一致"
+                );
+            }
+            if ix == 1 && iy == 1 {
+                center_id = id;
+            }
+            if id != 0 {
+                assert!((1..=tiles.len() as u32).contains(&id), "拾取到未知 ID {id}");
+                hits.insert(id);
+            }
+        }
+    }
+    assert!(
+        center_id >= 1 && center_id <= tiles.len() as u32,
+        "画面中心应命中某个瓦片，实际 {center_id}"
+    );
+    assert!(
+        hits.len() >= 2,
+        "不同像素应命中不同瓦片（dynamic offset 生效），实际 {hits:?}"
+    );
+
+    // 画面外的角落不命中任何几何。
+    let bg = cam.pick_projection(1.0, 1.0).unwrap().to_cols_array_2d();
+    assert_eq!(r.pick_at(&ctx, bg, &ids).unwrap(), 0, "背景应返回 0");
+
+    // 拾取用独立相机 uniform 与 1×1 附件，不能污染主画面。
+    let pixels = render_pixels(&ctx, &r, &cam);
+    assert!(
+        non_background(&pixels) > 1000,
+        "拾取后主画面仍应正常出图，实际 {}",
+        non_background(&pixels)
+    );
+}
+
+#[test]
+fn 拾取id数量不匹配被拒绝且超过初始容量可扩容() {
+    let Some(ctx) = try_ctx() else {
+        println!("跳过：无可用 GPU");
+        return;
+    };
+    let cam = camera_over_earth();
+    let mut r = GlobeRenderer::new(&ctx, W, H).unwrap();
+    let tiles = global_tiles();
+    let refs: Vec<&Mesh> = tiles.iter().collect();
+    r.upload_tiles(&ctx, &refs, COLOR).unwrap();
+    setup(&r, &ctx, &cam);
+    let pp = cam
+        .pick_projection(W as f64 * 0.5, H as f64 * 0.5)
+        .unwrap()
+        .to_cols_array_2d();
+
+    assert!(
+        r.pick_at(&ctx, pp, &[1, 2, 3]).is_err(),
+        "ID 数必须等于几何段数"
+    );
+
+    // 80 段 > 初始 64 个 slot，触发 ID 缓冲扩容后仍应能拾取。
+    let many: Vec<Mesh> = (0..10).flat_map(|_| global_tiles()).collect();
+    let refs: Vec<&Mesh> = many.iter().collect();
+    r.upload_tiles(&ctx, &refs, COLOR).unwrap();
+    let ids: Vec<u32> = (1..=many.len() as u32).collect();
+    let id = r.pick_at(&ctx, pp, &ids).unwrap();
+    assert!(
+        (1..=many.len() as u32).contains(&id),
+        "扩容后 ID 非法：{id}"
+    );
 }

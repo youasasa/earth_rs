@@ -72,6 +72,13 @@ fn dispatch() -> Result<(), Box<dyn std::error::Error>> {
             render_to_file(w, h, view)?;
         }
         Some("window") => run_window_mode()?,
+        Some("pick") => {
+            let w = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(1280);
+            let h = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(720);
+            let x = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(w / 2);
+            let y = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(h / 2);
+            run_pick(x, y, w, h)?;
+        }
         Some("bench") => {
             let n = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(60);
             let w = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(800);
@@ -97,6 +104,7 @@ fn print_usage() {
         "  cargo run -p earth-viewer -- render [W] [H] [lon] [lat]   离屏渲染 → earth_render.ppm"
     );
     println!("  cargo run -p earth-viewer -- window              原生窗口（拖拽/滚轮/Esc）");
+    println!("  cargo run -p earth-viewer -- pick [X] [Y] [W] [H] 拾取像素 → 瓦片 ID + 经纬度");
     println!("  cargo run -p earth-viewer -- bench [N] [W] [H]    性能基准（LOD vs 单网格 A/B）");
     println!("  cargo run -p earth-viewer -- help                 本帮助");
     println!();
@@ -576,6 +584,57 @@ fn render_to_file(
     println!(
         "  python -c \"from PIL import Image;Image.open('earth_render.ppm').save('earth.png')\""
     );
+    Ok(())
+}
+
+/// 拾取一个像素，打印 GPU 命中的瓦片与射线求交得到的经纬度。
+///
+/// 对标 Cesium `Scene.pick` + `Camera.pickEllipsoid` 的组合：
+/// 1×1 R32Uint ID pass 回答「点中了谁」，解析椭球射线回答「点在哪」。
+fn run_pick(x: u32, y: u32, width: u32, height: u32) -> Result<(), Box<dyn std::error::Error>> {
+    let config = EngineConfig::desktop().with_segments(sphere::SphereSegments::new(96, 48)?)?;
+    println!("拾取像素 ({x}, {y})，视口 {width}×{height}");
+    let config = apply_env_overrides(with_imagery(config));
+    let source = online_source();
+    let mut engine = build_engine(config, &source)?;
+    if let Some(factor) = std::env::var("EARTH_ZOOM")
+        .ok()
+        .and_then(|s| s.parse::<f64>().ok())
+    {
+        engine.camera_mut().zoom(factor);
+        println!("  拉近倍率：{factor}");
+    }
+    let mut session = RenderSession::new(engine.config(), width, height)?;
+    for line in session.ctx().capabilities().summary().lines() {
+        println!("  {line}");
+    }
+    session.upload(&engine)?;
+    if let Some(src) = &source {
+        let probe = engine.update(width, height)?;
+        prefetch_tiles(src, &probe)?;
+        for _ in 0..8 {
+            engine.update(width, height)?;
+        }
+    }
+    let frame = engine.update(width, height)?;
+    println!("  {}", frame.summary());
+
+    let t0 = std::time::Instant::now();
+    let result = session.pick(&engine, &frame, x, y)?;
+    println!(
+        "  拾取耗时：{:.3} ms（1×1 R32Uint + 4 字节读回，含同步等待）",
+        t0.elapsed().as_secs_f64() * 1000.0
+    );
+
+    match result {
+        Some(hit) => {
+            println!("  拾取结果：{}", hit.summary());
+            if let Some(p) = hit.position {
+                println!("  ECEF：({:.3}, {:.3}, {:.3}) m", p.x, p.y, p.z);
+            }
+        }
+        None => println!("  拾取结果：未命中（背景 / 屏幕外）"),
+    }
     Ok(())
 }
 
