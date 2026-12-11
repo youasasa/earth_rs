@@ -64,7 +64,7 @@ use std::f64::consts::{FRAC_PI_2, PI, TAU};
 use earth_math::ellipsoid::Ellipsoid;
 use glam::DVec3;
 
-use crate::terrain::Heightmap;
+use crate::terrain::{Heightmap, HeightmapTerrainData};
 use crate::{FormatError, Mesh, Vertex};
 
 /// `GeoRect` 校验允许的浮点余量（弧度）。
@@ -382,6 +382,228 @@ fn generate_tile_mesh_impl(
 
     let mesh = Mesh { vertices, indices };
     mesh.validate()?;
+    Ok(mesh)
+}
+
+/// 逐瓦片地形网格的选项，对标 Cesium 的 `skirtHeight` 与
+/// `Globe.terrainExaggeration`（默认夸张系数 1.0）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TerrainMeshOptions {
+    /// 裙边下沉高度（米）。0 表示不生成裙边。
+    pub skirt_height: f64,
+    /// 高程夸张系数（1.0 为原始高程）。
+    pub height_exaggeration: f64,
+}
+
+impl TerrainMeshOptions {
+    /// 构造并校验：`skirt_height ≥ 0`、`height_exaggeration > 0` 且都有限。
+    pub fn new(skirt_height: f64, height_exaggeration: f64) -> Result<Self, FormatError> {
+        if !skirt_height.is_finite() || skirt_height < 0.0 {
+            return Err(FormatError::param("skirt_height 必须为非负有限数"));
+        }
+        if !height_exaggeration.is_finite() || height_exaggeration <= 0.0 {
+            return Err(FormatError::param("height_exaggeration 必须为正的有限数"));
+        }
+        Ok(Self {
+            skirt_height,
+            height_exaggeration,
+        })
+    }
+}
+
+impl Default for TerrainMeshOptions {
+    fn default() -> Self {
+        Self {
+            skirt_height: 1000.0,
+            height_exaggeration: 1.0,
+        }
+    }
+}
+
+/// 逐瓦片地形网格的顶点 / 三角形数（含裙边）。
+///
+/// 公开出来给缓存与性能基准做「几何量」核对，避免两处各算一套。
+pub fn terrain_mesh_counts(segments: TileSegments, with_skirt: bool) -> (usize, usize) {
+    let lon_n = segments.lon as usize;
+    let lat_n = segments.lat as usize;
+    let mut vertices = (lon_n + 1) * (lat_n + 1);
+    let mut triangles = segments.triangle_count();
+    if with_skirt {
+        // 四条边各复制一圈顶点（角点在相邻边各出现一次）。
+        vertices += 2 * (lon_n + 1) + 2 * (lat_n + 1);
+        triangles += 4 * (lon_n + lat_n);
+    }
+    (vertices, triangles)
+}
+
+/// 由**逐瓦片** [`HeightmapTerrainData`] 生成带裙边的地形网格。
+///
+/// # 与全局图路径的区别
+///
+/// [`generate_tile_mesh_with_terrain`] 从一张覆盖全球的高程图按经纬度
+/// 采样；这里按瓦片局部 `u = ix/lon_n`、`v = iy/lat_n` 采样自己的格点。
+/// 因为高程图的行序是北→南、列序西→东，与网格的 `iy`/`ix` 方向逐字
+/// 对应，不需要任何重投影。相邻瓦片只要共享同一套生成函数，边界格点
+/// 值就一致（由 `TerrainProvider` 保证）。
+///
+/// # 为什么需要裙边
+///
+/// 混合 LOD 层级时，粗瓦片边界的顶点数少于细瓦片，会出现 T-junction，
+/// 加上地形起伏后可能漏出背景。Cesium 用 `skirtHeight` 把每条边向下
+/// 拉出一圈「裙子」遮住缝隙。这里对四条边各复制一圈边界顶点，沿
+/// **椭球面法线**下沉 `skirt_height` 米（与 Cesium 用
+/// `geodeticSurfaceNormal` 一致），UV 与法线直接复制边界顶点，因此
+/// 裙边采样的是同一片影像，不会拉出条纹。
+///
+/// 渲染管线的 `cull_mode: None`，所以裙边条带的绕序不影响可见性；
+/// 顶点法线参与方向光着色，复制边界法线可避免裙边出现突兀亮边。
+///
+/// 高程先乘 `height_exaggeration` 再沿法线抬升，与 Cesium 的
+/// `Globe.terrainExaggeration` 口径一致。`skirt_height = 0` 时退化为
+/// 无裙边网格，便于 A/B。
+pub fn generate_terrain_tile_mesh(
+    ellipsoid: &Ellipsoid,
+    rect: GeoRect,
+    segments: TileSegments,
+    data: &HeightmapTerrainData,
+    options: TerrainMeshOptions,
+) -> Result<Mesh, FormatError> {
+    rect.validate()?;
+    TileSegments::new(segments.lon, segments.lat)?;
+    TerrainMeshOptions::new(options.skirt_height, options.height_exaggeration)?;
+
+    let lon_n = segments.lon as usize;
+    let lat_n = segments.lat as usize;
+    let stride = lon_n + 1;
+    let a2 = ellipsoid.semi_major * ellipsoid.semi_major;
+    let b2 = ellipsoid.semi_minor * ellipsoid.semi_minor;
+    if !(a2.is_finite() && b2.is_finite() && a2 > 0.0 && b2 > 0.0) {
+        return Err(FormatError::param("椭球参数非法"));
+    }
+    let with_skirt = options.skirt_height > 0.0;
+    let (expected_vertices, expected_triangles) = terrain_mesh_counts(segments, with_skirt);
+
+    let mut lonlat = Vec::with_capacity(segments.vertex_count());
+    let mut positions = Vec::with_capacity(segments.vertex_count());
+    let mut analytic = Vec::with_capacity(segments.vertex_count());
+
+    for iy in 0..=lat_n {
+        let t = iy as f64 / lat_n as f64;
+        let lat = if iy == 0 {
+            rect.north
+        } else if iy == lat_n {
+            rect.south
+        } else {
+            rect.north - t * rect.height()
+        };
+        let v_local = iy as f64 / lat_n as f64;
+        for ix in 0..=lon_n {
+            let s = ix as f64 / lon_n as f64;
+            let lon = if ix == 0 {
+                rect.west
+            } else if ix == lon_n {
+                rect.east
+            } else {
+                rect.west + s * rect.width()
+            };
+            let h = data.sample(ix as f64 / lon_n as f64, v_local);
+            if !h.is_finite() {
+                return Err(FormatError::param("逐瓦片高程采样得到非有限值"));
+            }
+            let (sin_lat, cos_lat) = lat.sin_cos();
+            let (sin_lon, cos_lon) = lon.sin_cos();
+            let unit = DVec3::new(cos_lat * cos_lon, cos_lat * sin_lon, sin_lat);
+            let p0 = DVec3::new(
+                unit.x * ellipsoid.semi_major,
+                unit.y * ellipsoid.semi_major,
+                unit.z * ellipsoid.semi_minor,
+            );
+            let n = DVec3::new(p0.x / a2, p0.y / a2, p0.z / b2).normalize();
+            analytic.push(n);
+            positions.push(p0 + n * (h * options.height_exaggeration));
+            lonlat.push((lon, lat));
+        }
+    }
+
+    // 主体法线用位置网格的中心差分，山脊与海盆才会真的参与光照。
+    let mut normals = Vec::with_capacity(positions.len());
+    for iy in 0..=lat_n {
+        for ix in 0..=lon_n {
+            let ixm = ix.saturating_sub(1);
+            let ixp = (ix + 1).min(lon_n);
+            let iym = iy.saturating_sub(1);
+            let iyp = (iy + 1).min(lat_n);
+            let ds = positions[iy * stride + ixp] - positions[iy * stride + ixm];
+            let dt = positions[iyp * stride + ix] - positions[iym * stride + ix];
+            let n = dt.cross(ds);
+            normals.push(if n.length_squared() > 1e-12 {
+                n.normalize()
+            } else {
+                analytic[iy * stride + ix]
+            });
+        }
+    }
+
+    let mut vertices = Vec::with_capacity(expected_vertices);
+    for (i, &(lon, lat)) in lonlat.iter().enumerate() {
+        let p = positions[i];
+        let n = normals[i];
+        let [u, v] = global_uv(lon, lat);
+        vertices.push(Vertex::new(
+            [p.x as f32, p.y as f32, p.z as f32],
+            [n.x as f32, n.y as f32, n.z as f32],
+            [u as f32, v as f32],
+        ));
+    }
+
+    let mut indices = Vec::with_capacity(expected_triangles * 3);
+    for iy in 0..lat_n {
+        for ix in 0..lon_n {
+            let top_left = (iy * stride + ix) as u32;
+            let top_right = (iy * stride + ix + 1) as u32;
+            let bottom_left = ((iy + 1) * stride + ix) as u32;
+            let bottom_right = ((iy + 1) * stride + ix + 1) as u32;
+            indices.extend_from_slice(&[top_left, bottom_left, top_right]);
+            indices.extend_from_slice(&[top_right, bottom_left, bottom_right]);
+        }
+    }
+
+    if with_skirt {
+        // 四条边的主体顶点索引，顺序沿边连续（北/南：西→东；西/东：北→南）。
+        let mut edges: Vec<Vec<u32>> = Vec::with_capacity(4);
+        edges.push((0..=lon_n).map(|ix| ix as u32).collect());
+        edges.push((0..=lon_n).map(|ix| (lat_n * stride + ix) as u32).collect());
+        edges.push((0..=lat_n).map(|iy| (iy * stride) as u32).collect());
+        edges.push((0..=lat_n).map(|iy| (iy * stride + lon_n) as u32).collect());
+
+        for edge in edges {
+            let base = vertices.len() as u32;
+            for &src in &edge {
+                let v = vertices[src as usize];
+                let p = positions[src as usize];
+                let n = analytic[src as usize];
+                let skirt_p = p - n * options.skirt_height;
+                vertices.push(Vertex::new(
+                    [skirt_p.x as f32, skirt_p.y as f32, skirt_p.z as f32],
+                    v.normal,
+                    v.uv,
+                ));
+            }
+            for j in 0..edge.len() - 1 {
+                let a0 = edge[j];
+                let a1 = edge[j + 1];
+                let s0 = base + j as u32;
+                let s1 = base + (j + 1) as u32;
+                indices.extend_from_slice(&[a0, s0, a1]);
+                indices.extend_from_slice(&[a1, s0, s1]);
+            }
+        }
+    }
+
+    let mesh = Mesh { vertices, indices };
+    mesh.validate()?;
+    debug_assert_eq!(mesh.vertex_count(), expected_vertices);
+    debug_assert_eq!(mesh.triangle_count(), expected_triangles);
     Ok(mesh)
 }
 
@@ -767,5 +989,207 @@ mod tests {
                 na.dot(nb)
             );
         }
+    }
+
+    /// 由「只依赖全局经纬度的函数」生成逐瓦片高程数据。
+    /// 这正是 `TerrainProvider` 保证相邻瓦片边界共享格点值的方式。
+    fn tile_data(rect: GeoRect, width: u32, height: u32) -> HeightmapTerrainData {
+        let amp = 8000.0;
+        let structure =
+            crate::terrain::HeightmapStructure::new(2.0 * amp / f64::from(u16::MAX), -amp).unwrap();
+        let mut samples = Vec::with_capacity((width * height) as usize);
+        for iy in 0..height {
+            let lat = rect.north - (iy as f64 / (height - 1) as f64) * rect.height();
+            for ix in 0..width {
+                let lon = rect.west + (ix as f64 / (width - 1) as f64) * rect.width();
+                let wave = 0.6 * (3.0 * lon + 1.3).sin() * (2.5 * lat).cos()
+                    + 0.4 * (7.0 * lon - 0.7).sin() * (5.0 * lat + 0.4).cos();
+                let h = amp * wave.clamp(-1.0, 1.0);
+                let q = ((h + amp) / (2.0 * amp) * f64::from(u16::MAX))
+                    .round()
+                    .clamp(0.0, f64::from(u16::MAX)) as u16;
+                samples.push(q);
+            }
+        }
+        HeightmapTerrainData::new(width, height, samples, structure).unwrap()
+    }
+
+    #[test]
+    fn 逐瓦片地形网格含裙边且计数正确() {
+        let s = TileSegments::new(4, 3).unwrap();
+        let d = tile_data(eq_rect(), 8, 6);
+        let opt = TerrainMeshOptions::new(1000.0, 1.0).unwrap();
+        let m = generate_terrain_tile_mesh(&wgs84(), eq_rect(), s, &d, opt).unwrap();
+        m.validate().unwrap();
+        let (v, t) = terrain_mesh_counts(s, true);
+        assert_eq!(m.vertex_count(), v);
+        assert_eq!(m.triangle_count(), t);
+        assert_eq!(m.indices.len(), t * 3);
+        assert!(v > s.vertex_count() && t > s.triangle_count());
+
+        let no_skirt = TerrainMeshOptions::new(0.0, 1.0).unwrap();
+        let flat = generate_terrain_tile_mesh(&wgs84(), eq_rect(), s, &d, no_skirt).unwrap();
+        assert_eq!(flat.vertex_count(), s.vertex_count());
+        assert_eq!(flat.triangle_count(), s.triangle_count());
+    }
+
+    #[test]
+    fn 裙边顶点沿椭球法线下沉且复制uv与法线() {
+        let e = wgs84();
+        let s = TileSegments::new(4, 4).unwrap();
+        let d = tile_data(eq_rect(), 8, 8);
+        let skirt = 1500.0;
+        let m = generate_terrain_tile_mesh(
+            &e,
+            eq_rect(),
+            s,
+            &d,
+            TerrainMeshOptions::new(skirt, 1.0).unwrap(),
+        )
+        .unwrap();
+        let stride = s.lon as usize + 1;
+        let base = s.vertex_count();
+        // 第一条裙边是北边（iy=0，西→东），共 lon_n+1 个顶点。
+        for ix in 0..=s.lon as usize {
+            let top = m.vertices[ix];
+            let bottom = m.vertices[base + ix];
+            assert_eq!(top.uv, bottom.uv, "裙边 UV 必须复制边界顶点");
+            assert_eq!(top.normal, bottom.normal, "裙边法线必须复制边界顶点");
+            let delta = DVec3::new(
+                f64::from(top.position[0] - bottom.position[0]),
+                f64::from(top.position[1] - bottom.position[1]),
+                f64::from(top.position[2] - bottom.position[2]),
+            );
+            let p0 = DVec3::new(
+                f64::from(top.position[0]),
+                f64::from(top.position[1]),
+                f64::from(top.position[2]),
+            );
+            let n = DVec3::new(
+                p0.x / (e.semi_major * e.semi_major),
+                p0.y / (e.semi_major * e.semi_major),
+                p0.z / (e.semi_minor * e.semi_minor),
+            )
+            .normalize();
+            assert!(
+                (delta.length() - skirt).abs() < 2.0,
+                "裙边下沉距离 {} 应约 {skirt}",
+                delta.length()
+            );
+            assert!(delta.dot(n) > 0.0, "顶部减底部应沿外法线方向");
+            assert!((delta - n * skirt).length() < 2.0, "下沉应严格沿椭球法线");
+        }
+        assert_eq!(stride, s.lon as usize + 1);
+    }
+
+    #[test]
+    fn 高程夸张系数线性放大位移() {
+        let e = wgs84();
+        let s = TileSegments::new(4, 4).unwrap();
+        let d = tile_data(eq_rect(), 8, 8);
+        let one = generate_terrain_tile_mesh(
+            &e,
+            eq_rect(),
+            s,
+            &d,
+            TerrainMeshOptions::new(0.0, 1.0).unwrap(),
+        )
+        .unwrap();
+        let two = generate_terrain_tile_mesh(
+            &e,
+            eq_rect(),
+            s,
+            &d,
+            TerrainMeshOptions::new(0.0, 2.0).unwrap(),
+        )
+        .unwrap();
+        let flat = generate_tile_mesh(&e, eq_rect(), s).unwrap();
+        let mut max_ratio_err = 0.0_f64;
+        for ((a, b), f) in one.vertices.iter().zip(&two.vertices).zip(&flat.vertices) {
+            for k in 0..3 {
+                let h1 = f64::from(a.position[k]) - f64::from(f.position[k]);
+                let h2 = f64::from(b.position[k]) - f64::from(f.position[k]);
+                if h1.abs() > 50.0 {
+                    max_ratio_err = max_ratio_err.max((h2 - 2.0 * h1).abs() / h1.abs());
+                }
+            }
+        }
+        assert!(
+            max_ratio_err < 0.02,
+            "夸张 2× 应让位移翻倍，最大相对误差 {max_ratio_err}"
+        );
+    }
+
+    #[test]
+    fn 相邻瓦片逐位无缝且裙边不破坏边界() {
+        let e = wgs84();
+        let dlon = PI / 4.0;
+        let left = GeoRect::new(-PI + 2.0 * dlon, -FRAC_PI_2, -PI + 3.0 * dlon, 0.0).unwrap();
+        let right = GeoRect::new(-PI + 3.0 * dlon, -FRAC_PI_2, -PI + 4.0 * dlon, 0.0).unwrap();
+        let s = TileSegments::new(4, 4).unwrap();
+        let opt = TerrainMeshOptions::new(1000.0, 1.0).unwrap();
+        let a = generate_terrain_tile_mesh(&e, left, s, &tile_data(left, 16, 16), opt).unwrap();
+        let b = generate_terrain_tile_mesh(&e, right, s, &tile_data(right, 16, 16), opt).unwrap();
+        let stride = s.lon as usize + 1;
+        for iy in 0..=s.lat as usize {
+            let va = a.vertices[iy * stride + s.lon as usize];
+            let vb = b.vertices[iy * stride];
+            for k in 0..3 {
+                assert_eq!(va.position[k], vb.position[k], "行 {iy} 边界位置逐位一致");
+            }
+            assert_eq!(va.uv[0], vb.uv[0]);
+            assert_eq!(va.uv[1], vb.uv[1]);
+        }
+    }
+
+    #[test]
+    fn 逐瓦片网格选项校验与零高程退化() {
+        assert!(TerrainMeshOptions::new(-1.0, 1.0).is_err());
+        assert!(TerrainMeshOptions::new(f64::NAN, 1.0).is_err());
+        assert!(TerrainMeshOptions::new(0.0, 0.0).is_err());
+        assert!(TerrainMeshOptions::new(0.0, -1.0).is_err());
+        assert_eq!(
+            TerrainMeshOptions::default(),
+            TerrainMeshOptions::new(1000.0, 1.0).unwrap()
+        );
+        let e = wgs84();
+        let s = TileSegments::new(16, 16).unwrap();
+        let zero = HeightmapTerrainData::new(
+            4,
+            4,
+            vec![0; 16],
+            crate::terrain::HeightmapStructure::default(),
+        )
+        .unwrap();
+        let m = generate_terrain_tile_mesh(
+            &e,
+            eq_rect(),
+            s,
+            &zero,
+            TerrainMeshOptions::new(0.0, 1.0).unwrap(),
+        )
+        .unwrap();
+        let flat = generate_tile_mesh(&e, eq_rect(), s).unwrap();
+        for (a, b) in m.vertices.iter().zip(&flat.vertices) {
+            for k in 0..3 {
+                assert!(
+                    (f64::from(a.position[k]) - f64::from(b.position[k])).abs() < 1.0,
+                    "零高程逐瓦片网格应回到椭球面"
+                );
+            }
+        }
+        assert!(
+            generate_terrain_tile_mesh(
+                &Ellipsoid {
+                    semi_major: 0.0,
+                    semi_minor: 0.0
+                },
+                eq_rect(),
+                s,
+                &zero,
+                TerrainMeshOptions::default(),
+            )
+            .is_err()
+        );
     }
 }

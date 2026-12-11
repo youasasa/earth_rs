@@ -30,7 +30,8 @@ use std::time::Instant;
 use earth_core::compat::{CESIUM_BASELINE, CESIUM_BASELINE_COMMIT};
 use earth_core::conventions::{axes, ellipsoid, precision};
 use earth_engine::{
-    Engine, EngineConfig, FrameState, RenderSession, extent_from_rect, geographic_rect,
+    Engine, EngineConfig, FrameState, ProceduralTerrainProvider, RenderSession, TerrainProvider,
+    extent_from_rect, geographic_rect,
 };
 use earth_formats::{sphere, terrain::Heightmap};
 use earth_math::ellipsoid::{Cartographic, Ellipsoid};
@@ -112,7 +113,8 @@ fn print_usage() {
     println!("  EARTH_NO_LOD=1     关闭分块 LOD（单网格基线）");
     println!("  EARTH_NO_ATLAS=1   关闭按瓦片图集（共享整幅贴图）");
     println!("  EARTH_ONLINE=1     接入按瓦片在线影像（Esri World Imagery）");
-    println!("  EARTH_TERRAIN=1    启用程序化地形高程位移（分块 LOD 下生效）");
+    println!("  EARTH_TERRAIN=1    启用单张全局程序化高程图（分块 LOD 下生效）");
+    println!("  EARTH_TERRAIN_PROVIDER=1  启用逐瓦片 TerrainProvider（裙边/上采样/水印）");
     println!("  EARTH_ZOOM=0.3     出图前按倍率拉近视角（<1 拉近，用于近景检查）");
     println!();
     println!("可选：python tools/fetch_imagery.py 从在线 GIS 获取真实卫星影像，");
@@ -174,6 +176,29 @@ fn apply_env_overrides(config: EngineConfig) -> EngineConfig {
             println!("        注意：EARTH_NO_LOD=1 时是单网格基线，地形不生效");
         }
         out = out.with_heightmap(Arc::new(hm));
+    }
+    if std::env::var_os("EARTH_TERRAIN_PROVIDER").is_some() {
+        // 对标 Cesium TerrainProvider + HeightmapTerrainData：
+        // 每个瓦片自己的高程图、childTileMask 上采样链、水印与裙边。
+        // 与上面的全局高程图互斥（with_terrain_provider 会清掉它）。
+        let p = ProceduralTerrainProvider::desktop();
+        println!(
+            "  地形：逐瓦片 provider（{}），每瓦片 {}×{} 格点，L{} 以上上采样，裙边 {:.0} m，水印 {}",
+            p.name(),
+            p.samples,
+            p.samples,
+            p.max_data_level,
+            p.skirt_height,
+            if p.has_water_mask() { "开" } else { "关" }
+        );
+        println!(
+            "        几何误差 L0 = {:.0} m（Cesium getEstimatedLevelZeroGeometricErrorForAHeightmap 口径）",
+            p.level_maximum_geometric_error(0)
+        );
+        if !out.tile_lod.enabled {
+            println!("        注意：EARTH_NO_LOD=1 时是单网格基线，逐瓦片地形不生效");
+        }
+        out = out.with_terrain_provider(Arc::new(p));
     }
     out
 }
@@ -499,7 +524,18 @@ fn run_bench(frames: usize, width: u32, height: u32) -> Result<(), Box<dyn std::
             }
         );
         if let Some((lo, hi)) = engine.terrain_range() {
-            println!("    地形：程序化高程 [{lo:.0}, {hi:.0}] m（沿椭球法线位移）");
+            println!("    地形：全局程序化高程 [{lo:.0}, {hi:.0}] m（沿椭球法线位移）");
+        }
+        // 单网格基线没有瓦片网格，provider 实际不生效；只在 LOD 分支打印，
+        // 避免「配置里带着 provider」被误读为「基线也开了地形」。
+        if lod_enabled && let Some(p) = &engine.config().terrain_provider {
+            println!(
+                "    地形：逐瓦片 provider {} | 裙边 {:.0} m | 几何误差 L0 {:.0} m | 水印 {}",
+                p.name(),
+                p.skirt_height(),
+                p.level_maximum_geometric_error(0),
+                if p.has_water_mask() { "开" } else { "关" }
+            );
         }
     }
 
@@ -514,6 +550,12 @@ fn run_bench(frames: usize, width: u32, height: u32) -> Result<(), Box<dyn std::
     println!("  缓存字节                      3DTileset.cacheBytes=512 MiB   cache_bytes=256 MiB");
     println!("  loadingDescendantLimit        Globe=20                      无（单帧同步遍历）");
     println!("  预加载                        preloadAncestors=true          min_level 保底");
+    println!(
+        "  childTileMask                 HeightmapTerrainData=15       独立层 15 / 以上 0（上采样）"
+    );
+    println!(
+        "  skirtHeight                   createMesh 生成裙边             provider.skirt_height=1000 m"
+    );
     println!(
         "  跨语言绝对帧时间不可直接比较，可比的是「瓦片数 / draw call / 几何量」随距离的变化趋势。"
     );
@@ -629,8 +671,16 @@ fn run_pick(x: u32, y: u32, width: u32, height: u32) -> Result<(), Box<dyn std::
     match result {
         Some(hit) => {
             println!("  拾取结果：{}", hit.summary());
-            if let Some(p) = hit.position {
-                println!("  ECEF：({:.3}, {:.3}, {:.3}) m", p.x, p.y, p.z);
+            if let Some(p) = hit.effective_position() {
+                let which = if hit.terrain_position.is_some() {
+                    "地形交点 / Globe.pick"
+                } else {
+                    "椭球交点 / pickEllipsoid"
+                };
+                println!("  ECEF（{which}）：({:.3}, {:.3}, {:.3}) m", p.x, p.y, p.z);
+            }
+            if let Some(h) = hit.terrain_height_m() {
+                println!("  地形高程：{h:.1} m（射线与命中瓦片网格求交；椭球通道恒为 0）");
             }
         }
         None => println!("  拾取结果：未命中（背景 / 屏幕外）"),

@@ -97,9 +97,10 @@ pub struct FrameState {
 /// - 屏幕射线 × WGS84 椭球（`Globe.pick` / `Camera.pickEllipsoid` 口径）
 ///   回答「点中的经纬度与 ECEF 坐标」。
 ///
-/// 后者用解析椭球求交，**不含地形高程**：即使 GPU 命中的是有起伏的
-/// 地形瓦片，`height` 仍是 0。这与 Cesium 的 `Camera.pickEllipsoid`
-/// 语义一致；真实地形拾取需要射线与高程网格求交，属后续工作。
+/// 解析椭球交点（`position` / `cartographic`）永远按 Cesium
+/// `Camera.pickEllipsoid` 语义给出，`height` 恒为 0。启用逐瓦片
+/// `TerrainProvider` 后，额外的 `terrain_*` 字段才是 Cesium
+/// `Globe.pick` 口径——射线与命中瓦片的地形网格精确求交，返回真实高程。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PickResult {
     /// GPU 返回的拾取 ID（从 1 开始）。恒非 0：0 表示未命中，用 `None` 表达。
@@ -108,8 +109,12 @@ pub struct PickResult {
     pub tile: Option<TileId>,
     /// 射线与椭球面的交点（ECEF，米）。
     pub position: Option<DVec3>,
-    /// 交点对应的经纬度与高度（弧度 / 米）。
+    /// 椭球交点对应的经纬度与高度（弧度 / 米，`height = 0`）。
     pub cartographic: Option<Cartographic>,
+    /// 射线与**地形网格**的交点（ECEF，米）；未启用逐瓦片 provider 时为 `None`。
+    pub terrain_position: Option<DVec3>,
+    /// 地形交点的大地坐标，`height` 是真实地形高程（含夸张系数，米）。
+    pub terrain_cartographic: Option<Cartographic>,
 }
 
 impl PickResult {
@@ -123,24 +128,43 @@ impl PickResult {
         self.cartographic.map(|c| c.latitude.to_degrees())
     }
 
+    /// 地形高程（米）。未启用逐瓦片 provider 或射线未命中地形网格时为 `None`。
+    pub fn terrain_height_m(&self) -> Option<f64> {
+        self.terrain_cartographic.map(|c| c.height)
+    }
+
+    /// 优先返回地形交点，否则退回椭球交点（Cesium `Globe.pick` 优先于
+    /// `Camera.pickEllipsoid` 的使用习惯）。
+    pub fn effective_position(&self) -> Option<DVec3> {
+        self.terrain_position.or(self.position)
+    }
+
+    /// 优先返回带地形高程的大地坐标。
+    pub fn effective_cartographic(&self) -> Option<Cartographic> {
+        self.terrain_cartographic.or(self.cartographic)
+    }
+
     /// 可读摘要，用于自检与调试输出。
     pub fn summary(&self) -> String {
-        let lon = self
-            .longitude_degrees()
-            .map(|v| format!("{v:.4}°"))
+        let c = self.effective_cartographic();
+        let lon = c
+            .map(|c| format!("{:.4}°", c.longitude.to_degrees()))
             .unwrap_or_else(|| "—".into());
-        let lat = self
-            .latitude_degrees()
-            .map(|v| format!("{v:.4}°"))
+        let lat = c
+            .map(|c| format!("{:.4}°", c.latitude.to_degrees()))
             .unwrap_or_else(|| "—".into());
         let tile = self
             .tile
             .map(|t| format!("{:?}", t))
             .unwrap_or_else(|| "整球网格".into());
-        format!(
+        let mut out = format!(
             "ID {} | 瓦片 {} | 经度 {} / 纬度 {}",
             self.pick_id, tile, lon, lat
-        )
+        );
+        if let Some(h) = self.terrain_height_m() {
+            out.push_str(&format!(" | 地形高程 {h:.1} m"));
+        }
+        out
     }
 }
 
@@ -217,6 +241,41 @@ mod tests {
         assert!(state.visible_tiles.is_empty());
         assert_eq!(state.draw_command_count(), 0);
         assert!(state.summary().contains("800×600"));
+    }
+
+    #[test]
+    fn 拾取结果优先使用地形交点() {
+        let c0 = Cartographic {
+            longitude: 1.0,
+            latitude: 0.5,
+            height: 0.0,
+        };
+        let ct = Cartographic {
+            longitude: 1.0,
+            latitude: 0.5,
+            height: 1234.5,
+        };
+        let p0 = DVec3::new(1.0, 2.0, 3.0);
+        let pt = DVec3::new(4.0, 5.0, 6.0);
+        let mut hit = PickResult {
+            pick_id: 7,
+            tile: None,
+            position: Some(p0),
+            cartographic: Some(c0),
+            terrain_position: None,
+            terrain_cartographic: None,
+        };
+        assert_eq!(hit.terrain_height_m(), None);
+        assert_eq!(hit.effective_position(), Some(p0));
+        assert_eq!(hit.effective_cartographic(), Some(c0));
+        assert!(!hit.summary().contains("地形高程"));
+
+        hit.terrain_position = Some(pt);
+        hit.terrain_cartographic = Some(ct);
+        assert_eq!(hit.terrain_height_m(), Some(1234.5));
+        assert_eq!(hit.effective_position(), Some(pt));
+        assert_eq!(hit.effective_cartographic(), Some(ct));
+        assert!(hit.summary().contains("地形高程 1234.5 m"));
     }
 
     #[test]

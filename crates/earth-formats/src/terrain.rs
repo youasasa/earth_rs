@@ -15,17 +15,21 @@
 //! 完全相同的语义，只是省掉了 Cesium 的 `stride` / `elementsPerHeight` /
 //! `isBigEndian`（Rust 侧直接用 `u16`，字节序由 PPM/磁盘层负责）。
 //!
-//! # 与 Cesium 的差异（必须说清，避免误以为已实现完整地形）
+//! # 本模块与逐瓦片版本的分工
 //!
 //! Cesium 的高程图是**每个地形瓦片一张**，瓦片之间靠边界顶点共享 +
 //! `skirtHeight` 裙边消除裂缝，并由 `TerrainProvider` 按 LOD 拉取、
-//! `childTileMask` 控制上采样。这里是一张**覆盖全球的单张高程图**，
-//! 所有 Geographic 瓦片按经纬度查询同一张图：
+//! `childTileMask` 控制上采样。
 //!
-//! - 好处：瓦片边界天然连续，不需要裙边，也不会出现跨层级 T-junction
-//!   处的高程跳变；实现只需纯 CPU，零网络依赖。
-//! - 代价：分辨率是全局固定的，拉近时不会像 Cesium 那样换更细的地形
-//!   瓦片。它是「地形位移能力」的地基，不是完整的 terrain provider。
+//! - [`Heightmap`]（本文件）是一张**覆盖全球的单张高程图**：所有
+//!   Geographic 瓦片按经纬度查询同一张图，经度环绕、纬度钳制。好处是
+//!   边界天然连续、不需要裙边、纯 CPU 零网络依赖；代价是分辨率全局固定，
+//!   拉近时不会换更细的地形瓦片。它是「地形位移能力」的基线。
+//! - [`HeightmapTerrainData`]（[`crate::heightmap_terrain`]）才是逐瓦片版本，
+//!   带 `childTileMask` / `waterMask` / `upsample`，由
+//!   `earth-engine::terrain::TerrainProvider` 按 LOD 拉取并生成带裙边网格。
+//!
+//! 两者共用 [`HeightmapStructure`] 的解码语义，因此 A/B 对比时高程尺度一致。
 //!
 //! 经度方向按 `u` 环绕采样（`-π` 与 `π` 是同一条经线），纬度方向钳制，
 //! 这样 0° 经线与 ±180° 处都不会出现高程不连续带。
@@ -41,6 +45,12 @@
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use crate::FormatError;
+
+// 逐瓦片高程数据与全局高程图同属地基层；放在 `terrain` 命名空间下，
+// 让上层只需要认 `earth_formats::terrain::*`。
+pub use crate::heightmap_terrain::{
+    CHILD_TILE_MASK_ALL, CHILD_TILE_MASK_NONE, HeightmapTerrainData,
+};
 
 /// 量化高程的解码结构，对标 Cesium `HeightmapTerrainData.structure`。
 #[derive(Debug, Clone, Copy, PartialEq)]

@@ -22,6 +22,7 @@ use earth_math::ellipsoid::Ellipsoid;
 use earth_renderer::{GlobeRenderer, OffscreenTarget, RenderContext};
 use earth_streaming::TileId;
 
+use crate::terrain::ray_mesh_intersection;
 use crate::{Engine, EngineConfig, EngineError, FrameState, PickResult};
 
 /// 一个已绑定 GPU 设备的渲染会话。
@@ -194,7 +195,10 @@ impl RenderSession {
     /// 2. 用 [`frame.camera.pick_projection`](earth_math::camera::Camera::pick_projection)
     ///    把视锥缩到该像素，跑 1×1 的 `R32Uint` ID pass（Cesium `Scene.pick`）；
     /// 3. 用 [`frame.camera.pick_ellipsoid`](earth_math::camera::Camera::pick_ellipsoid)
-    ///    做解析椭球求交（Cesium `Globe.pick` / `Camera.pickEllipsoid`）。
+    ///    做解析椭球求交（Cesium `Camera.pickEllipsoid`）；
+    /// 4. 启用逐瓦片 `TerrainProvider` 时，再拿 GPU 命中的那个瓦片网格
+    ///    做射线求交（Cesium `Globe.pick` 口径），得到**真实地形高程**，
+    ///    写入 [`PickResult::terrain_cartographic`]。
     ///
     /// `x`/`y` 是整数像素索引，原点在左上角；内部自动加 0.5 取像素中心，
     /// 与 `pick_ray` / `pick_projection` 的连续窗口坐标口径对齐。
@@ -240,11 +244,30 @@ impl RenderSession {
         let e = Ellipsoid::WGS84;
         let position = frame.camera.pick_ellipsoid(&e, fx, fy);
         let cartographic = position.and_then(|p| e.from_cartesian(p));
+        let tile = tiles.get((id - 1) as usize).copied();
+
+        // Cesium `Globe.pick` 口径：开地形时与命中瓦片的地形网格求交，
+        // 得到带真实高程的交点。只扫主体三角形，排除遮缝用的裙边。
+        let (mut terrain_position, mut terrain_cartographic) = (None, None);
+        if engine.terrain_provider_enabled()
+            && let Some(t) = tile
+            && let Some(mesh) = engine.tile_meshes().mesh_of(t)
+            && let Some((origin, direction)) = frame.camera.pick_ray(fx, fy)
+        {
+            let limit = engine.config().tile_lod.segments.triangle_count();
+            if let Some((p, _)) = ray_mesh_intersection(origin, direction, mesh, limit) {
+                terrain_cartographic = e.from_cartesian(p);
+                terrain_position = Some(p);
+            }
+        }
+
         Ok(Some(PickResult {
             pick_id: id,
-            tile: tiles.get((id - 1) as usize).copied(),
+            tile,
             position,
             cartographic,
+            terrain_position,
+            terrain_cartographic,
         }))
     }
 
@@ -478,6 +501,42 @@ mod tests {
             }
         }
         assert!(non_bg > 1000, "拾取后主画面异常，实际 {non_bg}");
+    }
+
+    #[test]
+    fn 逐瓦片地形拾取返回真实高程且椭球通道不变() {
+        let Some(mut session) = try_session() else {
+            println!("跳过：无可用 GPU");
+            return;
+        };
+        let cfg = EngineConfig::desktop().with_terrain_provider(std::sync::Arc::new(
+            crate::terrain::ProceduralTerrainProvider::desktop(),
+        ));
+        let mut engine = Engine::new(cfg).unwrap();
+        assert!(engine.terrain_provider_enabled());
+        session.upload(&engine).unwrap();
+        let frame = engine.update(320, 240).unwrap();
+
+        let hit = session
+            .pick(&engine, &frame, 160, 120)
+            .unwrap()
+            .expect("画面中心应命中地球");
+        assert!(hit.tile.is_some());
+        // 解析椭球通道保持 Cesium Camera.pickEllipsoid 语义：height = 0
+        assert!(
+            hit.cartographic.unwrap().height.abs() < 1.0,
+            "椭球通道高度应恒为 0"
+        );
+        // Cesium Globe.pick 通道：与地形网格求交，字段存在且有限
+        let h = hit.terrain_height_m().expect("provider 模式应有地形交点");
+        assert!(h.is_finite() && h.abs() < 20_000.0, "地形高程异常：{h}");
+        assert!(hit.terrain_position.is_some());
+        assert!(hit.effective_position().is_some());
+        assert_eq!(hit.effective_cartographic(), hit.terrain_cartographic);
+        assert!(hit.summary().contains("地形高程"));
+
+        // 背景像素不应产生地形高程
+        assert!(session.pick(&engine, &frame, 2, 2).unwrap().is_none());
     }
 
     #[test]

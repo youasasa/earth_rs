@@ -33,10 +33,15 @@ use earth_formats::{
     atlas::{AtlasConfig, AtlasRegion, TileAtlas, UvRect, UvTransform, remap_uv},
     imagery::RgbaImage,
     terrain::Heightmap,
-    tile_mesh::{GeoRect, TileSegments, generate_tile_mesh, generate_tile_mesh_with_terrain},
+    tile_mesh::{
+        GeoRect, TerrainMeshOptions, TileSegments, generate_terrain_tile_mesh, generate_tile_mesh,
+        generate_tile_mesh_with_terrain,
+    },
 };
 use earth_math::ellipsoid::Ellipsoid;
 use earth_streaming::{MAX_LEVEL, TileId, TilingScheme};
+
+use crate::terrain::TerrainProvider;
 
 /// `TileId` → 图集 key 的无碰撞位编码。
 ///
@@ -111,8 +116,11 @@ pub struct TileMeshCache {
     generation: u64,
     max_entries: usize,
     generated_total: u64,
-    /// 可选的全局高程图。启用后所有瓦片网格沿椭球法线抬升。
+    /// 可选的全局高程图（#27 基线）。启用后所有瓦片网格沿椭球法线抬升。
     terrain: Option<Arc<Heightmap>>,
+    /// 可选的逐瓦片地形 provider（#29）。与 `terrain` 互斥：
+    /// 每个瓦片用自己的高程图、裙边与夸张系数生成网格。
+    terrain_provider: Option<Arc<dyn TerrainProvider>>,
 }
 
 impl TileMeshCache {
@@ -128,6 +136,7 @@ impl TileMeshCache {
             max_entries: max_entries.max(1),
             generated_total: 0,
             terrain: None,
+            terrain_provider: None,
         }
     }
 
@@ -172,6 +181,39 @@ impl TileMeshCache {
         self.terrain
             .as_ref()
             .map(|h| (h.min_height(), h.max_height()))
+    }
+
+    /// 启用逐瓦片地形 provider。
+    ///
+    /// 与全局高程图互斥（这里会清掉 `terrain`），并清空已缓存网格：
+    /// 顶点位置、法线、以及带裙边的顶点数都变了，旧 GPU buffer 必须重建。
+    pub fn enable_terrain_provider(&mut self, provider: Arc<dyn TerrainProvider>) {
+        self.terrain = None;
+        self.terrain_provider = Some(provider);
+        self.clear();
+    }
+
+    /// 关闭逐瓦片 provider 并回到椭球面网格。
+    pub fn disable_terrain_provider(&mut self) {
+        self.terrain_provider = None;
+        self.clear();
+    }
+
+    /// 当前是否启用逐瓦片 provider。
+    pub fn terrain_provider_enabled(&self) -> bool {
+        self.terrain_provider.is_some()
+    }
+
+    /// 当前 provider 名称。
+    pub fn terrain_provider_name(&self) -> Option<&str> {
+        self.terrain_provider.as_ref().map(|p| p.name())
+    }
+
+    /// 当前 provider 的裙边高度（米）。
+    pub fn terrain_skirt_height(&self) -> f64 {
+        self.terrain_provider
+            .as_ref()
+            .map_or(0.0, |p| p.skirt_height())
     }
 
     /// 当前图集图像（未启用图集时为 `None`）。
@@ -278,8 +320,9 @@ impl TileMeshCache {
             }
         }
 
-        // 克隆 Arc 而不是借用 self.terrain：循环里还要可变借用 self.meshes。
+        // 克隆 Arc 而不是借用 self 字段：循环里还要可变借用 self.meshes。
         let terrain = self.terrain.clone();
+        let provider = self.terrain_provider.clone();
         let mut created = 0u64;
         for &id in ids {
             let target = self.transforms.get(&id).copied();
@@ -288,9 +331,24 @@ impl TileMeshCache {
                 continue;
             }
             let rect = geographic_rect(id)?;
-            let mut mesh = match terrain.as_deref() {
-                Some(hm) => generate_tile_mesh_with_terrain(ellipsoid, rect, segments, hm)?,
-                None => generate_tile_mesh(ellipsoid, rect, segments)?,
+            let mut mesh = if let Some(p) = provider.as_deref() {
+                // 逐瓦片 provider：每个瓦片用自己的高程图生成带裙边网格。
+                // provider 返回 None 时安全回退椭球面，不整帧失败。
+                match p.request_tile_geometry(id) {
+                    Some(t) => generate_terrain_tile_mesh(
+                        ellipsoid,
+                        rect,
+                        segments,
+                        &t.data,
+                        TerrainMeshOptions::new(p.skirt_height(), p.height_exaggeration())?,
+                    )?,
+                    None => generate_tile_mesh(ellipsoid, rect, segments)?,
+                }
+            } else {
+                match terrain.as_deref() {
+                    Some(hm) => generate_tile_mesh_with_terrain(ellipsoid, rect, segments, hm)?,
+                    None => generate_tile_mesh(ellipsoid, rect, segments)?,
+                }
             };
             if let Some(t) = target {
                 remap_uv(&mut mesh, UvRect::from_geo(rect), &t)?;
@@ -322,6 +380,15 @@ impl TileMeshCache {
     /// 一个瓦片，也不能让整帧渲染因为一个缓存 miss 而崩溃。
     pub fn ordered<'a>(&'a self, ids: &[TileId]) -> Vec<&'a Mesh> {
         ids.iter().filter_map(|id| self.meshes.get(id)).collect()
+    }
+
+    /// 按 `TileId` 取单个缓存网格，供地形射线拾取使用。
+    ///
+    /// 与 [`Self::ordered`] 的区别是保持 `id → mesh` 的对应关系：
+    /// GPU ID pass 命中某个瓦片后，需要拿**那一个**网格做精确求交，
+    /// 用 `ordered` 的下标会依赖可见集顺序，属于隐式耦合。
+    pub fn mesh_of(&self, id: TileId) -> Option<&Mesh> {
+        self.meshes.get(&id)
     }
 
     /// 当前可见集版本号。
@@ -550,5 +617,72 @@ mod tests {
             .map(|m| m.vertices[10].position)
             .collect();
         assert_eq!(before, restored, "关闭地形后逐位回到椭球网格");
+    }
+
+    #[test]
+    fn provider路径生成带裙边网格且静态帧复用() {
+        let mut cache = TileMeshCache::with_defaults();
+        let ids = l2_tiles();
+        let seg = TileSegments::new(4, 4).unwrap();
+        let p = Arc::new(crate::terrain::ProceduralTerrainProvider::desktop());
+        let (v, t) = earth_formats::tile_mesh::terrain_mesh_counts(seg, true);
+        cache.enable_terrain_provider(p);
+        assert!(cache.terrain_provider_enabled());
+        assert_eq!(cache.terrain_provider_name(), Some("procedural-heightmap"));
+        assert_eq!(cache.terrain_skirt_height(), 1000.0);
+        assert!(!cache.terrain_enabled(), "provider 与全局图互斥");
+
+        let created = cache.ensure(&ids, &e(), seg).unwrap();
+        assert_eq!(created, 32);
+        for m in cache.ordered(&ids) {
+            m.validate().unwrap();
+            assert_eq!(m.vertex_count(), v, "应含裙边顶点");
+            assert_eq!(m.triangle_count(), t, "应含裙边三角形");
+        }
+        // 静态帧：可见集不变 → 零新增
+        assert_eq!(cache.ensure(&ids, &e(), seg).unwrap(), 0);
+        let id = ids[5];
+        assert_eq!(cache.mesh_of(id).unwrap().vertex_count(), v);
+        assert!(
+            cache
+                .mesh_of(TileId::new(TilingScheme::Geographic, 9, 0, 0).unwrap())
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn provider关闭后回到椭球网格() {
+        let mut cache = TileMeshCache::with_defaults();
+        let ids = l2_tiles();
+        let seg = TileSegments::new(4, 4).unwrap();
+        cache.enable_terrain_provider(Arc::new(
+            crate::terrain::ProceduralTerrainProvider::desktop(),
+        ));
+        cache.ensure(&ids, &e(), seg).unwrap();
+        let (with_skirt_v, _) = earth_formats::tile_mesh::terrain_mesh_counts(seg, true);
+        assert_eq!(cache.mesh_of(ids[0]).unwrap().vertex_count(), with_skirt_v);
+
+        cache.disable_terrain_provider();
+        assert!(!cache.terrain_provider_enabled());
+        assert!(cache.is_empty());
+        cache.ensure(&ids, &e(), seg).unwrap();
+        assert_eq!(
+            cache.mesh_of(ids[0]).unwrap().vertex_count(),
+            seg.vertex_count()
+        );
+    }
+
+    #[test]
+    fn 椭球provider不改变网格顶点数() {
+        let mut cache = TileMeshCache::with_defaults();
+        let ids = l2_tiles();
+        let seg = TileSegments::new(4, 4).unwrap();
+        cache
+            .enable_terrain_provider(Arc::new(crate::terrain::EllipsoidTerrainProvider::desktop()));
+        assert_eq!(cache.terrain_skirt_height(), 0.0);
+        cache.ensure(&ids, &e(), seg).unwrap();
+        let (v, t) = earth_formats::tile_mesh::terrain_mesh_counts(seg, false);
+        assert_eq!(cache.mesh_of(ids[0]).unwrap().vertex_count(), v);
+        assert_eq!(cache.mesh_of(ids[0]).unwrap().triangle_count(), t);
     }
 }

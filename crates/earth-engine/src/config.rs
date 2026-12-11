@@ -19,6 +19,7 @@ use earth_renderer::CapabilityTier;
 use earth_streaming::{MAX_LEVEL, TilingScheme};
 
 use crate::EngineError;
+use crate::terrain::TerrainProvider;
 
 /// 分块 LOD 配置。
 ///
@@ -116,7 +117,11 @@ impl Default for TileLodConfig {
 }
 
 /// 引擎配置。
-#[derive(Debug, Clone, PartialEq)]
+///
+/// `PartialEq` 手写实现（而不是 derive）：`terrain_provider` 是
+/// `Arc<dyn TerrainProvider>`，trait 对象无法按值比较，用
+/// [`TerrainProvider::fingerprint`] 的配置指纹代替。
+#[derive(Debug, Clone)]
 pub struct EngineConfig {
     /// 地球椭球。
     pub ellipsoid: Ellipsoid,
@@ -155,6 +160,35 @@ pub struct EngineConfig {
     /// 实例方法上，是为了让窗口模式（`earth-platform` 自己构造 `Engine`）
     /// 也能拿到同一份地形开关。
     pub terrain: Option<Arc<Heightmap>>,
+    /// 可选的逐瓦片地形 provider（对标 Cesium `TerrainProvider`）。
+    ///
+    /// 与 `terrain`（单张全局高程图）**互斥**：启用后每个瓦片有自己的
+    /// `HeightmapTerrainData`、`childTileMask` 上采样链与裙边网格。
+    /// 放在配置里而不是 `Engine` 实例方法上，是为了让窗口模式
+    /// （`earth-platform` 自己构造 `Engine`）也能拿到同一份开关。
+    pub terrain_provider: Option<Arc<dyn TerrainProvider>>,
+}
+
+fn provider_fingerprint(p: &Option<Arc<dyn TerrainProvider>>) -> Option<u64> {
+    p.as_ref().map(|p| p.fingerprint())
+}
+
+impl PartialEq for EngineConfig {
+    fn eq(&self, other: &Self) -> bool {
+        self.ellipsoid == other.ellipsoid
+            && self.segments == other.segments
+            && self.base_color == other.base_color
+            && self.capability_tier == other.capability_tier
+            && self.cache_bytes == other.cache_bytes
+            && self.max_in_flight == other.max_in_flight
+            && self.max_queued == other.max_queued
+            && self.max_screen_space_error == other.max_screen_space_error
+            && self.imagery_path == other.imagery_path
+            && self.tile_lod == other.tile_lod
+            && self.terrain == other.terrain
+            && provider_fingerprint(&self.terrain_provider)
+                == provider_fingerprint(&other.terrain_provider)
+    }
 }
 
 impl EngineConfig {
@@ -172,6 +206,7 @@ impl EngineConfig {
             imagery_path: None,
             tile_lod: TileLodConfig::desktop(),
             terrain: None,
+            terrain_provider: None,
         };
         c.validate()?;
         Ok(c)
@@ -212,6 +247,20 @@ impl EngineConfig {
             ));
         }
         self.tile_lod.validate()?;
+        if self.terrain.is_some() && self.terrain_provider.is_some() {
+            return Err(EngineError::InvalidConfig(
+                "全局高程图与逐瓦片 TerrainProvider 互斥，只能启用其一".into(),
+            ));
+        }
+        if let Some(p) = &self.terrain_provider
+            && p.max_level() < self.tile_lod.max_level
+        {
+            return Err(EngineError::InvalidConfig(format!(
+                "地形 provider 最大层级 {} 小于 LOD 最大层级 {}",
+                p.max_level(),
+                self.tile_lod.max_level
+            )));
+        }
         Ok(())
     }
 
@@ -278,6 +327,7 @@ impl EngineConfig {
     /// 都不变。`Engine::new` 会据此重建瓦片网格缓存。
     pub fn with_heightmap(mut self, heightmap: Arc<Heightmap>) -> Self {
         self.terrain = Some(heightmap);
+        self.terrain_provider = None;
         self
     }
 
@@ -287,11 +337,29 @@ impl EngineConfig {
         self
     }
 
+    /// 启用逐瓦片地形 provider（与全局高程图互斥，会清掉 `terrain`）。
+    pub fn with_terrain_provider(mut self, provider: Arc<dyn TerrainProvider>) -> Self {
+        self.terrain = None;
+        self.terrain_provider = Some(provider);
+        self
+    }
+
+    /// 关闭逐瓦片 provider，回到椭球面网格。
+    pub fn without_terrain_provider(mut self) -> Self {
+        self.terrain_provider = None;
+        self
+    }
+
     /// 当前高程图的 `(最低, 最高)` 高程（米），未启用时为 `None`。
     pub fn terrain_range(&self) -> Option<(f64, f64)> {
         self.terrain
             .as_ref()
             .map(|h| (h.min_height(), h.max_height()))
+    }
+
+    /// 当前逐瓦片 provider 名称，未启用时为 `None`。
+    pub fn terrain_provider_name(&self) -> Option<&str> {
+        self.terrain_provider.as_ref().map(|p| p.name())
     }
 }
 

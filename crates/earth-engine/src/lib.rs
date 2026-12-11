@@ -41,6 +41,7 @@
 //! | [`engine`] | 装配场景树、剔除、录制、四叉树 LOD 与流式调度 |
 //! | [`tiles`] | 瓦片网格缓存：按可见集增量生成 / 裁剪，边界逐位无缝 |
 //! | [`online_tiles`] | 在线影像瓦片：Mercator→Geographic 重投影、请求计划、数据源 trait |
+//! | [`terrain`] | 逐瓦片 `TerrainProvider`、`childTileMask` 上采样、地形射线拾取 |
 //! | [`session`] | GPU 设备、网格上传、离屏/窗口绘制 |
 //!
 //! # 快速使用
@@ -73,6 +74,7 @@ pub mod frame;
 pub mod online_tiles;
 pub mod orbit;
 pub mod session;
+pub mod terrain;
 pub mod tiles;
 
 pub use config::{EngineConfig, TileLodConfig};
@@ -84,6 +86,10 @@ pub use online_tiles::{
 };
 pub use orbit::{MAX_PAN_LATITUDE, MAX_PITCH, MIN_PITCH, OrbitCamera};
 pub use session::RenderSession;
+pub use terrain::{
+    EllipsoidTerrainProvider, ProceduralTerrainProvider, TerrainProvider, TerrainTile,
+    estimated_level_zero_geometric_error, ray_mesh_intersection,
+};
 pub use tiles::{TileMeshCache, geographic_rect};
 
 use earth_formats::FormatError;

@@ -174,6 +174,13 @@ impl Engine {
         {
             tile_meshes.enable_terrain(Arc::clone(heightmap));
         }
+        // 逐瓦片 provider 与全局高程图在 EngineConfig::validate 里已互斥；
+        // 这里仍然只在启用 LOD 时接线，保证单网格基线不受影响。
+        if config.tile_lod.enabled
+            && let Some(provider) = &config.terrain_provider
+        {
+            tile_meshes.enable_terrain_provider(Arc::clone(provider));
+        }
 
         Ok(Self {
             config,
@@ -298,6 +305,30 @@ impl Engine {
     /// 当前高程图的 `(最低, 最高)` 高程（米），未启用时为 `None`。
     pub fn terrain_range(&self) -> Option<(f64, f64)> {
         self.tile_meshes.terrain_range()
+    }
+
+    /// 启用逐瓦片地形 provider（与 `with_terrain` 的全局高程图互斥）。
+    pub fn with_terrain_provider(
+        mut self,
+        provider: std::sync::Arc<dyn crate::TerrainProvider>,
+    ) -> Self {
+        self.tile_meshes.enable_terrain_provider(provider);
+        self
+    }
+
+    /// 当前是否启用逐瓦片 provider。
+    pub fn terrain_provider_enabled(&self) -> bool {
+        self.tile_meshes.terrain_provider_enabled()
+    }
+
+    /// 当前逐瓦片 provider 名称。
+    pub fn terrain_provider_name(&self) -> Option<&str> {
+        self.tile_meshes.terrain_provider_name()
+    }
+
+    /// 当前 provider 的裙边高度（米）。
+    pub fn terrain_skirt_height(&self) -> f64 {
+        self.tile_meshes.terrain_skirt_height()
     }
 
     /// 注入按瓦片影像数据源。
