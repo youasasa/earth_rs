@@ -368,7 +368,9 @@ version = "0.1.0"
 dependencies = [
  "earth-core",
  "earth-engine",
+ "earth-formats",
  "earth-renderer",
+ "earth-streaming",
  "log",
  "thiserror 2.0.21",
  "wgpu",

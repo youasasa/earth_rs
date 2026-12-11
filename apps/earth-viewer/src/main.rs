@@ -23,20 +23,29 @@
 //! PPM（P6）是一个几十行的无损格式，零额外依赖。
 //! 加 `png` / `image` 会拉长编译时间，而这里的目的只是「看一眼对不对」。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 use earth_core::compat::{CESIUM_BASELINE, CESIUM_BASELINE_COMMIT};
 use earth_core::conventions::{axes, ellipsoid, precision};
-use earth_engine::{Engine, EngineConfig, RenderSession};
+use earth_engine::{
+    Engine, EngineConfig, FrameState, RenderSession, extent_from_rect, geographic_rect,
+};
 use earth_formats::sphere;
 use earth_math::ellipsoid::{Cartographic, Ellipsoid};
-use earth_platform::{Platform, WindowConfig};
+use earth_platform::{DiskMosaicTileSource, DiskTileCache, Platform, WindowConfig};
 use earth_renderer::{CapabilityTier, RenderContext};
-use earth_streaming::{TilingScheme, tile_at};
+use earth_streaming::{TilingScheme, arcgis_world_imagery, tile_at};
 
 /// 在线影像资源路径（由 `tools/fetch_imagery.py` 从 Esri World Imagery 获取）。
 const IMAGERY_FILE: &str = "assets/earth_equirect.ppm";
+/// 按瓦片在线影像的磁盘缓存根目录。
+const TILE_CACHE_DIR: &str = "assets/tiles";
+/// 批量抓取脚本与临时 spec 文件。
+#[cfg(not(target_arch = "wasm32"))]
+const FETCH_SCRIPT: &str = "tools/fetch_tiles.py";
+const FETCH_SPEC: &str = "assets/tiles/_fetch.tsv";
 
 fn main() {
     if let Err(e) = dispatch() {
@@ -91,10 +100,17 @@ fn print_usage() {
     println!("  cargo run -p earth-viewer -- bench [N] [W] [H]    性能基准（LOD vs 单网格 A/B）");
     println!("  cargo run -p earth-viewer -- help                 本帮助");
     println!();
-    println!("环境变量 EARTH_NO_LOD=1 可关闭分块 LOD，用于同机 A/B 出图对比。");
+    println!("环境变量：");
+    println!("  EARTH_NO_LOD=1     关闭分块 LOD（单网格基线）");
+    println!("  EARTH_NO_ATLAS=1   关闭按瓦片图集（共享整幅贴图）");
+    println!("  EARTH_ONLINE=1     接入按瓦片在线影像（Esri World Imagery）");
     println!();
     println!("可选：python tools/fetch_imagery.py 从在线 GIS 获取真实卫星影像，");
     println!("      生成 {IMAGERY_FILE}；文件不存在时自动回退程序化离线底图。");
+    println!();
+    println!("按瓦片在线影像：EARTH_ONLINE=1 cargo run -p earth-viewer -- render 1200 800");
+    println!("      首次会调 tools/fetch_tiles.py 批量下载 Mercator 瓦片到 {TILE_CACHE_DIR}，");
+    println!("      经重投影写入图集 slot；之后 window / bench 直接命中缓存，可离线运行。");
 }
 
 /// 探测在线影像资源。文件不存在时返回 `None`，引擎会自动回退。
@@ -138,6 +154,108 @@ fn apply_env_overrides(config: EngineConfig) -> EngineConfig {
         out.tile_lod = lod;
     }
     out
+}
+
+/// `EARTH_ONLINE=1` 时构造按瓦片的 Esri World Imagery 数据源。
+///
+/// 数据源本身不发网络请求：它由 `DiskMosaicTileSource` 读磁盘缓存、
+/// 拼 Mercator mosaic 并重投影成 Geographic 瓦片。批量下载由
+/// [`prefetch_tiles`] 调 `tools/fetch_tiles.py` 完成。
+fn online_source() -> Option<Arc<DiskMosaicTileSource>> {
+    std::env::var_os("EARTH_ONLINE")?;
+    println!("  在线瓦片：Esri World Imagery（Web Mercator → Geographic 重投影）");
+    println!("            缓存目录 {TILE_CACHE_DIR}");
+    Some(Arc::new(DiskMosaicTileSource::new(
+        arcgis_world_imagery(),
+        DiskTileCache::new(TILE_CACHE_DIR),
+        128,
+    )))
+}
+
+/// 把数据源注入引擎。未启用时构造过程与旧路径逐字相同。
+fn build_engine(
+    config: EngineConfig,
+    source: &Option<Arc<DiskMosaicTileSource>>,
+) -> Result<Engine, Box<dyn std::error::Error>> {
+    let mut engine = Engine::new(config)?;
+    if let Some(s) = source {
+        engine = engine.with_tile_source(s.clone());
+    }
+    Ok(engine)
+}
+
+/// 按当前帧的可见瓦片批量预取缺失的 Mercator 瓦片。
+///
+/// 返回「需要下载」的张数（>0 表示缓存内容可能变了，调用方应
+/// `invalidate_tile_imagery()` 让下一帧重新装配）。已缓存的会被跳过，
+/// 所以第二次运行几乎是零请求。
+fn prefetch_tiles(
+    source: &DiskMosaicTileSource,
+    frame: &FrameState,
+) -> Result<usize, Box<dyn std::error::Error>> {
+    let mut plan: Vec<(String, String)> = Vec::new();
+    for &tile in &frame.visible_tiles {
+        let extent = extent_from_rect(geographic_rect(tile)?)?;
+        for (id, url) in source.missing_plan(tile, extent)? {
+            plan.push((id.to_path(), url));
+        }
+    }
+    plan.sort();
+    plan.dedup();
+    if plan.is_empty() {
+        println!("  在线瓦片：全部命中磁盘缓存，无需下载");
+        return Ok(0);
+    }
+    let spec = PathBuf::from(FETCH_SPEC);
+    if let Some(parent) = spec.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let body = plan
+        .iter()
+        .map(|(p, u)| format!("{p}\t{u}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(&spec, body)?;
+    println!(
+        "  在线瓦片：{} 张待下载（并发 6，单次 HTTP 超时 12s）",
+        plan.len()
+    );
+    run_fetch_script(&spec, TILE_CACHE_DIR)?;
+    Ok(plan.len())
+}
+
+/// 启动 Python 批量抓取脚本（仅原生目标）。
+#[cfg(not(target_arch = "wasm32"))]
+fn run_fetch_script(spec: &Path, root: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let script = PathBuf::from(FETCH_SCRIPT);
+    if !script.is_file() {
+        return Err(format!("抓取脚本不存在：{}", script.display()).into());
+    }
+    let script_s = script.to_string_lossy().to_string();
+    let spec_s = spec.to_string_lossy().to_string();
+    let mut last_launch_error = String::new();
+    // Windows 上解释器可能是 `python` / `py -3` / `python3`，逐个尝试启动。
+    for (prog, prefix) in [
+        ("python", Vec::<&str>::new()),
+        ("py", vec!["-3"]),
+        ("python3", Vec::<&str>::new()),
+    ] {
+        let mut cmd = std::process::Command::new(prog);
+        cmd.args(prefix.iter().copied());
+        cmd.args([script_s.as_str(), spec_s.as_str(), root, "12"]);
+        match cmd.status() {
+            Ok(status) if status.success() => return Ok(()),
+            Ok(status) => return Err(format!("抓取脚本失败：{prog} 退出码 {status}").into()),
+            Err(e) => last_launch_error = format!("{prog} 启动失败：{e}"),
+        }
+    }
+    Err(format!("无法启动 Python 抓取脚本：{last_launch_error}").into())
+}
+
+/// wasm 目标没有子进程，明确报错而不是静默跳过在线影像。
+#[cfg(target_arch = "wasm32")]
+fn run_fetch_script(_spec: &Path, _root: &str) -> Result<(), Box<dyn std::error::Error>> {
+    Err("wasm 目标不能启动子进程抓取瓦片；请在桌面端运行或预置磁盘缓存".into())
 }
 
 /// 自检模式：不需要 GPU，也不需要窗口。
@@ -281,6 +399,7 @@ fn run_bench(frames: usize, width: u32, height: u32) -> Result<(), Box<dyn std::
     println!();
     println!("性能基准：{frames} 帧 @ {width}×{height}（同机同口径 A/B）");
     println!("==================================================");
+    let source = online_source();
 
     for (label, lod_enabled) in [("分块 LOD", true), ("单网格基线", false)] {
         let base = EngineConfig::desktop().with_segments(sphere::SphereSegments::new(96, 48)?)?;
@@ -290,8 +409,14 @@ fn run_bench(frames: usize, width: u32, height: u32) -> Result<(), Box<dyn std::
         } else {
             base.without_tile_lod()
         };
-        let mut engine = Engine::new(config)?;
+        let mut engine = build_engine(config, &source)?;
         let mut session = RenderSession::new(engine.config(), width, height)?;
+        if let Some(src) = &source {
+            let probe = engine.update(width, height)?;
+            if prefetch_tiles(src, &probe)? > 0 {
+                engine.invalidate_tile_imagery();
+            }
+        }
         session.upload(&engine)?;
 
         // 预热：排除首次管线编译与瓦片网格生成的冷启动开销。
@@ -332,13 +457,23 @@ fn run_bench(frames: usize, width: u32, height: u32) -> Result<(), Box<dyn std::
             (cpu_ms + draw_ms) / n
         );
         println!(
-            "    可见瓦片 {} | draw call {} | 三角形 {} | 最深 L{} | 缓存网格 {} | 末帧新生成 {}",
+            "    可见瓦片 {} | draw call {} | 三角形 {} | 最深 L{} | 缓存网格 {} | 末帧新生成 {} | 在线瓦片 {} | 脏区 {}",
             f.stats.visible_tiles,
             session.tile_count(),
             session.total_index_count() / 3,
             f.stats.lod_max_level,
             engine.tile_meshes().len(),
             f.stats.tiles_generated,
+            f.stats.online_tiles_delivered,
+            f.stats.dirty_atlas_regions,
+        );
+        println!(
+            "    纹理上传策略：{}",
+            if f.stats.dirty_atlas_regions > 0 {
+                "按脏 slot 增量 write_texture"
+            } else {
+                "静态帧零上传（或全量基线）"
+            }
         );
     }
 
@@ -368,7 +503,8 @@ fn render_to_file(
     let config = EngineConfig::desktop().with_segments(sphere::SphereSegments::new(96, 48)?)?;
     println!("离屏渲染 {width}×{height}");
     let config = apply_env_overrides(with_imagery(config));
-    let mut engine = Engine::new(config)?;
+    let source = online_source();
+    let mut engine = build_engine(config, &source)?;
     if let Some((lon, lat)) = view {
         engine.camera_mut().set_center_degrees(lon, lat)?;
         println!("  视角中心：{lon:.2}°, {lat:.2}°");
@@ -380,6 +516,24 @@ fn render_to_file(
     }
 
     session.upload(&engine)?;
+    if let Some(src) = &source {
+        // 先跑一帧拿到可见集，据此批量预取缺失的 Mercator 瓦片。
+        let probe = engine.update(width, height)?;
+        if prefetch_tiles(src, &probe)? > 0 {
+            engine.invalidate_tile_imagery();
+            println!("  在线瓦片：已触发下一帧重新装配");
+        }
+        // 渐次装配：`max_in_flight=6`，一帧只完成 6 个请求，需要几帧
+        // 才能把 19 个可见瓦片全部换成在线影像。这些帧**不渲染**，
+        // 正好走 `atlas_dirty_since` 的跨帧合并路径；最终帧一次上传。
+        for _ in 0..8 {
+            engine.update(width, height)?;
+        }
+        println!(
+            "  在线瓦片：已装配 {} 个可见瓦片（渐次加载完成）",
+            engine.delivered_tile_count()
+        );
+    }
     let frame = engine.update(width, height)?;
     println!("  {}", frame.summary());
 
@@ -411,7 +565,18 @@ fn run_window_mode() -> Result<(), Box<dyn std::error::Error>> {
     println!("  左键拖拽 = 旋转地球（改变视线中心，看到不同大陆）");
     println!("  右键拖拽 = 调整方位 / 俯仰，滚轮 = 缩放，Esc = 退出");
     let engine_config = apply_env_overrides(with_imagery(EngineConfig::desktop()));
-    earth_platform::run_window(WindowConfig::desktop(), engine_config)?;
+    let source = online_source();
+    if let Some(src) = &source {
+        // 预取默认视角需要的瓦片，窗口起来后首帧就能看到在线影像。
+        // 相机转动后新进入视野的瓦片若没缓存，会保留离线裁切的占位，
+        // 与 Cesium「未到达的瓦片用地表兜底」一致。
+        let mut probe = build_engine(engine_config.clone(), &Some(Arc::clone(src)))?;
+        let frame = probe.update(1280, 720)?;
+        prefetch_tiles(src, &frame)?;
+    }
+    let dyn_source: Option<Arc<dyn earth_engine::TileDataSource>> =
+        source.map(|s| s as Arc<dyn earth_engine::TileDataSource>);
+    earth_platform::run_window(WindowConfig::desktop(), engine_config, dyn_source)?;
     Ok(())
 }
 

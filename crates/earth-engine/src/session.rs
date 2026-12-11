@@ -86,17 +86,38 @@ impl RenderSession {
     ///
     /// 关闭分块 LOD 时什么都不做，`upload` 上传的整球网格保持不变。
     pub fn sync_tiles(&mut self, engine: &Engine, frame: &FrameState) -> Result<(), EngineError> {
+        // 影像同步必须**独立于**几何同步：在线瓦片可能在可见集完全不变
+        // 时到达。若把这段放在 `tile_generation` 判断之后，会出现
+        // 「瓦片数据到了但画面一直不更新」的静默 bug。
+        if self.imagery_generation != engine.atlas_generation() {
+            // 按版本回溯，而不是直接用 `frame.dirty_atlas_regions`：
+            // 连续多帧 update 却不渲染（在线瓦片渐次加载）时，帧快照
+            // 里的「本帧脏区」会丢掉中间帧的内容。`dirty_since` 把
+            // 上次上传之后的所有写入合并成一组矩形，一次传完。
+            match engine.atlas_dirty_since(self.imagery_generation) {
+                Some(regions) => {
+                    // 空列表也要走一次：函数会先检查尺寸，尺寸变了就
+                    // 全量重建（例如从整幅贴图切回图集）。
+                    self.renderer.update_imagery_regions(
+                        &self.ctx,
+                        engine.active_imagery(),
+                        &regions,
+                    )?;
+                }
+                None => {
+                    // 历史被截断 / 未启用图集：安全降级为整张重传。
+                    self.renderer
+                        .update_imagery(&self.ctx, engine.active_imagery())?;
+                }
+            }
+            self.imagery_generation = engine.atlas_generation();
+        }
+
         if !engine.config().tile_lod.enabled {
             return Ok(());
         }
         if self.tile_generation == engine.tile_generation() {
             return Ok(());
-        }
-        // 图集内容随可见集变化：尺寸固定，原地写纹理即可。
-        if self.imagery_generation != engine.atlas_generation() {
-            self.renderer
-                .update_imagery(&self.ctx, engine.active_imagery())?;
-            self.imagery_generation = engine.atlas_generation();
         }
 
         let meshes = engine.tile_meshes().ordered(&frame.visible_tiles);

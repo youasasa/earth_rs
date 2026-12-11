@@ -18,7 +18,7 @@ use std::f64::consts::{FRAC_PI_2, PI};
 
 use earth_formats::{
     Mesh,
-    atlas::{AtlasConfig, TileAtlas, UvRect, UvTransform, remap_uv},
+    atlas::{AtlasConfig, AtlasRegion, TileAtlas, UvRect, UvTransform, remap_uv},
     imagery::RgbaImage,
     sphere,
     tile_mesh::{GeoRect, TileSegments, generate_tile_mesh},
@@ -122,6 +122,31 @@ fn color_buckets(pixels: &[u8]) -> usize {
         seen[(r << 6) | (g << 3) | b] = true;
     }
     seen.iter().filter(|&&v| v).count()
+}
+
+/// 球内（与清屏色明显不同）像素的平均 **RGB**。
+///
+/// 读回是 BGRA8 sRGB，所以 R 在索引 2、B 在索引 0。
+fn mean_rgb(pixels: &[u8]) -> (f64, f64, f64) {
+    const BG: [f64; 3] = [69.0, 48.0, 39.0]; // B, G, R
+    let mut sum = [0f64; 3];
+    let mut n = 0f64;
+    for px in pixels.as_chunks::<4>().0 {
+        let dist = ((f64::from(px[0]) - BG[0]).powi(2)
+            + (f64::from(px[1]) - BG[1]).powi(2)
+            + (f64::from(px[2]) - BG[2]).powi(2))
+        .sqrt();
+        if dist > 20.0 {
+            sum[0] += f64::from(px[2]); // R
+            sum[1] += f64::from(px[1]); // G
+            sum[2] += f64::from(px[0]); // B
+            n += 1.0;
+        }
+    }
+    if n == 0.0 {
+        return (0.0, 0.0, 0.0);
+    }
+    (sum[0] / n, sum[1] / n, sum[2] / n)
 }
 
 #[test]
@@ -325,4 +350,84 @@ fn 图集模式下每个瓦片采样各自的slot() {
         atlas_buckets > single_buckets * 2,
         "各瓦片应采样不同 slot（多 {atlas_buckets} / 单 {single_buckets}）"
     );
+}
+
+#[test]
+fn 局部上传只更新脏slot区域() {
+    let Some(ctx) = try_ctx() else {
+        println!("跳过：无可用 GPU");
+        return;
+    };
+    let cam = camera_over_earth();
+    let mut r = GlobeRenderer::new(&ctx, W, H).unwrap();
+    setup(&r, &ctx, &cam);
+
+    let mut atlas = TileAtlas::new(AtlasConfig::new(16, 2, 4).unwrap()).unwrap();
+    let keys: Vec<u64> = (0..8).collect();
+    let rects = vec![
+        UvRect {
+            u0: 0.0,
+            v0: 0.0,
+            u1: 0.5,
+            v1: 0.5,
+        };
+        8
+    ];
+    let src = RgbaImage::solid(4, 4, [0, 0, 0, 255]).unwrap();
+    atlas.ensure(&keys, &rects, &src).unwrap();
+    let slot = atlas.slot_of(keys[0]).unwrap();
+    let t = atlas.transform(keys[0]).unwrap();
+
+    // 所有 8 段网格都重映射到同一个 slot：画面颜色完全由该 slot 决定，
+    // 于是「局部上传是否生效」可以用整体平均色直接判定。
+    let geo = global_rects();
+    let mut meshes = global_tiles();
+    for (i, m) in meshes.iter_mut().enumerate() {
+        remap_uv(m, UvRect::from_geo(geo[i]), &t).unwrap();
+    }
+    let refs: Vec<&Mesh> = meshes.iter().collect();
+    r.upload_tiles(&ctx, &refs, COLOR).unwrap();
+
+    let full = UvRect {
+        u0: 0.0,
+        v0: 0.0,
+        u1: 1.0,
+        v1: 1.0,
+    };
+    let red = RgbaImage::solid(4, 4, [220, 30, 30, 255]).unwrap();
+    atlas.write_slot(slot, full, &red).unwrap();
+    let gen_red = atlas.generation();
+    r.set_imagery(&ctx, atlas.image()).unwrap();
+    let base = mean_rgb(&render_pixels(&ctx, &r, &cam));
+    assert!(base.0 > base.2 + 30.0, "初始应为红色主导：{base:?}");
+
+    // 只改 CPU 侧图集、不通知 GPU：画面必须保持红色。
+    let blue = RgbaImage::solid(4, 4, [30, 30, 220, 255]).unwrap();
+    atlas.write_slot(slot, full, &blue).unwrap();
+    let unchanged = mean_rgb(&render_pixels(&ctx, &r, &cam));
+    assert!(
+        (unchanged.0 - base.0).abs() < 6.0 && (unchanged.2 - base.2).abs() < 6.0,
+        "CPU 改图集不应自动改变 GPU 纹理：{unchanged:?} vs {base:?}"
+    );
+
+    // 按版本回溯只得到这一个 slot 的脏区域，局部上传后整体变蓝。
+    let regions = atlas.dirty_since(gen_red).unwrap();
+    assert_eq!(regions.len(), 1);
+    assert_eq!(regions[0], atlas.slot_region(slot));
+    r.update_imagery_regions(&ctx, atlas.image(), &regions)
+        .unwrap();
+    let updated = mean_rgb(&render_pixels(&ctx, &r, &cam));
+    assert!(
+        updated.2 > updated.0 + 30.0,
+        "局部上传后应为蓝色主导：{updated:?}"
+    );
+
+    // 越界脏区域必须被安全拒绝，而不是越界写纹理。
+    let bad = [AtlasRegion {
+        x: 1000,
+        y: 1000,
+        width: 4,
+        height: 4,
+    }];
+    assert!(r.update_imagery_regions(&ctx, atlas.image(), &bad).is_err());
 }

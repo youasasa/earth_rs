@@ -44,11 +44,13 @@
 //! | [`window`] | 窗口配置与平台无关事件、输入换算 |
 //! | [`surface`] | Surface 格式/呈现模式选择与配置 |
 //! | [`executor`] | 任务执行器 trait 与内联/线程实现 |
+//! | [`tiles`] | 在线影像瓦片磁盘缓存与 `TileDataSource` 实现 |
 //! | [`native`]（仅非 wasm） | winit 事件循环与窗口渲染 |
 //! | [`web`]（仅 wasm） | Web 后端状态占位 |
 
 pub mod executor;
 pub mod surface;
+pub mod tiles;
 pub mod window;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -61,6 +63,7 @@ pub use surface::{
     SurfaceInfo, SurfaceOptions, choose_present_mode, choose_surface_format, configure_surface,
     validate_surface_size,
 };
+pub use tiles::{DiskMosaicTileSource, DiskTileCache, POLAR_ICE};
 pub use window::{
     AppEvent, DRAG_ROTATION_PER_PIXEL, WindowConfig, ZOOM_BASE, drag_to_rotation,
     scroll_to_zoom_factor,
@@ -163,8 +166,12 @@ impl Platform {
 /// 在 Web 目标上返回 [`PlatformError::WebBackendNotReady`]，
 /// 保证 API 在所有平台一致，而不是让函数消失。
 #[cfg(not(target_arch = "wasm32"))]
-pub fn run_window(config: WindowConfig, engine_config: EngineConfig) -> Result<(), PlatformError> {
-    native::run_window(config, engine_config)
+pub fn run_window(
+    config: WindowConfig,
+    engine_config: EngineConfig,
+    source: Option<std::sync::Arc<dyn earth_engine::TileDataSource>>,
+) -> Result<(), PlatformError> {
+    native::run_window(config, engine_config, source)
 }
 
 /// Web 目标上的窗口入口（占位）。
@@ -172,6 +179,7 @@ pub fn run_window(config: WindowConfig, engine_config: EngineConfig) -> Result<(
 pub fn run_window(
     _config: WindowConfig,
     _engine_config: EngineConfig,
+    _source: Option<std::sync::Arc<dyn earth_engine::TileDataSource>>,
 ) -> Result<(), PlatformError> {
     web::run_web()
 }
@@ -222,6 +230,10 @@ pub enum PlatformError {
     /// 任务投递失败。
     #[error("任务投递失败：{0}")]
     Executor(String),
+
+    /// 瓦片缓存 I/O 失败。
+    #[error("瓦片缓存 I/O 失败：{0}")]
+    TileIo(String),
 }
 
 #[cfg(test)]

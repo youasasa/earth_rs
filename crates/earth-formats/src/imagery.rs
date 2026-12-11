@@ -142,6 +142,22 @@ impl RgbaImage {
             .map_err(|e| FormatError::MissingResource(format!("{}：{e}", path.display())))?;
         parse_ppm(&bytes)
     }
+
+    /// 编码成 P6 PPM 字节（RGB，8 bit）。
+    ///
+    /// 流式调度器的缓存存的是**字节**，在线瓦片到达后需要一种能自解析、
+    /// 又能直接落磁盘的格式。复用项目已有的 PPM 解析链路，零新增依赖。
+    /// Alpha 通道被丢弃（影像瓦片都是不透明的），解码时补回 255。
+    pub fn to_ppm(&self) -> Vec<u8> {
+        let header = format!("P6\n{} {}\n255\n", self.width, self.height);
+        let mut out =
+            Vec::with_capacity(header.len() + self.width as usize * self.height as usize * 3);
+        out.extend_from_slice(header.as_bytes());
+        for px in self.data.as_chunks::<4>().0 {
+            out.extend_from_slice(&px[..3]);
+        }
+        out
+    }
 }
 
 /// 校验尺寸并算像素数。

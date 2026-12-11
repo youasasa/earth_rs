@@ -12,6 +12,8 @@ thiserror.workspace = true
 wgpu.workspace = true
 
 earth-core.workspace = true
+earth-formats.workspace = true
+earth-streaming.workspace = true
 earth-renderer.workspace = true
 earth-engine.workspace = true
 

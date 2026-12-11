@@ -33,7 +33,7 @@
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
-use earth_formats::{Mesh, imagery::RgbaImage};
+use earth_formats::{Mesh, atlas::AtlasRegion, imagery::RgbaImage};
 use wgpu::util::DeviceExt;
 
 use crate::context::RenderContext;
@@ -580,6 +580,40 @@ impl GlobeRenderer {
         write_rgba_texture(ctx, &self.imagery_texture, image)
     }
 
+    /// 只把 `regions` 里的像素矩形写入已存在的影像纹理。
+    ///
+    /// 图集模式下相机移动通常只影响几个 slot，整张 2176×2176 纹理约
+    /// 19 MB；按 68×68 的脏矩形上传只有几十 KB。这里**不重建 texture
+    /// 与 bind group**，只发若干次带 `origin` 的 `write_texture`。
+    ///
+    /// 尺寸不匹配（首次绑定、切换到整幅贴图）时退回
+    /// [`Self::set_imagery`] 做一次全量重建，保证不会出现「只写了一小块、
+    /// 其余还是黑」的状态。
+    pub fn update_imagery_regions(
+        &mut self,
+        ctx: &RenderContext,
+        image: &RgbaImage,
+        regions: &[AtlasRegion],
+    ) -> Result<(), RenderError> {
+        if self.imagery_size != (image.width(), image.height()) {
+            return self.set_imagery(ctx, image);
+        }
+        let (w, h) = self.imagery_size;
+        for r in regions {
+            if r.width == 0 || r.height == 0 {
+                continue;
+            }
+            if r.right() > w || r.bottom() > h {
+                return Err(RenderError::Upload(format!(
+                    "图集脏区域 ({}, {}, {}, {}) 超出纹理 {}×{}",
+                    r.x, r.y, r.width, r.height, w, h
+                )));
+            }
+            write_rgba_region(ctx, &self.imagery_texture, image, r)?;
+        }
+        Ok(())
+    }
+
     /// 清除影像，回到 1×1 白纹理与 UV 网格调试视图。
     pub fn clear_imagery(&mut self, ctx: &RenderContext) -> Result<(), RenderError> {
         let white = RgbaImage::solid(1, 1, [255, 255, 255, 255])
@@ -754,6 +788,59 @@ fn write_rgba_texture(
         wgpu::Extent3d {
             width: image.width(),
             height: image.height(),
+            depth_or_array_layers: 1,
+        },
+    );
+    Ok(())
+}
+
+/// 把 RGBA 图的一个子矩形写入纹理，自动做 256 字节行对齐。
+///
+/// 与 [`write_rgba_texture`] 的区别是带 `origin`：只更新图集里的一个
+/// slot，不动其余像素。WebGPU 要求多行拷贝的 `bytes_per_row` 为 256 的
+/// 倍数，所以仍然要按行补齐，但补齐的是 68×4=272→512 字节，而不是
+/// 整张图 2176×4 的 8704 字节。
+fn write_rgba_region(
+    ctx: &RenderContext,
+    texture: &wgpu::Texture,
+    image: &RgbaImage,
+    r: &AtlasRegion,
+) -> Result<(), RenderError> {
+    let w = r.width as usize;
+    let h = r.height as usize;
+    let row_bytes = w * 4;
+    let padded = row_bytes.div_ceil(256) * 256;
+    let total = padded
+        .checked_mul(h)
+        .ok_or_else(|| RenderError::Upload("图集区域行缓冲大小溢出".into()))?;
+    let mut data = vec![0u8; total];
+    let src = image.as_slice();
+    let full_w = image.width() as usize;
+    for ly in 0..h {
+        let from = ((r.y as usize + ly) * full_w + r.x as usize) * 4;
+        let to = ly * padded;
+        data[to..to + row_bytes].copy_from_slice(&src[from..from + row_bytes]);
+    }
+    ctx.queue().write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d {
+                x: r.x,
+                y: r.y,
+                z: 0,
+            },
+            aspect: wgpu::TextureAspect::All,
+        },
+        &data,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(padded as u32),
+            rows_per_image: Some(r.height),
+        },
+        wgpu::Extent3d {
+            width: r.width,
+            height: r.height,
             depth_or_array_layers: 1,
         },
     );

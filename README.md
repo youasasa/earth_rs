@@ -4,13 +4,13 @@
 
 对标基线：**CesiumJS 1.146**（commit `b8d3a36`）。
 
-> **项目状态：端到端链路已打通，贴上真实卫星影像，并实现分块 LOD 四叉树渲染与按瓦片影像图集。** 9 个 crate 全部落地，能离屏渲染出带真实地表纹理的地球，并能打开原生交互窗口（左键拖拽旋转地球、右键调倾角、滚轮缩放、Esc 退出）。**370 个测试通过**，clippy 零警告，fmt 干净，`wasm32-unknown-unknown` 全 workspace 编译通过。
+> **项目状态：端到端链路已打通，贴上真实卫星影像，实现分块 LOD 四叉树渲染、按瓦片影像图集，以及按瓦片的在线影像加载与脏 slot 增量上传。** 9 个 crate 全部落地，能离屏渲染出带真实地表纹理的地球，并能打开原生交互窗口（左键拖拽旋转地球、右键调倾角、滚轮缩放、Esc 退出）。**407 个测试通过**，clippy 零警告，fmt 干净，`wasm32-unknown-unknown` 全 workspace 编译通过。
 >
-> 影像数据来自在线 GIS 服务（Esri World Imagery），由 `tools/fetch_imagery.py` 一次请求获取；没有数据文件时自动回退到程序化离线底图，CI 与无网环境不受影响。
+> 影像有两条来源：① `tools/fetch_imagery.py` 从 Esri World Imagery `export` 一次请求取整幅等距圆柱影像；② `EARTH_ONLINE=1` 走 `tools/fetch_tiles.py` 按瓦片下载 ArcGIS `MapServer/tile` 的 Web Mercator 瓦片，经重投影写入图集。没有数据文件时自动回退到程序化离线底图，CI 与无网环境不受影响。
 >
-> 分块 LOD 已全链路打通：四叉树 SSE 选择 → 瓦片网格生成/缓存 → 按瓦片影像图集 → 流式调度 → 每瓦片一次 draw call。用 `EARTH_NO_LOD=1` 切回单网格基线、`EARTH_NO_ATLAS=1` 切回共享整幅贴图，两者都可做 A/B；`bench` 子命令输出同机同口径的性能对照与 Cesium 参数对照表。
+> 分块 LOD 已全链路打通：四叉树 SSE 选择 → 瓦片网格生成/缓存 → 按瓦片影像图集（裁切或在线瓦片） → 流式调度 → 每瓦片一次 draw call → 脏 slot 局部 `write_texture`。用 `EARTH_NO_LOD=1` 切回单网格基线、`EARTH_NO_ATLAS=1` 切回共享整幅贴图，两者都可做 A/B；`bench` 子命令输出同机同口径的性能对照与 Cesium 参数对照表。
 >
-> 尚未实现：**按瓦片的运行时网络影像加载**（图集内容目前仍是从整幅等距圆柱影像裁切而来，将来可换成在线瓦片服务）、地形高程、3D Tiles 树遍历、GPU 拾取、Web/Android 运行后端。地球本体仍是程序化经纬网格。
+> 尚未实现：地形高程、3D Tiles 树遍历、GPU 拾取、Web/Android 运行后端。地球本体仍是程序化经纬网格；在线瓦片的网络请求由平台层 Python 脚本承担（Rust 侧保持纯 CPU、零网络依赖），Web 目标下需换成浏览器 fetch。
 
 ---
 
@@ -19,7 +19,7 @@
 需要 Rust 1.90+。
 
 ```bash
-cargo test --workspace                        # 370 个测试
+cargo test --workspace                        # 407 个测试
 cargo run -p earth-viewer                     # 自检（无 GPU 也能跑）
 cargo run -p earth-viewer -- render 800 600   # 离屏渲染 → earth_render.ppm
 cargo run -p earth-viewer -- render 800 600 0 40   # 指定视线中心经纬度（度）
@@ -27,11 +27,20 @@ cargo run -p earth-viewer -- window           # 打开原生交互窗口
 cargo run -p earth-viewer -- bench 60 800 600 # 同机 A/B 性能基准
 EARTH_NO_LOD=1 cargo run -p earth-viewer -- render 800 600  # 单网格基线出图
 EARTH_NO_ATLAS=1 cargo run -p earth-viewer -- render 800 600  # 共享整幅贴图出图
+EARTH_ONLINE=1 cargo run -p earth-viewer -- render 1200 800  # 在线瓦片影像出图
+EARTH_ONLINE=1 cargo run -p earth-viewer -- bench 60 800 600 # 在线模式性能基准
+EARTH_ONLINE=1 cargo run -p earth-viewer -- window           # 在线模式的交互窗口
 cargo run -p earth-viewer -- help             # 全部命令
 
 # 可选：获取真实卫星影像（需要 Pillow 与网络，一次 HTTP 请求）
 python tools/fetch_imagery.py                 # → assets/earth_equirect.ppm
+
+# 可选：按瓦片下载在线影像（需要 Pillow 与网络，TSV 清单 → 并发 6 张 JPEG → P6 PPM）
+# 一般由 EARTH_ONLINE=1 的 viewer 自动触发，也可手动跑：
+python tools/fetch_tiles.py assets/tiles/_fetch.tsv assets/tiles 12
 ```
+
+`EARTH_ONLINE=1` 时 viewer 先算一帧可见瓦片，按 Geographic 瓦片的经纬度范围推出所需 Web Mercator 瓦片清单（`assets/tiles/_fetch.tsv`），调用脚本下载到 `assets/tiles/web-mercator/L{z}/X{x}/Y{y}.ppm`，再连续多帧 `Engine::update` 渐次装配到图集。缓存命中时不再联网；脚本单次 HTTP 超时钳在 `[1, 20]` 秒，失败瓦片不致命，引擎保留离线裁切占位影像。
 
 自检会打印基线锚点、椭球参数、深度约定、精度预算、北京所在瓦片、引擎装配的一帧统计、平台信息与 GPU 能力：
 
@@ -43,7 +52,7 @@ python tools/fetch_imagery.py                 # → assets/earth_equirect.ppm
 瓦片坐标自检
   北京所在瓦片：web-mercator/L3/X6/Y4
 引擎装配自检（纯 CPU，无需 GPU）
-  帧 1 | 1280×720 | 可见 1 / 遍历 2 / 剔除 0 | 命令 1 | 派发请求 6 | 瓦片 19 (L2, 绘制 19, 新生成 19)
+  帧 1 | 1280×720 | 可见 1 / 遍历 2 / 剔除 0 | 命令 1 | 派发请求 6 | 瓦片 19 (L2, 绘制 19, 新生成 19) | 在线瓦片 0 / 脏区 0
 平台
   当前：windows / 原生窗口：支持
 ```
@@ -86,6 +95,8 @@ python -c "from PIL import Image;Image.open('earth_render.ppm').save('earth.png'
 
 [Esri World Imagery](https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer) 的 `export` 接口，直接请求 EPSG:4326 等距圆柱整幅影像（默认 2048×1024）。公开服务、无需 API key；脚本一次请求拿全图，不批量抓瓦片，并设置可识别的 User-Agent。OSM 瓦片与 NASA GIBS 在本机网络下超时，因此未采用。
 
+**在线瓦片模式**改为走同一服务的 `MapServer/tile/{z}/{y}/{x}` 端点：本机实测 `export` 端点会超时，而 `tile` 端点稳定返回 200（L2 瓦片约 19 KB / 0.2 s）。这也更贴近 Cesium 的 `UrlTemplateImageryProvider` 行为。注意 ArcGIS 的 `tile` 是**先行后列**（`{z}/{y}/{x}`），与常见 XYZ 模板 `/{z}/{x}/{y}` 相反；模板层用 `{y}` 表示 XYZ 行号（0 在北）、`{southY}` 表示内核行号（0 在南）。
+
 > 影像 © Esri, Maxar, Earthstar Geographics 及贡献者。仅用于本地渲染演示，请遵守服务条款并保留署名；派生的影像文件已在 `.gitignore` 中排除，**不随代码分发**。
 
 ### 两步后处理
@@ -100,6 +111,27 @@ python -c "from PIL import Image;Image.open('earth_render.ppm').save('earth.png'
 ### 渲染侧
 
 WGSL 新增 `@group(2)` 的 `texture_2d<f32>` + `sampler`。默认绑定一张 **1×1 白纹理**，并用 `textureDimensions` 判定是否启用影像：着色器永远有合法 binding，所有旧调用点与旧测试逐字节不变。有影像时 `albedo = texel.rgb`（不再乘 `base_color`），UV 网格调试线自动关闭；`write_texture` 按 256 字节补齐每行，非对齐宽度也正确（有专门的集成测试用 100 宽覆盖）。
+
+### 按瓦片在线影像（`EARTH_ONLINE=1`）
+
+整幅贴图只能提供固定分辨率；按瓦片模式让每个 Geographic 瓦片拿到自己的影像。因为服务给的是 Web Mercator 瓦片、而几何用 Geographic 剖分，中间必须做一次重投影：
+
+```
+GeoExtent（Geographic 瓦片 bbox）
+  → zoom_for_geographic_level(L) = L + 1      Geographic L 跨 360°/2^(L+1)，对应 Mercator z=L+1
+  → mercator_tile_range(extent, zoom)         ceil(u·2^z)−1 作上界，避免 u=1 取到越界列
+  → TileFetchPlan: [(TileId, URL)]            URL 模板展开，{z}/{y}/{x} 先行后列
+  → tools/fetch_tiles.py                      并发 6 张 JPEG → P6 PPM 磁盘缓存
+  → Mosaic::new                               多张 Mercator 瓦片拼成连续大图
+  → reproject_to_geographic                   逐像素反算经纬度 → lonlat_to_mercator_uv 采样
+  → write_tile_image                          写入图集 slot（含 gutter 边缘复制）
+```
+
+分工与 Cesium 对齐：`earth-streaming::imagery` 是对标 `ImageryProvider` / `UrlTemplateImageryProvider` 的纯 CPU 层（URL 模板、瓦片范围、Mercator UV），`earth-engine::online_tiles` 做 `Mosaic` 与重投影（对标 `ImageryLayer._reproject` 的 Geographic↔WebMercator 重投影分支），`earth-platform::tiles` 才碰磁盘（`DiskTileCache` / `DiskMosaicTileSource` 实现 `TileDataSource`）。`TileDataSource::load` 只做「缓存齐了没」的查询并返回 `RgbaImage + version`；网络、解码、文件 IO 全在平台层，引擎层不发请求、不起线程。
+
+重投影对超出 `WEB_MERCATOR_MAX_LATITUDE`（±85.0511°）的极区填冰盖色 `POLAR_ICE`，与整幅影像的补白策略一致。`MAX_MOSAIC_TILES = 64` 挡住异常 bbox 导致的巨幅 mosaic；`mosaic` 尺寸不一致时自动 `resample_square`。版本号取「缓存文件 mtime + 首像素指纹」，数据更新后能触发重新装配，静态时保持稳定。
+
+调度器完成链路也升级为真实数据：`scheduler.key_of(id)` 由 `RequestId` 反查 `TileId`，数据源就绪时把 `RgbaImage::to_ppm()` 的字节交给 `scheduler.complete(id, bytes)` 写入 LRU 缓存（P6 PPM 复用自写解析器，零新增 Rust 依赖），未就绪时回退程序化占位数据。
 
 ---
 
@@ -139,12 +171,12 @@ WGSL 新增 `@group(2)` 的 `texture_2d<f32>` + `sampler`。默认绑定一张 *
 | `earth-core` | 基线锚点、坐标约定、精度预算、错误基类型 | ✅ 完成 |
 | `earth-math` | WGS84、坐标变换、相机、包围体、相机相对渲染 | ✅ 完成 |
 | `earth-formats` | 顶点/网格契约、程序化椭球网格、影像数据（PPM 解析 + 离线底图） | ✅ 部分（GLB / b3dm 待做） |
-| `earth-streaming` | 瓦片坐标、SSE 优先级、预算、取消、LRU 缓存、调度器 | ✅ 完成（接线演示） |
-| `earth-renderer` | wgpu 设备协商、管线、命令图、纹理采样、真实绘制与读回 | ✅ 完成（拾取待做） |
+| `earth-streaming` | 瓦片坐标、SSE 优先级、预算、取消、LRU 缓存、调度器、影像 URL 模板 | ✅ 完成 |
+| `earth-renderer` | wgpu 设备协商、管线、命令图、纹理采样与局部上传、真实绘制与读回 | ✅ 完成（拾取待做） |
 | `earth-scene` | 场景树、Visitor、视锥剔除、LOD、命令录制 | ✅ 完成 |
-| `earth-engine` | 引擎装配、轨道相机、帧状态、影像配置、GPU 会话 | ✅ 完成 |
-| `earth-platform` | winit 窗口、Surface 配置、任务执行器 | ✅ 原生桌面 / ⬜ Web·Android |
-| `apps/earth-viewer` | 自检 / 离屏出图 / 交互窗口 / 在线影像自动探测 | ✅ 完成 |
+| `earth-engine` | 引擎装配、轨道相机、帧状态、影像配置、在线瓦片重投影、GPU 会话 | ✅ 完成 |
+| `earth-platform` | winit 窗口、Surface 配置、任务执行器、瓦片磁盘缓存 | ✅ 原生桌面 / ⬜ Web·Android |
+| `apps/earth-viewer` | 自检 / 离屏出图 / 交互窗口 / 在线影像探测与预取 / 性能基准 | ✅ 完成 |
 
 ---
 
@@ -195,9 +227,9 @@ LodView（相机 / SSE / 视口 / 半径）
   → select_tiles()            四叉树 BFS + SSE 细化 + 地平线剔除 + 视锥剔除
   → Vec<TileId>               FrameState.visible_tiles
   → TileMeshCache::ensure_with_imagery  生成/复用/裁剪 Mesh，分配图集 slot 并重映射 UV
-  → TileAtlas                    从整幅影像裁切子图写入 slot（含 gutter 边缘复制）
-  → Scheduler                    cancel_not_in → request → tick → complete
-  → RenderSession::sync_tiles    generation 变化时 upload_tiles + update_imagery
+  → TileAtlas                    从整幅影像裁切，或在线瓦片重投影后写入 slot（含 gutter）
+  → Scheduler                    cancel_not_in → request → tick → complete（真实 PPM 字节）
+  → RenderSession::sync_tiles    几何按 generation；影像按 dirty_since 局部 write_texture
   → GlobeRenderer                每瓦片一次 draw_indexed
 ```
 
@@ -208,7 +240,7 @@ LodView（相机 / SSE / 视口 / 半径）
 - **用 Geographic 而非 WebMercator。** 影像是 EPSG:4326 等距圆柱且覆盖两极，Geographic level 0 是 `2×1`；WebMercator level 0 是 `1×1` 且到不了极区。
 - **静态帧零重建。** `TileMeshCache` 只在可见集变化时递增 `generation`，`RenderSession` 比对 generation 决定是否重建 GPU buffer；`sync_tiles` 之外只做 uniform 更新。
 - **地平线剔除留余量。** 判据是 `dot(n, eye_dir) > R/|eye| − horizon_margin`。余量太小会把球体轮廓咬出 2–4 px 的凹口——这个 bug 不报错、不花屏，只有像素级 A/B 才看得出来。放宽到 `(angular_radius × 0.5).min(0.32) + 0.02` 后，轮廓半径标准差从 1.21 降到 0.48，与单网格的 IoU 从 0.99552 升到 **0.99846**，「仅单网格有像素」从 590 降到 94。
-- **调度器真的接上了可见集。** 每帧 `cancel_not_in(&visible_set)` 取消视锥外旧请求，`request` 按 SSE 优先级排队，`tick` 取批次。当前是程序化瓦片，数据在 `tick` 后立刻 `complete` 写入 LRU 缓存以释放并发额度；换成真实网络/磁盘后端时，只需在数据到达时执行同一步。
+- **调度器真的接上了可见集与数据源。** 每帧 `cancel_not_in(&visible_set)` 取消视锥外旧请求，`request` 按 SSE 优先级排队，`tick` 取批次；数据到达时 `key_of(id)` 反查瓦片，注入 `TileDataSource` 就把真实影像写进图集、把 PPM 字节 `complete` 进 LRU 缓存以释放并发额度，未注入时回退程序化占位数据。`max_in_flight = 6`，所以在线模式需要连续多帧 `update` 才能渐次收齐（`EARTH_ONLINE=1` 的 `render` 会跑 8 帧装配）。
 
 ### 按瓦片影像图集
 
@@ -218,10 +250,21 @@ LodView（相机 / SSE / 视口 / 半径）
 - `crop_uv` 从整幅影像按 `UvRect` 双线性裁切缩放，`u` 用 Repeat、`v` 用 ClampToEdge；`write_slot` 把内容写进 slot 并把边缘像素复制到 gutter，线性过滤不会串到隔壁 slot。
 - `remap_uv` 把瓦片顶点的全局 UV 反解成局部参数 `t ∈ [0,1]`，再映射到 slot 内容区。`remap_uv` **不幂等**，所以 `TileMeshCache` 记录每个缓存网格实际用的变换，slot 一变就重新生成网格并重映射，而不是在已重映射的 UV 上再叠一次。
 - **顺带修掉 0° 经线接缝**：`global_uv` 在 `lon=0` 处从 ~1 跳回 0，`east == 0` 的瓦片最东一列 UV 会与内部不连续，插值绕整幅纹理一圈形成一条窄错位带。图集 UV 由局部参数算，反解 `t` 时对 `u < u0` 的顶点补 1，接缝自然消失。
-- 图集尺寸固定，`RenderSession` 只在 `atlas_generation` 变化时调 `GlobeRenderer::update_imagery` **原地写纹理**，不重建 texture / bind group；静态帧零上传。
+- 图集尺寸固定，`RenderSession` 调 `GlobeRenderer::update_imagery` **原地写纹理**，不重建 texture / bind group；静态帧零上传。
 - 与「共享整幅贴图」的像素级 A/B：轮廓 IoU **0.999319**，球体内部平均差异 **0.659/通道**（p95 仅 4），无黑块、无错位带。GPU 集成测试把 8 个 slot 填成 8 种纯色，验证「每瓦片采样各自 slot」——量化色桶 25，而全部映射到同一 slot 的基线只有 7。
 
-`EARTH_NO_LOD=1` 走 `EngineConfig::without_tile_lod()` 回到单网格基线；`EARTH_NO_ATLAS=1` 把 `TileLodConfig.atlas` 置为 `None`，回到「分块网格 + 共享整幅贴图」。两条路径共用同一条 `Engine → RenderSession` 链路，便于回归对比。
+#### 脏 slot 增量上传
+
+在线瓦片会**在可见集不变时陆续到达**，若把帧快照当成「本帧脏区」，连续多帧 `update` 却不渲染就会丢掉中间帧的内容。`TileAtlas` 因此维护写入历史：
+
+- 每次 `blit_slot` / `write_slot_image` 记录 `(generation, slot)`，`dirty_since(since)` 回溯出自上次渲染以来的所有脏 slot 并去重，映射成 `AtlasRegion`（含 gutter 的完整 slot 矩形）；`drain_dirty` 用于单帧即时消费。
+- `Engine::atlas_dirty_since` 把该能力暴露给 `RenderSession::sync_tiles`：影像同步**独立于几何同步**，按 `imagery_generation` 回溯；`None`（历史超过 `MAX_DIRTY_HISTORY = 8192` 被截断）时安全降级为整图 `update_imagery`。
+- `GlobeRenderer::update_imagery_regions` 对每个 `AtlasRegion` 用 `Origin3d { x, y, z: 0 }` 发局部 `write_texture`，按 256 字节补齐 `bytes_per_row`，越界区域返回 `RenderError::Upload`；WGSL 与 bind group 完全不用改。
+- 回收 slot **不递增 generation**，避免小幅相机移动导致整张图集重传；同一 slot 多次写入只产生一个脏区域。
+
+在线瓦片 vs 离线图集基线的像素级 A/B（1200×800）：轮廓 IoU **0.999693**，球体内部平均差异 **0.371/通道**，p50 = 0、p95 = 2.333、p99 = 7.333；very dark inside 两侧均为 0；差异最大的行 `[306, 270, 271]` / 列 `[621, 623, 620]` 分散，无贯穿错位带、无黑 slot。差异主要来自在线瓦片更高分辨率带来的细节与重采样。GPU 集成测试 `局部上传只更新脏slot区域` 把 CPU 侧红→蓝而 GPU 侧保持不变，再用 `dirty_since` 得到的单个 `AtlasRegion` 局部上传，验证整体变蓝且越界区域报错。
+
+`EARTH_NO_LOD=1` 走 `EngineConfig::without_tile_lod()` 回到单网格基线；`EARTH_NO_ATLAS=1` 把 `TileLodConfig.atlas` 置为 `None`，回到「分块网格 + 共享整幅贴图」。两条路径共用同一条 `Engine → RenderSession` 链路，便于回归对比；`EARTH_ONLINE=1` 则把图集内容来源从整幅裁切换成在线瓦片。
 
 ---
 
@@ -241,6 +284,10 @@ LodView（相机 / SSE / 视口 / 半径）
 
 数字是一次采样，缓存冷热与驱动调度会让绝对耗时有几成波动；**同一进程内两种模式的相对关系**才是稳定结论。
 
+`EARTH_ONLINE=1 cargo run -q -p earth-viewer -- bench 60 800 600` 在瓦片全部命中磁盘缓存后跑同口径对照：分块 LOD `CPU 装配 0.058 ms/帧`、 `渲染 + 读回 1.533 ms/帧`、 `合计 1.591 ms/帧`（可见瓦片 19 / draw call 19 / 三角形 9728 / 最深 L2 / 缓存网格 19 / 末帧新生成 0 / 在线瓦片 0 / 脏区 0）；单网格基线 `0.004 + 1.448 = 1.452 ms/帧`。相对离线图集模式，装配期多出的约 0.02 ms 来自数据源查询与版本号计算，**静态帧同样是零纹理上传**——这是脏 slot 增量上传要达到的效果：渐次加载阶段的 CPU 开销不进入稳态帧。
+
+渐次加载阶段不在 bench 计时内（bench 跑的是缓存已热的稳态），但 `render` 会明确打印「已装配 N 个可见瓦片」；`FrameStats` 里的 `online_tiles_delivered` / `dirty_atlas_regions` 可用来观察每帧到达的瓦片数与上传的脏区数。
+
 **这份数字不能当帧率读。** 「渲染 + 读回」含约几 MB 的 PCIe 像素拷贝与 CPU/GPU 同步等待，是读回链路的耗时，不是纯 GPU 执行时间。这个全球视图下几何量基本相同（9728 vs 9216 三角形），LOD 多出 19 次 draw call 与状态切换，但图集让每个瓦片只采样一小块连续纹理、提升了纹理缓存局部性，两者几乎抵消——差距已进入采样噪声量级，不宜据此断言谁更快。真正的收益在**可细化能力**：拉近后单网格必须换更密的整球网格才追得上，而 LOD 只细化眼前几块。
 
 与 CesiumJS 1.146 的参数对照（同为四叉树 LOD，语义对齐但默认值不同，**不要混用**）：
@@ -252,6 +299,8 @@ LodView（相机 / SSE / 视口 / 半径）
 | 缓存字节 | `Cesium3DTileset.cacheBytes` = 512 MiB | `cache_bytes` = 256 MiB |
 | 加载并发 | `Globe.loadingDescendantLimit` = 20 | 单帧同步遍历，无异步后代限制 |
 | 预加载 | `preloadAncestors` = true / `preloadSiblings` = false | `min_level` 保底细化 |
+| 影像源 | `ImageryProvider` / `UrlTemplateImageryProvider`；`ImageryLayer._reproject` 处理 Geographic↔WebMercator | `ImageryProvider` trait + `UrlTemplateImageryProvider`；`reproject_to_geographic` 做同样的重投影 |
+| 影像缓存 | `ImageryLayer` 纹理缓存 + 浏览器 HTTP 缓存 | `DiskTileCache` PPM 磁盘缓存 + 调度器 LRU 字节缓存 |
 
 跨语言绝对帧时间不可直接比较（浏览器 JS + WebGL vs 原生 Rust + wgpu，且 Cesium 带地形/影像双层瓦片与网络 IO）。**可比的是「瓦片数 / draw call / 几何量」随相机距离的变化趋势**：本项目拉近诊断显示 `eye=2.4e7 → L2/14 片`、`1.0e7 → L3/26 片`、`8.0e6 → L4/4 片`——层级随距离变深，而瓦片数先增后减（地球张角超过 fov 后可见区域反而变小），与 Cesium 的 SSE 细化行为一致。这也是测试里断言「层级变深」而不是「瓦片数增加」的原因。
 
@@ -318,11 +367,11 @@ LodView（相机 / SSE / 视口 / 半径）
 
 ## 测试与 CI
 
-**370 个测试**：core 11 / math 46 / formats 51（含 10 个图集单测）/ streaming 90 / renderer 28 + 3 影像集成 + 7 离屏集成 + 5 多瓦片绘制 / scene 37 / engine 68 + 1 doctest / platform 23。
+**407 个测试**：core 11 / math 46 / formats 58（含 17 个图集单测）/ streaming 103（含 13 个影像 URL 模板单测）/ renderer 28 + 3 影像集成 + 7 离屏集成 + 6 多瓦片绘制 / scene 37 / engine 79（含 8 个在线瓦片重投影单测、3 个在线数据源假数据测试）+ 1 doctest / platform 28（含 5 个瓦片磁盘缓存单测）。
 
 真实 GPU 相关的测试用「有设备才跑」的条件跳过（`try_ctx()` 返回 `None` 时打印跳过而不是失败），所以无显卡的 CI 也能绿。集成测试覆盖真实绘制、Reverse-Z 遮挡、读回字节序、引擎端到端出图（断言非背景像素数），以及影像上传前后的画面差异、非 256 对齐宽度、纯色纹理确实参与着色、清除影像后恢复初始帧。
 
-分块 LOD 的 GPU 集成测试（`earth-renderer/tests/tile_render.rs`）会验证每个瓦片**真的被绘制**而不是重复画第一个：全量瓦片的画面覆盖率必须明显大于单瓦片、且接近整球单网格；另外覆盖空瓦片集合与非法网格被安全拒绝，以及「每个瓦片采样各自的图集 slot」的纯色 A/B。引擎层的端到端测试验证分块路径真的上传多段几何并出图、图集模式下上传的是图集且静态帧不重复写纹理、关闭 LOD 后单网格仍可出图。
+分块 LOD 的 GPU 集成测试（`earth-renderer/tests/tile_render.rs`）会验证每个瓦片**真的被绘制**而不是重复画第一个：全量瓦片的画面覆盖率必须明显大于单瓦片、且接近整球单网格；另外覆盖空瓦片集合与非法网格被安全拒绝、「每个瓦片采样各自的图集 slot」的纯色 A/B，以及「局部上传只更新脏 slot 区域」的红→蓝 A/B。引擎层的端到端测试验证分块路径真的上传多段几何并出图、图集模式下上传的是图集且静态帧不重复写纹理、关闭 LOD 后单网格仍可出图；在线数据源的假数据测试覆盖未就绪时保留离线占位、交付真实 PPM 字节且渐次收敛、跨帧脏区域按版本合并不丢失。
 
 GitHub Actions 四个 job：fmt + clippy（`-D warnings`）、Win/Linux/macOS 三平台测试、wasm32 全 workspace 检查、依赖审计（允许失败但不静默）。
 
@@ -330,7 +379,7 @@ GitHub Actions 四个 job：fmt + clippy（`-D warnings`）、Win/Linux/macOS �
 
 ## 关于 `.workbuddy/`
 
-仓库里没有 `.workbuddy/` 目录——它是工程内部数据（第三方参考缓存与开发笔记），已在 `.gitignore` 中排除。离屏渲染产物 `earth_render.ppm` / `earth_render.png`、`assets/` 下的第三方影像数据（`.ppm` / `.jpg` / `.png`）同样不入库；后者可用 `python tools/fetch_imagery.py` 随时重新获取。
+仓库里没有 `.workbuddy/` 目录——它是工程内部数据（第三方参考缓存与开发笔记），已在 `.gitignore` 中排除。离屏渲染产物 `earth_render.ppm` / `earth_render.png`、`assets/` 下的第三方影像数据（`.ppm` / `.jpg` / `.png`）与 `assets/tiles/` 在线瓦片缓存 / `_fetch.tsv` 清单同样不入库；整幅影像可用 `python tools/fetch_imagery.py` 重新获取，瓦片缓存由 `EARTH_ONLINE=1` 的 viewer 自动重建。
 
 参考基线缓存在本地 `.workbuddy/reference/`，用 `tools/ref_query.py` 查询：
 

@@ -1,0 +1,434 @@
+//! 在线影像瓦片的装配：**Web Mercator 瓦片 → Geographic 图集 slot**。
+//!
+//! # 为什么需要重投影
+//!
+//! 内核 LOD 用 [`TilingScheme::Geographic`]（level 0 = 2×1，覆盖两极），
+//! 而 Esri / OSM 等在线服务是 Web Mercator（level 0 = 1×1，裁剪到
+//! ±85.0511°）。两套瓦片网格**边界不重合**，所以不能拿同一个 `TileId`
+//! 去请求在线影像。Cesium 对非匹配剖分的 `ImageryLayer` 会走
+//! `_reproject`：先取覆盖目标区域的一组源瓦片，再重采样到目标剖分。
+//! 这里做同一件事，只是全部放在 CPU 侧、可单测、零 GPU 依赖。
+//!
+//! # 数据流
+//!
+//! ```text
+//! Geographic 瓦片 bbox
+//!   → mercator_tile_range()      需要哪些 Mercator 瓦片
+//!   → ImageryProvider::url()     URL 列表（viewer / platform 去下载）
+//!   → Mosaic::new()             拼成一张连续大图
+//!   → reproject_to_geographic() 按经纬度双线性重采样成瓦片图
+//!   → TileAtlas::write_slot_image() 写入图集 slot（登记脏区域）
+//! ```
+//!
+//! 极区（|lat| > 85.0511°）没有 Mercator 影像，用调用方给的冰盖色填充，
+//! 与 `tools/fetch_imagery.py` 的极区补白保持一致。
+//!
+//! # 安全性
+//!
+//! 全 crate 继承 `unsafe_code = "deny"`。mosaic 尺寸有硬上限，
+//! 所有像素访问走 `RgbaImage::pixel` 的边界检查，没有裸索引。
+
+use earth_formats::{
+    FormatError,
+    atlas::resample_square,
+    imagery::{MAX_IMAGE_PIXELS, RgbaImage},
+};
+use earth_streaming::{
+    GeoExtent, ImageryProvider, StreamingError, TileId, TileRange, WEB_MERCATOR_MAX_LATITUDE,
+    lonlat_to_mercator_uv, mercator_tile_range, zoom_for_geographic_level,
+};
+use std::collections::HashMap;
+
+/// 一张已解码的 Mercator 瓦片（`y` 是 XYZ 行号，`y=0` 在北）。
+#[derive(Debug)]
+pub struct MosaicTile {
+    /// 列号。
+    pub x: u32,
+    /// XYZ 行号。
+    pub y_xyz: u32,
+    /// 已解码的像素。
+    pub image: RgbaImage,
+}
+
+/// 覆盖某个 Geographic 瓦片的一组 Mercator 瓦片，拼成一张连续大图。
+///
+/// 拼图而不是「逐瓦片采样」是为了让双线性插值能跨瓦片边界连续：
+/// 若在每个瓦片内单独钳边，瓦片接缝处会出现一条细色带。
+#[derive(Debug)]
+pub struct Mosaic {
+    range: TileRange,
+    tile_size: u32,
+    flattened: RgbaImage,
+}
+
+/// 一个 Geographic 瓦片最多允许拼接的 Mercator 瓦片数。
+///
+/// 防止极端参数下 `2^zoom` 个瓦片把内存吃满；正常 LOD（L2→Z3、
+/// L6→Z7）远小于这个上限。
+pub const MAX_MOSAIC_TILES: u64 = 64;
+
+impl Mosaic {
+    /// 把 `tiles` 按 `range` 铺成一张大图。
+    ///
+    /// 缺失的瓦片填不透明黑（调用方可在重投影时按暗色判定回退），
+    /// 尺寸不一致的瓦片自动双线性缩放到 `tile_size`。
+    pub fn new(
+        range: TileRange,
+        tiles: &[MosaicTile],
+        tile_size: u32,
+    ) -> Result<Self, FormatError> {
+        if tile_size == 0 {
+            return Err(FormatError::param("mosaic 瓦片尺寸不能为 0"));
+        }
+        let cols = range.columns() as usize;
+        let rows = range.rows() as usize;
+        if range.count() > MAX_MOSAIC_TILES {
+            return Err(FormatError::param(format!(
+                "mosaic 需要 {} 张瓦片，超过上限 {MAX_MOSAIC_TILES}",
+                range.count()
+            )));
+        }
+        let ts = tile_size as usize;
+        let w = cols
+            .checked_mul(ts)
+            .ok_or_else(|| FormatError::param("mosaic 宽度溢出"))?;
+        let h = rows
+            .checked_mul(ts)
+            .ok_or_else(|| FormatError::param("mosaic 高度溢出"))?;
+        let pixels = w
+            .checked_mul(h)
+            .ok_or_else(|| FormatError::param("mosaic 像素数溢出"))?;
+        if pixels as u64 > MAX_IMAGE_PIXELS {
+            return Err(FormatError::param("mosaic 超过影像像素上限"));
+        }
+        let mut data = vec![0u8; pixels * 4];
+        for px in data.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+
+        let index: HashMap<(u32, u32), &RgbaImage> =
+            tiles.iter().map(|t| ((t.x, t.y_xyz), &t.image)).collect();
+        for (j, y) in (range.y_min..=range.y_max).enumerate() {
+            for (i, x) in (range.x_min..=range.x_max).enumerate() {
+                let Some(img) = index.get(&(x, y)) else {
+                    continue; // 缺失瓦片保持黑色
+                };
+                let resized = resample_square(img, tile_size)?;
+                for ly in 0..tile_size {
+                    for lx in 0..tile_size {
+                        let p = resized.pixel(lx, ly).unwrap_or([0, 0, 0, 255]);
+                        let dst = ((j * ts + ly as usize) * w + (i * ts + lx as usize)) * 4;
+                        data[dst..dst + 4].copy_from_slice(&p);
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            range,
+            tile_size,
+            flattened: RgbaImage::new(w as u32, h as u32, data)?,
+        })
+    }
+
+    /// 瓦片范围。
+    pub fn range(&self) -> TileRange {
+        self.range
+    }
+
+    /// 拼好的大图（诊断 / 单测用）。
+    pub fn flattened(&self) -> &RgbaImage {
+        &self.flattened
+    }
+
+    /// 按**全局** Mercator 归一化坐标 `[0,1]²` 双线性采样。
+    fn sample(&self, u: f64, v: f64) -> [u8; 4] {
+        let n = 1u64 << self.range.zoom;
+        let ts = f64::from(self.tile_size);
+        let x = u.clamp(0.0, 1.0) * n as f64 * ts - f64::from(self.range.x_min) * ts;
+        let y = v.clamp(0.0, 1.0) * n as f64 * ts - f64::from(self.range.y_min) * ts;
+        bilinear_clamped(&self.flattened, x, y)
+    }
+}
+
+/// 在图像内做钳边双线性采样（不做 u 环绕）。
+fn bilinear_clamped(img: &RgbaImage, x: f64, y: f64) -> [u8; 4] {
+    let w = f64::from(img.width());
+    let h = f64::from(img.height());
+    let x = x.clamp(0.0, w - 1.0);
+    let y = y.clamp(0.0, h - 1.0);
+    let x0 = x.floor();
+    let y0 = y.floor();
+    let fx = x - x0;
+    let fy = y - y0;
+    let p = |xi: f64, yi: f64| -> [u8; 4] {
+        img.pixel(
+            (xi.clamp(0.0, w - 1.0) as u32).min(img.width() - 1),
+            (yi.clamp(0.0, h - 1.0) as u32).min(img.height() - 1),
+        )
+        .unwrap_or([0, 0, 0, 255])
+    };
+    let a = p(x0, y0);
+    let b = p(x0 + 1.0, y0);
+    let c = p(x0, y0 + 1.0);
+    let d = p(x0 + 1.0, y0 + 1.0);
+    let mut out = [0u8; 4];
+    for k in 0..4 {
+        let top = f64::from(a[k]) * (1.0 - fx) + f64::from(b[k]) * fx;
+        let bottom = f64::from(c[k]) * (1.0 - fx) + f64::from(d[k]) * fx;
+        out[k] = (top * (1.0 - fy) + bottom * fy).round().clamp(0.0, 255.0) as u8;
+    }
+    out
+}
+
+/// 把 Mercator mosaic 重投影成 Geographic 瓦片的等距圆柱影像。
+///
+/// `extent` 是该 Geographic 瓦片的经纬度矩形（弧度）；输出 `out_size`
+/// 边长的正方形图，交给 `TileAtlas::write_slot_image` 自动缩放。
+/// 输出采用与整幅底图一致的约定：**左→右经度递增，上→下纬度递减**。
+pub fn reproject_to_geographic(
+    mosaic: &Mosaic,
+    extent: GeoExtent,
+    out_size: u32,
+    polar_color: [u8; 4],
+) -> Result<RgbaImage, FormatError> {
+    GeoExtent::new(extent.west, extent.south, extent.east, extent.north)
+        .map_err(|e| FormatError::param(e.to_string()))?;
+    if out_size == 0 {
+        return Err(FormatError::param("重投影输出尺寸不能为 0"));
+    }
+    let pixels = (out_size as usize)
+        .checked_mul(out_size as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| FormatError::param("重投影输出尺寸溢出"))?;
+    let du = extent.east - extent.west;
+    let dv = extent.north - extent.south;
+    let mut data = Vec::with_capacity(pixels);
+    for j in 0..out_size {
+        let tv = (f64::from(j) + 0.5) / f64::from(out_size);
+        let lat = extent.north - tv * dv;
+        for i in 0..out_size {
+            let tu = (f64::from(i) + 0.5) / f64::from(out_size);
+            let lon = extent.west + tu * du;
+            let px = if lat.abs() > WEB_MERCATOR_MAX_LATITUDE {
+                polar_color
+            } else {
+                let [mu, mv] = lonlat_to_mercator_uv(lon, lat);
+                mosaic.sample(mu, mv)
+            };
+            data.extend_from_slice(&px);
+        }
+    }
+    RgbaImage::new(out_size, out_size, data)
+}
+
+/// 为一个 Geographic 瓦片生成需要下载的 Mercator 瓦片 `(id, URL)` 列表。
+///
+/// 这就是「运行时在线影像」的请求计划：viewer 拿它去批量抓取，
+/// 抓完写入磁盘缓存，下一帧由 [`TileDataSource`] 装配成图集内容。
+pub fn tile_fetch_plan(
+    provider: &impl ImageryProvider,
+    extent: GeoExtent,
+    geographic_level: u32,
+) -> Result<Vec<(TileId, String)>, StreamingError> {
+    let zoom = zoom_for_geographic_level(geographic_level)?.min(provider.max_level());
+    let range = mercator_tile_range(extent, zoom)?;
+    let ids = range.tile_ids()?;
+    ids.into_iter()
+        .map(|id| Ok((id, provider.url(id)?)))
+        .collect()
+}
+
+/// 按瓦片影像数据源：把「可见 Geographic 瓦片」映射成已解码影像。
+///
+/// 引擎只依赖这个纯查询接口，不碰网络与线程；真实实现放在
+/// `earth-platform`（磁盘缓存 + 预取脚本）或测试里的内存假实现。
+/// `version` 用于区分「低清占位」与「高清到达」：版本变化会重新写 slot。
+pub trait TileDataSource: Send + Sync {
+    /// 名称（诊断）。
+    fn name(&self) -> &str;
+    /// 返回 `Some((image, version))` 表示数据就绪；`None` 表示尚未就绪，
+    /// 引擎保留离线裁切的占位内容。
+    fn load(&self, tile: TileId, extent: GeoExtent) -> Option<(RgbaImage, u64)>;
+}
+
+/// 由 Geographic 经纬度矩形（弧度）构造 [`GeoExtent`] 的便捷函数。
+///
+/// 极区瓦片会超出 Mercator 覆盖范围，但 `GeoExtent` 仍按球面范围校验；
+/// 重投影时对超出部分填冰盖色，不是非法输入。
+pub fn extent_from_rect(rect: earth_formats::tile_mesh::GeoRect) -> Result<GeoExtent, FormatError> {
+    GeoExtent::new(rect.west, rect.south, rect.east, rect.north)
+        .map_err(|e| FormatError::param(e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::f64::consts::FRAC_PI_2;
+
+    use earth_formats::tile_mesh::GeoRect;
+
+    fn solid(color: [u8; 4]) -> RgbaImage {
+        RgbaImage::solid(4, 4, color).unwrap()
+    }
+
+    fn range1() -> TileRange {
+        TileRange {
+            zoom: 1,
+            x_min: 0,
+            x_max: 1,
+            y_min: 0,
+            y_max: 1,
+        }
+    }
+
+    #[test]
+    fn mosaic按坐标铺成连续大图且缺失瓦片为黑() {
+        let tiles = vec![
+            MosaicTile {
+                x: 0,
+                y_xyz: 0,
+                image: solid([255, 0, 0, 255]),
+            },
+            MosaicTile {
+                x: 1,
+                y_xyz: 1,
+                image: solid([0, 0, 255, 255]),
+            },
+        ];
+        let m = Mosaic::new(range1(), &tiles, 4).unwrap();
+        assert_eq!((m.flattened().width(), m.flattened().height()), (8, 8));
+        // 左上 = 红，右下 = 蓝，右上 = 缺失黑
+        let f = m.flattened();
+        assert_eq!(f.pixel(0, 0), Some([255, 0, 0, 255]));
+        assert_eq!(f.pixel(7, 7), Some([0, 0, 255, 255]));
+        assert_eq!(f.pixel(7, 0), Some([0, 0, 0, 255]));
+    }
+
+    #[test]
+    fn mosaic拒绝过大范围与零尺寸() {
+        let big = TileRange {
+            zoom: 6,
+            x_min: 0,
+            x_max: 63,
+            y_min: 0,
+            y_max: 63,
+        };
+        assert!(Mosaic::new(big, &[], 4).is_err());
+        assert!(Mosaic::new(range1(), &[], 0).is_err());
+    }
+
+    #[test]
+    fn 纯色mosaic重投影后仍是纯色() {
+        let tiles = (0..2)
+            .flat_map(|y| {
+                (0..2).map(move |x| MosaicTile {
+                    x,
+                    y_xyz: y,
+                    image: solid([30, 60, 90, 255]),
+                })
+            })
+            .collect::<Vec<_>>();
+        let m = Mosaic::new(range1(), &tiles, 4).unwrap();
+        let extent = GeoExtent::from_degrees(-180.0, -60.0, 0.0, 60.0).unwrap();
+        let out = reproject_to_geographic(&m, extent, 8, [1, 2, 3, 255]).unwrap();
+        assert_eq!((out.width(), out.height()), (8, 8));
+        for y in 0..8 {
+            for x in 0..8 {
+                assert_eq!(out.pixel(x, y), Some([30, 60, 90, 255]));
+            }
+        }
+    }
+
+    #[test]
+    fn 极区填冰盖色且赤道不填() {
+        let tiles = vec![MosaicTile {
+            x: 0,
+            y_xyz: 0,
+            image: solid([10, 20, 30, 255]),
+        }];
+        let m = Mosaic::new(
+            TileRange {
+                zoom: 0,
+                x_min: 0,
+                x_max: 0,
+                y_min: 0,
+                y_max: 0,
+            },
+            &tiles,
+            4,
+        )
+        .unwrap();
+        // 北极瓦片：上半部分超过 85.05°，应填冰盖色
+        let extent = GeoExtent::from_degrees(-10.0, 80.0, 10.0, 90.0).unwrap();
+        let out = reproject_to_geographic(&m, extent, 8, [232, 239, 245, 255]).unwrap();
+        assert_eq!(out.pixel(0, 0), Some([232, 239, 245, 255]), "极点应填冰盖");
+        let mid = out.pixel(0, 7).unwrap();
+        assert_ne!(mid, [232, 239, 245, 255], "80° 附近仍有影像");
+        assert_eq!(mid, [10, 20, 30, 255]);
+    }
+
+    #[test]
+    fn 重投影左右顺序与经度递增一致() {
+        // 左半张红、右半张蓝：输出左列应偏红、右列偏蓝
+        let tiles = vec![
+            MosaicTile {
+                x: 0,
+                y_xyz: 0,
+                image: solid([255, 0, 0, 255]),
+            },
+            MosaicTile {
+                x: 1,
+                y_xyz: 0,
+                image: solid([0, 0, 255, 255]),
+            },
+        ];
+        let r = TileRange {
+            zoom: 1,
+            x_min: 0,
+            x_max: 1,
+            y_min: 0,
+            y_max: 0,
+        };
+        let m = Mosaic::new(r, &tiles, 4).unwrap();
+        let extent = GeoExtent::from_degrees(-180.0, -10.0, 180.0, 10.0).unwrap();
+        let out = reproject_to_geographic(&m, extent, 8, [0, 0, 0, 255]).unwrap();
+        let l = out.pixel(0, 4).unwrap();
+        let rr = out.pixel(7, 4).unwrap();
+        assert!(l[0] > l[2], "西侧应偏红：{l:?}");
+        assert!(rr[2] > rr[0], "东侧应偏蓝：{rr:?}");
+    }
+
+    #[test]
+    fn 非法范围与零输出尺寸被拒绝() {
+        let m = Mosaic::new(range1(), &[], 4).unwrap();
+        let bad = GeoExtent {
+            west: 1.0,
+            south: -0.1,
+            east: -1.0,
+            north: 0.1,
+        };
+        assert!(reproject_to_geographic(&m, bad, 8, [0, 0, 0, 255]).is_err());
+        let ok = GeoExtent::from_degrees(-10.0, -10.0, 10.0, 10.0).unwrap();
+        assert!(reproject_to_geographic(&m, ok, 0, [0, 0, 0, 255]).is_err());
+    }
+
+    #[test]
+    fn extent_from_rect保留球面范围() {
+        let rect = GeoRect::new(-FRAC_PI_2, -0.5, 0.0, 0.5).unwrap();
+        let e = extent_from_rect(rect).unwrap();
+        assert!((e.east).abs() < 1e-12);
+        assert!(e.west < 0.0);
+    }
+
+    #[test]
+    fn 请求计划生成正确数量的url() {
+        use earth_streaming::arcgis_world_imagery;
+        let p = arcgis_world_imagery();
+        // Geographic L2 的一个瓦片跨 45°×45°，Z=3 时通常覆盖 1~2 张 Mercator 瓦片
+        let extent = GeoExtent::from_degrees(0.0, 0.0, 45.0, 45.0).unwrap();
+        let plan = tile_fetch_plan(&p, extent, 2).unwrap();
+        assert!(!plan.is_empty());
+        assert!(plan.iter().all(|(_, u)| u.contains("MapServer/tile/3/")));
+        assert!(plan.iter().all(|(id, _)| id.level == 3));
+    }
+}

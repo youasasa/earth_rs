@@ -29,7 +29,7 @@ use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use earth_formats::{
     FormatError, Mesh,
-    atlas::{AtlasConfig, TileAtlas, UvRect, UvTransform, remap_uv},
+    atlas::{AtlasConfig, AtlasRegion, TileAtlas, UvRect, UvTransform, remap_uv},
     imagery::RgbaImage,
     tile_mesh::{GeoRect, TileSegments, generate_tile_mesh},
 };
@@ -154,6 +154,40 @@ impl TileMeshCache {
     /// 图集已占用 slot 数（诊断用）。
     pub fn atlas_used_slots(&self) -> usize {
         self.atlas.as_ref().map_or(0, TileAtlas::used_slots)
+    }
+
+    /// 把一张**已解码的瓦片影像**写入该瓦片当前占用的图集 slot。
+    ///
+    /// 在线影像数据到达时调用：调度器 `complete` 之后，用这里替换掉
+    /// 离线裁切的低清占位。瓦片当前不在可见集（没有 slot）时返回错误，
+    /// 而不是静默丢数据——调用方应据此决定重试还是放弃。
+    pub fn write_tile_image(&mut self, id: TileId, image: &RgbaImage) -> Result<(), FormatError> {
+        let atlas = self
+            .atlas
+            .as_mut()
+            .ok_or_else(|| FormatError::param("未启用图集，无法写入瓦片影像"))?;
+        let key = atlas_key(id);
+        let slot = atlas
+            .slot_of(key)
+            .ok_or_else(|| FormatError::param("瓦片当前没有图集 slot（可能已出画）"))?;
+        atlas.write_slot_image(slot, image)
+    }
+
+    /// 取出并清空累积的脏区域，供 `FrameState` 携带给渲染层做增量上传。
+    pub fn drain_dirty_regions(&mut self) -> Vec<AtlasRegion> {
+        self.atlas
+            .as_mut()
+            .map_or_else(Vec::new, TileAtlas::drain_dirty)
+    }
+
+    /// 当前待上传的脏区域数（诊断用，不清空）。
+    pub fn dirty_region_count(&self) -> usize {
+        self.atlas.as_ref().map_or(0, TileAtlas::dirty_count)
+    }
+
+    /// 按版本回溯图集脏区域；`None` 表示必须全量重传。
+    pub fn atlas_dirty_since(&self, since: u64) -> Option<Vec<AtlasRegion>> {
+        self.atlas.as_ref().and_then(|a| a.dirty_since(since))
     }
 
     /// 确保 `ids` 中每个瓦片都有网格，返回本帧新生成的数量。

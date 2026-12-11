@@ -52,6 +52,7 @@
 
 pub mod budget;
 pub mod cache;
+pub mod imagery;
 pub mod lod;
 pub mod priority;
 pub mod request;
@@ -60,6 +61,11 @@ pub mod tile;
 
 pub use budget::{BudgetSnapshot, ResourceBudget};
 pub use cache::{CacheStats, InsertOutcome, LruCache};
+pub use imagery::{
+    ARCGIS_WORLD_IMAGERY_ATTRIBUTION, ARCGIS_WORLD_IMAGERY_TEMPLATE, GeoExtent, ImageryProvider,
+    TileRange, UrlTemplateImageryProvider, arcgis_world_imagery, lonlat_to_mercator_uv,
+    mercator_tile_range, zoom_for_geographic_level,
+};
 pub use lod::{LodSelection, LodView, MAX_VISITED_NODES, select_tiles};
 pub use priority::{RequestPriority, screen_space_error};
 pub use request::{Request, RequestId, RequestQueue, RequestState, RequestStats};
@@ -193,6 +199,14 @@ pub enum StreamingError {
         /// 上限。
         limit: usize,
     },
+
+    /// 影像 URL 模板非法（未知占位符、缺少必要占位符、层级越界等）。
+    #[error("影像 URL 模板非法：{0}")]
+    InvalidImageryTemplate(String),
+
+    /// 影像经纬度范围非法（非有限数、区间倒置、超出球面范围等）。
+    #[error("影像经纬度范围非法：{0}")]
+    InvalidImageryExtent(String),
 }
 
 impl From<StreamingError> for EarthError {

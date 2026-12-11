@@ -26,11 +26,13 @@
 //! 真正的 GPU 资源由 `RenderSession` 持有。这样引擎在未绑定设备时
 //! 也能产出完整的、可校验的命令图。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use earth_core::Diagnostic;
 use earth_formats::{
     Mesh,
+    atlas::AtlasRegion,
     imagery::{RgbaImage, procedural_world_map},
     sphere,
 };
@@ -46,8 +48,13 @@ use earth_streaming::{
 use glam::{DMat4, DVec3};
 
 use crate::{
-    EngineError, config::EngineConfig, frame::FrameState, frame::FrameStats, orbit::OrbitCamera,
-    tiles::TileMeshCache,
+    EngineError,
+    config::EngineConfig,
+    frame::FrameState,
+    frame::FrameStats,
+    online_tiles::{TileDataSource, extent_from_rect},
+    orbit::OrbitCamera,
+    tiles::{TileMeshCache, geographic_rect},
 };
 
 /// 逻辑资源槽位。
@@ -110,6 +117,17 @@ pub struct Engine {
     tile_meshes: TileMeshCache,
     /// 上一帧 LOD 选出的可见瓦片。
     visible_tiles: Vec<TileId>,
+    /// 可选的按瓦片在线影像数据源。
+    ///
+    /// `None`（默认）时图集内容全部来自整幅等距圆柱贴图的 `crop_uv`；
+    /// `Some` 时由它把网络/磁盘瓦片装配成每个 slot 的影像。
+    tile_source: Option<Arc<dyn TileDataSource>>,
+    /// 已交付到图集的瓦片 → 内容版本。
+    ///
+    /// 重投影一张瓦片要拼 mosaic + 逐像素采样，不能每帧重做。
+    /// 记录版本后，只有首次交付或显式 [`Self::invalidate_tile_imagery`]
+    /// 才重新装配；后续帧复用调度器缓存里的字节。
+    tile_delivery: HashMap<TileId, u64>,
     record_config: RecordConfig,
     frame: u64,
     diagnostics: Vec<Diagnostic>,
@@ -158,6 +176,8 @@ impl Engine {
             scheduler: Scheduler::new(budget),
             tile_meshes,
             visible_tiles: Vec::new(),
+            tile_source: None,
+            tile_delivery: HashMap::new(),
             record_config,
             frame: 0,
             diagnostics,
@@ -235,6 +255,43 @@ impl Engine {
     /// 图集已占用 slot 数。
     pub fn atlas_used_slots(&self) -> usize {
         self.tile_meshes.atlas_used_slots()
+    }
+
+    /// 按版本回溯图集脏区域，供 `RenderSession` 跨帧合并增量上传。
+    ///
+    /// `None` 表示脏写入历史被截断或图集未启用，必须整张重传。
+    /// 有了它，连续多帧 `update` 却不渲染也不会丢掉中间帧的瓦片内容。
+    pub fn atlas_dirty_since(&self, since: u64) -> Option<Vec<AtlasRegion>> {
+        self.tile_meshes.atlas_dirty_since(since)
+    }
+
+    /// 注入按瓦片影像数据源。
+    ///
+    /// 引擎本身不发起网络请求：数据源由平台层提供（磁盘缓存 +
+    /// `tools/fetch_tiles.py` 预取），这里只是装配入口。注入后
+    /// `update` 会把就绪的瓦片写进图集 slot，并通过
+    /// `FrameState::dirty_atlas_regions` 让渲染层增量上传。
+    pub fn with_tile_source(mut self, source: Arc<dyn TileDataSource>) -> Self {
+        self.tile_source = Some(source);
+        self
+    }
+
+    /// 当前数据源名称（未注入时为 `None`）。
+    pub fn tile_source_name(&self) -> Option<&str> {
+        self.tile_source.as_deref().map(|s| s.name())
+    }
+
+    /// 清除已交付记录，下一帧重新装配所有可见瓦片。
+    ///
+    /// viewer 在批量预取完成后调用：新瓦片到达或高清替换时，
+    /// 靠内容版本变化触发重写；显式失效则用于强制整批刷新。
+    pub fn invalidate_tile_imagery(&mut self) {
+        self.tile_delivery.clear();
+    }
+
+    /// 已交付的在线瓦片数（诊断）。
+    pub fn delivered_tile_count(&self) -> usize {
+        self.tile_delivery.len()
     }
 
     /// 流式调度器（只读）。
@@ -358,13 +415,58 @@ impl Engine {
         }
         let batch = self.scheduler.tick();
         let dispatched = batch.len();
-        // 程序化瓦片的数据在本地即时就绪，因此派发后立刻完成请求：
-        // 释放并发额度、把资源键写入 LRU 缓存。真实网络 / 磁盘后端会在
-        // 数据到达时做同一步，调度器本身一行都不用改。
+        // --- 完成请求：数据来自可插拔的按瓦片影像源 ---
+        //
+        // 默认（无数据源）仍是「程序化即时完成」：把请求键写进 LRU 缓存，
+        // 释放并发额度，图集内容由整幅贴图裁切填充。
+        //
+        // 注入数据源后，链路变成真正的在线影像：
+        //   数据源 load(Geographic 瓦片 bbox) → 拼 Mercator mosaic → 重投影
+        //   → TileAtlas::write_slot_image 写 slot（登记脏区域）
+        //   → scheduler.complete(真实 PPM 字节) 写 LRU 缓存
+        //   → FrameState.dirty_atlas_regions → RenderSession 增量上传
+        //
+        // 未就绪的瓦片保留离线裁切的占位内容，等数据到达后只替换对应
+        // slot，与 Cesium「低清占位 → 高清渐次替换」一致。
+        let source = self.tile_source.clone();
+        let mut online_delivered = 0usize;
         for id in batch {
-            let data = id.value().to_string().into_bytes();
+            let Some(&tile) = self.scheduler.key_of(id) else {
+                let _ = self.scheduler.complete(id, Vec::new());
+                continue;
+            };
+            let data = match &source {
+                Some(src) if self.config.tile_lod.enabled => {
+                    if self.tile_delivery.contains_key(&tile) {
+                        // 已交付：复用缓存里的字节，不重做重投影。
+                        self.scheduler
+                            .cached(&tile)
+                            .cloned()
+                            .unwrap_or_else(|| id.value().to_string().into_bytes())
+                    } else {
+                        let extent = extent_from_rect(geographic_rect(tile)?)?;
+                        match src.load(tile, extent) {
+                            Some((image, version)) => {
+                                // 瓦片可能刚刚出画（没有 slot），写入失败
+                                // 不是致命错误：下帧重新可见时会再试。
+                                if self.tile_meshes.write_tile_image(tile, &image).is_ok() {
+                                    self.tile_delivery.insert(tile, version);
+                                    online_delivered += 1;
+                                }
+                                image.to_ppm()
+                            }
+                            None => id.value().to_string().into_bytes(),
+                        }
+                    }
+                }
+                _ => id.value().to_string().into_bytes(),
+            };
             let _ = self.scheduler.complete(id, data);
         }
+        // 瓦片移出视野后清掉交付记录，重新进入时允许重新装配。
+        let visible_set: HashSet<TileId> = visible_tiles.iter().copied().collect();
+        self.tile_delivery.retain(|k, _| visible_set.contains(k));
+        let dirty_atlas_regions = self.tile_meshes.drain_dirty_regions();
 
         let tile_draws = if self.config.tile_lod.enabled {
             visible_tiles.len()
@@ -383,6 +485,8 @@ impl Engine {
             tile_draws,
             lod_max_level,
             tiles_generated,
+            online_tiles_delivered: online_delivered,
+            dirty_atlas_regions: dirty_atlas_regions.len(),
         };
         self.visible_tiles = visible_tiles.clone();
 
@@ -394,6 +498,7 @@ impl Engine {
             relative,
             commands,
             visible_tiles,
+            dirty_atlas_regions,
             stats,
         })
     }
@@ -721,5 +826,101 @@ mod tests {
             e.update(0, 600),
             Err(EngineError::ZeroViewport(0, 600))
         ));
+    }
+
+    /// 内存假数据源：可控地模拟「在线瓦片尚未到达 / 已到达」。
+    struct FakeSource {
+        ready: bool,
+        color: [u8; 4],
+    }
+
+    impl TileDataSource for FakeSource {
+        fn name(&self) -> &str {
+            "fake-online"
+        }
+
+        fn load(
+            &self,
+            _tile: TileId,
+            _extent: earth_streaming::GeoExtent,
+        ) -> Option<(RgbaImage, u64)> {
+            if !self.ready {
+                return None;
+            }
+            Some((RgbaImage::solid(64, 64, self.color).unwrap(), 7))
+        }
+    }
+
+    fn with_fake(ready: bool) -> Engine {
+        engine().with_tile_source(Arc::new(FakeSource {
+            ready,
+            color: [200, 100, 50, 255],
+        }))
+    }
+
+    #[test]
+    fn 在线数据源未就绪时保留离线占位() {
+        let mut e = with_fake(false);
+        assert_eq!(e.tile_source_name(), Some("fake-online"));
+        let f = e.update(800, 600).unwrap();
+        assert_eq!(f.stats.online_tiles_delivered, 0);
+        assert_eq!(e.delivered_tile_count(), 0);
+        // 离线裁切仍会初始化图集 slot，所以脏区域不为零。
+        assert!(f.stats.dirty_atlas_regions > 0);
+        let bytes = f
+            .visible_tiles
+            .iter()
+            .find_map(|t| e.scheduler().cached(t))
+            .expect("完成请求仍会写入缓存");
+        assert!(!bytes.starts_with(b"P6\n"), "未就绪时应回退程序化占位数据");
+    }
+
+    #[test]
+    fn 在线数据源交付真实ppm字节且渐次收敛() {
+        let mut e = with_fake(true);
+        let mut frames = Vec::new();
+        // max_in_flight=6，一帧只完成 6 个请求，需要几帧才铺满可见集。
+        for _ in 0..12 {
+            frames.push(e.update(800, 600).unwrap());
+        }
+        let total: usize = frames.iter().map(|f| f.stats.online_tiles_delivered).sum();
+        assert!(total > 0, "应至少交付若干在线瓦片");
+        let last = frames.last().unwrap();
+        assert_eq!(
+            e.delivered_tile_count(),
+            last.stats.visible_tiles,
+            "所有可见瓦片最终都应装配"
+        );
+        assert_eq!(last.stats.online_tiles_delivered, 0, "收敛后静态帧零交付");
+        let bytes = last
+            .visible_tiles
+            .iter()
+            .find_map(|t| e.scheduler().cached(t))
+            .expect("完成请求应写入缓存");
+        assert!(bytes.starts_with(b"P6\n"), "缓存应是真实影像 PPM 字节");
+        // 失效交付记录后重新装配（高清替换路径）
+        e.invalidate_tile_imagery();
+        let f = e.update(800, 600).unwrap();
+        assert!(f.stats.online_tiles_delivered > 0);
+    }
+
+    #[test]
+    fn 跨帧脏区域按版本合并不丢失() {
+        let mut e = with_fake(true);
+        let mut per_frame = Vec::new();
+        // 连续多帧 update 却不渲染：帧快照里的「本帧脏区」会被丢弃，
+        // 渲染层必须靠 dirty_since 回溯才不会漏掉中间帧的瓦片。
+        for _ in 0..6 {
+            let f = e.update(800, 600).unwrap();
+            per_frame.push(f.stats.dirty_atlas_regions);
+        }
+        let merged = e.atlas_dirty_since(0).unwrap();
+        assert!(!merged.is_empty());
+        assert!(merged.len() >= per_frame.iter().copied().max().unwrap());
+        let g = e.atlas_generation();
+        assert!(
+            e.atlas_dirty_since(g).unwrap().is_empty(),
+            "上传到最新版本后应无脏区"
+        );
     }
 }

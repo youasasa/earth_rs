@@ -127,6 +127,15 @@ impl<K: Eq + std::hash::Hash + Ord + Clone> Scheduler<K> {
         self.queue.find_active(key)
     }
 
+    /// 查询请求对应的资源键（供完成回调定位瓦片）。
+    ///
+    /// 派发后调用方通常只持有 [`RequestId`]，但要写图集 slot 得知道
+    /// 是哪个 `TileId`。让调度器自己回答，避免上层再维护一份
+    /// `id → key` 映射而产生不一致。
+    pub fn key_of(&self, id: RequestId) -> Option<&K> {
+        self.queue.get(id).map(|r| &r.key)
+    }
+
     /// 调整排队中请求的优先级。
     pub fn reprioritize(&mut self, id: RequestId, priority: RequestPriority) -> bool {
         self.queue.reprioritize(id, priority)

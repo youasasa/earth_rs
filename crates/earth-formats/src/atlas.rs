@@ -17,7 +17,16 @@
 //!
 //! 这样既保留了「一次绑定、每瓦片一次 draw call」的低状态切换开销，
 //! 又为将来接入按瓦片的在线影像服务留好了位置：只需把
-//! [`crop_uv`] 换成网络返回的瓦片图，其余链路不变。
+//! [`crop_uv`] 换成 [`TileAtlas::write_slot_image`] 写入网络返回的瓦片图，
+//! 其余链路不变。
+//!
+//! # 脏 slot 与增量上传
+//!
+//! 图集默认 2176×2176，整张纹理约 19 MB。相机移动时通常只有几个新
+//! 进入视野的瓦片需要写入，若每次都整张重传， PCIe 带宽会白白吃掉
+//! 几毫秒。所以这里维护一个「自上次 [`TileAtlas::drain_dirty`] 以来
+//! 内容变化过的 slot」集合，渲染层按 [`AtlasRegion`] 只上传这些矩形。
+//! 这与 Cesium `ImageryLayer` 只更新新到达瓦片纹理的做法一致。
 //!
 //! # gutter（边缘留白）不能省
 //!
@@ -34,7 +43,7 @@
 //! 而不是直接沿用 `global_uv` 的返回值，所以顺带修掉了这个接缝：
 //! 反推 `t` 时若发现 `u < u0` 就加 1，把它拉回连续区间。
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use crate::{FormatError, Mesh, imagery::RgbaImage, tile_mesh::GeoRect};
@@ -45,6 +54,8 @@ pub const DEFAULT_TILE_SIZE: u32 = 64;
 pub const DEFAULT_GUTTER: u32 = 2;
 /// 默认图集每边 slot 数（容量 = 平方）。
 pub const DEFAULT_SLOTS_PER_SIDE: u32 = 32;
+/// 脏写入历史上限。超限时放弃增量、退回全量上传（安全降级）。
+const MAX_DIRTY_HISTORY: usize = 8192;
 
 /// 图集布局参数。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,6 +111,35 @@ impl AtlasConfig {
     /// slot 总数。
     pub fn capacity(&self) -> usize {
         (self.slots_per_side as usize).saturating_mul(self.slots_per_side as usize)
+    }
+}
+
+/// 图集里的一个像素矩形，用于**局部纹理上传**。
+///
+/// 坐标以图集左上角为原点，覆盖整个 slot（含两侧 gutter），这样一次
+/// `write_texture` 就能把内容区与边缘复制像素一起写进去，不会出现
+/// 「内容更新了、gutter 还是旧颜色」的串色。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AtlasRegion {
+    /// 左边界（像素）。
+    pub x: u32,
+    /// 上边界（像素）。
+    pub y: u32,
+    /// 宽度（像素）。
+    pub width: u32,
+    /// 高度（像素）。
+    pub height: u32,
+}
+
+impl AtlasRegion {
+    /// 右边界（开区间）。内容为空时等于 `x`。
+    pub fn right(&self) -> u32 {
+        self.x.saturating_add(self.width)
+    }
+
+    /// 下边界（开区间）。
+    pub fn bottom(&self) -> u32 {
+        self.y.saturating_add(self.height)
     }
 }
 
@@ -235,6 +275,61 @@ pub fn crop_uv(src: &RgbaImage, rect: UvRect, size: u32) -> Result<RgbaImage, Fo
     RgbaImage::new(size, size, data)
 }
 
+/// 双线性采样一个像素，**u/v 都钳到边缘**。
+///
+/// 与 [`sample`] 的区别：`sample` 用于整幅等距圆柱影像，`u` 要 Repeat
+/// 才能跨 0° 接缝取到正确邻像素；而这里处理的是**单张独立瓦片图**，
+/// 左右边缘不是同一条经线，环绕会把东边界的像素混到西边界。
+fn sample_clamped(src: &RgbaImage, u: f64, v: f64) -> [u8; 4] {
+    let w = f64::from(src.width());
+    let h = f64::from(src.height());
+    let x = (u.clamp(0.0, 1.0) * w - 0.5).clamp(0.0, w - 1.0);
+    let y = (v.clamp(0.0, 1.0) * h - 0.5).clamp(0.0, h - 1.0);
+    let x0 = x.floor();
+    let y0 = y.floor();
+    let fx = x - x0;
+    let fy = y - y0;
+    let px = |xi: f64, yi: f64| -> [u8; 4] {
+        let cx = (xi.clamp(0.0, w - 1.0) as u32).min(src.width() - 1);
+        let cy = (yi.clamp(0.0, h - 1.0) as u32).min(src.height() - 1);
+        src.pixel(cx, cy).unwrap_or([0, 0, 0, 255])
+    };
+    let a = px(x0, y0);
+    let b = px(x0 + 1.0, y0);
+    let c = px(x0, y0 + 1.0);
+    let d = px(x0 + 1.0, y0 + 1.0);
+    let mut out = [0u8; 4];
+    for k in 0..4 {
+        let top = f64::from(a[k]) * (1.0 - fx) + f64::from(b[k]) * fx;
+        let bottom = f64::from(c[k]) * (1.0 - fx) + f64::from(d[k]) * fx;
+        out[k] = (top * (1.0 - fy) + bottom * fy).round().clamp(0.0, 255.0) as u8;
+    }
+    out
+}
+
+/// 把任意尺寸的 RGBA 瓦片图重采样成 `size × size` 正方形。
+///
+/// 在线影像服务返回的瓦片尺寸可能与图集 slot 的内容区不一致（XYZ 常见
+/// 256×256，图集默认 64×64），这里统一缩放，调用方不必关心尺寸匹配。
+pub fn resample_square(src: &RgbaImage, size: u32) -> Result<RgbaImage, FormatError> {
+    if size == 0 {
+        return Err(FormatError::param("重采样尺寸不能为 0"));
+    }
+    let pixels = (size as usize)
+        .checked_mul(size as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| FormatError::param("重采样尺寸溢出"))?;
+    let mut data = Vec::with_capacity(pixels);
+    for y in 0..size {
+        let v = (f64::from(y) + 0.5) / f64::from(size);
+        for x in 0..size {
+            let u = (f64::from(x) + 0.5) / f64::from(size);
+            data.extend_from_slice(&sample_clamped(src, u, v));
+        }
+    }
+    RgbaImage::new(size, size, data)
+}
+
 /// 把网格的全局 UV 重映射到某个图集 slot 的内容区。
 ///
 /// # 为什么能从 UV 反推局部参数
@@ -272,6 +367,20 @@ pub struct TileAtlas {
     slots: HashMap<u64, usize>,
     /// 本帧可见 key 的顺序，用于稳定分配。
     order: Vec<u64>,
+    /// 自上次 [`Self::drain_dirty`] 以来内容变化过的 slot（本帧诊断用）。
+    ///
+    /// 用 `BTreeSet` 而不是 `Vec`：同一 slot 在一帧内被多次写入（例如
+    /// 低清占位 → 高清瓦片到达）只需上传一次，且输出顺序确定。
+    dirty: BTreeSet<usize>,
+    /// 每次写入的 `(generation, slot)` 历史。
+    ///
+    /// 渲染层持有的是 `&Engine`，无法主动清空脏集合；若把「清空」绑在
+    /// `Engine::update` 上，连续产出多帧却不渲染（在线瓦片渐次加载正是
+    /// 如此）会丢掉中间帧的脏区域。改为按版本回溯：渲染层记住自己上传
+    /// 到的 generation，查询 `> since` 的所有写入，天然跨帧合并。
+    history: Vec<(u64, usize)>,
+    /// 历史被截断，不能再安全增量，必须全量上传。
+    history_truncated: bool,
     generation: u64,
     writes: u64,
 }
@@ -286,6 +395,9 @@ impl TileAtlas {
             config,
             slots: HashMap::new(),
             order: Vec::new(),
+            dirty: BTreeSet::new(),
+            history: Vec::new(),
+            history_truncated: false,
             generation: 0,
             writes: 0,
         })
@@ -319,6 +431,81 @@ impl TileAtlas {
     /// 某个 key 当前占用的 slot 索引。
     pub fn slot_of(&self, key: u64) -> Option<usize> {
         self.slots.get(&key).copied()
+    }
+
+    /// 某个 slot 覆盖的像素矩形（含 gutter），用于局部纹理上传。
+    ///
+    /// 越界索引会钳到最后一个 slot，保证返回值永远落在图集内；
+    /// 调用方仍应先用 `slot < capacity` 校验，避免静默写到错误位置。
+    pub fn slot_region(&self, slot: usize) -> AtlasRegion {
+        let cap = self.config.capacity();
+        let s = slot.min(cap.saturating_sub(1));
+        let ss = self.config.slot_size();
+        let sps = self.config.slots_per_side as usize;
+        AtlasRegion {
+            x: (s % sps) as u32 * ss,
+            y: (s / sps) as u32 * ss,
+            width: ss,
+            height: ss,
+        }
+    }
+
+    /// 当前待上传的脏区域（**只读**，不清空）。
+    ///
+    /// 顺序按 slot 索引升序，与 [`Self::drain_dirty`] 一致。
+    pub fn dirty_regions(&self) -> Vec<AtlasRegion> {
+        self.dirty.iter().map(|&s| self.slot_region(s)).collect()
+    }
+
+    /// 取出并清空脏区域。
+    ///
+    /// 语义是「**本帧新增**」：`Engine` 产出 `FrameState` 时调用，把结果
+    /// 放进帧快照做诊断。渲染层不依赖它做上传，而是用
+    /// [`Self::dirty_since`] 按版本回溯，因此连续多帧不渲染也不会丢内容。
+    pub fn drain_dirty(&mut self) -> Vec<AtlasRegion> {
+        let slots: Vec<usize> = self.dirty.iter().copied().collect();
+        self.dirty.clear();
+        slots.into_iter().map(|s| self.slot_region(s)).collect()
+    }
+
+    /// 返回 `generation` 大于 `since` 的所有写入涉及的 slot 区域（去重）。
+    ///
+    /// `None` 表示历史已被截断，**不能安全增量**，调用方必须整张重传。
+    /// 这是唯一不会静默丢内容的降级路径。
+    pub fn dirty_since(&self, since: u64) -> Option<Vec<AtlasRegion>> {
+        if self.history_truncated {
+            return None;
+        }
+        let slots: BTreeSet<usize> = self
+            .history
+            .iter()
+            .filter(|(g, _)| *g > since)
+            .map(|(_, s)| *s)
+            .collect();
+        Some(slots.into_iter().map(|s| self.slot_region(s)).collect())
+    }
+
+    /// 待上传的脏 slot 数（诊断用）。
+    pub fn dirty_count(&self) -> usize {
+        self.dirty.len()
+    }
+
+    /// 把一张**已解码的瓦片图**写入指定 slot（含 gutter 边缘复制）。
+    ///
+    /// 这是「在线影像后端」的落点：网络返回的 JPEG/PNG 在平台层解码成
+    /// [`RgbaImage`] 后直接交给这里，尺寸不符时自动双线性缩放到
+    /// `tile_size`，不需要再经过整幅等距圆柱贴图。
+    pub fn write_slot_image(&mut self, slot: usize, image: &RgbaImage) -> Result<(), FormatError> {
+        if slot >= self.config.capacity() {
+            return Err(FormatError::param("slot 索引越界"));
+        }
+        let ts = self.config.tile_size;
+        let tile = if image.width() == ts && image.height() == ts {
+            RgbaImage::new(ts, ts, image.as_slice().to_vec())?
+        } else {
+            resample_square(image, ts)?
+        };
+        self.blit_slot(slot, &tile)
     }
 
     /// 某个 key 当前对应的 UV 变换。
@@ -370,7 +557,7 @@ impl TileAtlas {
             }
         }
         let removed = self.slots.len() - keep.len();
-        let occupied: std::collections::HashSet<usize> = keep.values().copied().collect();
+        let occupied: HashSet<usize> = keep.values().copied().collect();
         let mut free: Vec<usize> = (0..cap).filter(|s| !occupied.contains(s)).collect();
         free.reverse(); // pop 从小索引开始，slot 分配确定性更好
         self.slots = keep;
@@ -388,10 +575,10 @@ impl TileAtlas {
             self.slots.insert(key, slot);
             written += 1;
         }
-        if written > 0 || removed > 0 {
-            self.generation = self.generation.wrapping_add(1);
-        }
-        self.writes = self.writes.saturating_add(written);
+        // 内容版本号与写入计数由 `blit_slot` 统一维护。
+        // **回收 slot 不递增 generation**：它不改变任何可见瓦片的内容，
+        // 相机小幅移动时若因此重传整张 19 MB 图集就白费了增量上传。
+        let _ = removed;
         Ok(written)
     }
 
@@ -406,22 +593,45 @@ impl TileAtlas {
             return Err(FormatError::param("slot 索引越界"));
         }
         let tile = crop_uv(src, rect, self.config.tile_size)?;
+        self.blit_slot(slot, &tile)
+    }
+
+    /// 把一张 `tile_size × tile_size` 的子图铺进 slot，并登记脏区域。
+    ///
+    /// 所有写入路径（离线裁切 / 在线瓦片）最终都汇聚到这里，保证
+    /// `generation`、`writes`、`dirty` 三者不会漏更新。
+    fn blit_slot(&mut self, slot: usize, tile: &RgbaImage) -> Result<(), FormatError> {
         let ss = self.config.slot_size();
         let g = self.config.gutter;
+        let ts = self.config.tile_size;
         let dim = self.config.dimension();
         let sx = (slot % self.config.slots_per_side as usize) as u32 * ss;
         let sy = (slot / self.config.slots_per_side as usize) as u32 * ss;
-        let data = self.image.as_mut_slice();
-        for ly in 0..ss {
-            let cy = ly.saturating_sub(g).min(self.config.tile_size - 1);
-            for lx in 0..ss {
-                let cx = lx.saturating_sub(g).min(self.config.tile_size - 1);
-                let px = tile.pixel(cx, cy).unwrap_or([0, 0, 0, 255]);
-                let x = sx + lx;
-                let y = sy + ly;
-                let i = (u64::from(y) * u64::from(dim) + u64::from(x)) as usize * 4;
-                data[i..i + 4].copy_from_slice(&px);
+        {
+            let data = self.image.as_mut_slice();
+            for ly in 0..ss {
+                let cy = ly.saturating_sub(g).min(ts - 1);
+                for lx in 0..ss {
+                    let cx = lx.saturating_sub(g).min(ts - 1);
+                    let px = tile.pixel(cx, cy).unwrap_or([0, 0, 0, 255]);
+                    let x = sx + lx;
+                    let y = sy + ly;
+                    let i = (u64::from(y) * u64::from(dim) + u64::from(x)) as usize * 4;
+                    data[i..i + 4].copy_from_slice(&px);
+                }
             }
+        }
+        self.dirty.insert(slot);
+        self.generation = self.generation.wrapping_add(1);
+        self.writes = self.writes.saturating_add(1);
+        if self.history.len() >= MAX_DIRTY_HISTORY {
+            // 放弃增量能力，强制渲染层全量上传；不能只丢最旧的几条，
+            // 否则某个 slot 会永远不再被上传却没有任何报错。
+            self.history.clear();
+            self.history_truncated = true;
+        }
+        if !self.history_truncated {
+            self.history.push((self.generation, slot));
         }
         Ok(())
     }
@@ -633,5 +843,155 @@ mod tests {
             assert!(mesh.vertices[ix].uv[0] >= mesh.vertices[ix - 1].uv[0]);
         }
         assert!(mesh.vertices[0].uv[0] >= t.offset[0] as f32);
+    }
+
+    #[test]
+    fn slot区域覆盖整个slot含gutter() {
+        let atlas = TileAtlas::new(AtlasConfig::new(16, 2, 4).unwrap()).unwrap();
+        // slot_size = 20，dimension = 80，每行 4 个 slot
+        assert_eq!(
+            atlas.slot_region(0),
+            AtlasRegion {
+                x: 0,
+                y: 0,
+                width: 20,
+                height: 20
+            }
+        );
+        assert_eq!(
+            atlas.slot_region(5),
+            AtlasRegion {
+                x: 20,
+                y: 20,
+                width: 20,
+                height: 20
+            }
+        );
+        assert_eq!(
+            (atlas.slot_region(0).right(), atlas.slot_region(0).bottom()),
+            (20, 20)
+        );
+        // 越界索引钳到最后一个 slot，保证矩形永远落在图集内
+        let last = atlas.slot_region(999);
+        assert_eq!((last.x, last.y), (60, 60));
+        assert!(last.right() <= atlas.config().dimension());
+        assert!(last.bottom() <= atlas.config().dimension());
+    }
+
+    #[test]
+    fn 脏区域只在写入后产生且drain清空() {
+        let mut atlas = TileAtlas::new(AtlasConfig::new(16, 2, 4).unwrap()).unwrap();
+        let img = RgbaImage::solid(8, 8, [1, 2, 3, 255]).unwrap();
+        let r = UvRect {
+            u0: 0.0,
+            v0: 0.0,
+            u1: 0.5,
+            v1: 0.5,
+        };
+        assert!(atlas.dirty_regions().is_empty());
+        assert_eq!(atlas.ensure(&[7], &[r], &img).unwrap(), 1);
+        assert_eq!(atlas.dirty_count(), 1);
+        let g = atlas.generation();
+        // 同一可见集重复调用：零写入、generation 不变，脏集合保留到 drain
+        assert_eq!(atlas.ensure(&[7], &[r], &img).unwrap(), 0);
+        assert_eq!(atlas.dirty_count(), 1);
+        assert_eq!(atlas.generation(), g);
+        let drained = atlas.drain_dirty();
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0], atlas.slot_region(atlas.slot_of(7).unwrap()));
+        assert!(atlas.dirty_regions().is_empty());
+        assert!(atlas.drain_dirty().is_empty());
+    }
+
+    #[test]
+    fn 同一slot多次写入只产生一个脏区域() {
+        let mut atlas = TileAtlas::new(AtlasConfig::new(16, 2, 2).unwrap()).unwrap();
+        let a = RgbaImage::solid(4, 4, [10, 20, 30, 255]).unwrap();
+        let b = RgbaImage::solid(4, 4, [200, 100, 50, 255]).unwrap();
+        let slot = 2;
+        atlas.write_slot_image(slot, &a).unwrap();
+        atlas.write_slot_image(slot, &b).unwrap();
+        assert_eq!(atlas.dirty_count(), 1, "低清占位→高清到达只上传一次");
+        assert_eq!(atlas.writes(), 2);
+        assert_eq!(atlas.generation(), 2);
+        // 后写入的内容生效
+        let r = atlas.slot_region(slot);
+        assert_eq!(
+            atlas.image().pixel(r.x + 3, r.y + 3),
+            Some([200, 100, 50, 255])
+        );
+    }
+
+    #[test]
+    fn 回收slot不递增generation() {
+        let mut atlas = TileAtlas::new(AtlasConfig::new(16, 2, 2).unwrap()).unwrap();
+        let img = RgbaImage::solid(8, 8, [1, 2, 3, 255]).unwrap();
+        let r = UvRect {
+            u0: 0.0,
+            v0: 0.0,
+            u1: 0.5,
+            v1: 0.5,
+        };
+        atlas.ensure(&[10, 11], &[r, r], &img).unwrap();
+        atlas.drain_dirty();
+        let g = atlas.generation();
+        // 只留 11、回收 10：可见瓦片内容未变，不该触发纹理重传
+        assert_eq!(atlas.ensure(&[11], &[r], &img).unwrap(), 0);
+        assert_eq!(atlas.generation(), g);
+        assert!(atlas.dirty_regions().is_empty());
+    }
+
+    #[test]
+    fn 写入瓦片图自动缩放且gutter边缘复制() {
+        let mut atlas = TileAtlas::new(AtlasConfig::new(8, 1, 2).unwrap()).unwrap();
+        // 输入 4×4，slot 内容区 8×8：放大后颜色不变
+        let src = RgbaImage::solid(4, 4, [77, 88, 99, 255]).unwrap();
+        atlas.write_slot_image(0, &src).unwrap();
+        let r = atlas.slot_region(0);
+        let img = atlas.image();
+        assert_eq!(img.pixel(r.x + 1, r.y + 1), Some([77, 88, 99, 255]));
+        assert_eq!(img.pixel(r.x + 8, r.y + 8), Some([77, 88, 99, 255]));
+        // gutter 是内容边缘像素向外复制
+        assert_eq!(img.pixel(r.x, r.y), Some([77, 88, 99, 255]));
+        assert!(atlas.write_slot_image(999, &src).is_err());
+    }
+
+    #[test]
+    fn 按版本回溯脏区域可跨帧合并且去重() {
+        let mut atlas = TileAtlas::new(AtlasConfig::new(16, 2, 4).unwrap()).unwrap();
+        let a = RgbaImage::solid(4, 4, [1, 2, 3, 255]).unwrap();
+        let b = RgbaImage::solid(4, 4, [9, 8, 7, 255]).unwrap();
+        atlas.write_slot_image(0, &a).unwrap();
+        let g1 = atlas.generation();
+        assert_eq!(atlas.dirty_since(0).unwrap().len(), 1);
+        assert!(atlas.dirty_since(g1).unwrap().is_empty());
+        // 跨「多帧」写入：slot 3 与 slot 0 再写一次
+        atlas.write_slot_image(3, &b).unwrap();
+        atlas.write_slot_image(0, &b).unwrap();
+        let g3 = atlas.generation();
+        let since = atlas.dirty_since(g1).unwrap();
+        assert_eq!(since.len(), 2, "slot 0 重复写入应去重");
+        assert!(since.contains(&atlas.slot_region(0)));
+        assert!(since.contains(&atlas.slot_region(3)));
+        assert!(atlas.dirty_since(g3).unwrap().is_empty());
+        // drain（产出帧快照）不能破坏按版本回溯
+        atlas.drain_dirty();
+        assert_eq!(atlas.dirty_since(g1).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn 单张瓦片图重采样不做u环绕() {
+        // 2×1：左列红、右列蓝。若错误地 Repeat，左边界会被蓝色污染。
+        let img = RgbaImage::from_rgb(2, 1, &[255, 0, 0, 0, 0, 255]).unwrap();
+        let out = resample_square(&img, 4).unwrap();
+        assert_eq!((out.width(), out.height()), (4, 4));
+        let left = out.pixel(0, 0).unwrap();
+        let right = out.pixel(3, 0).unwrap();
+        assert!(left[0] > 200 && left[2] < 60, "左边界应接近纯红：{left:?}");
+        assert!(
+            right[2] > 200 && right[0] < 60,
+            "右边界应接近纯蓝：{right:?}"
+        );
+        assert!(resample_square(&img, 0).is_err());
     }
 }

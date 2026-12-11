@@ -9,6 +9,7 @@
 //! 更重要的是：它让 engine 与窗口解耦。`earth-platform` 只要拿到
 //! `FrameState` 就能画，`engine` 完全不需要知道 Surface 的存在。
 
+use earth_formats::atlas::AtlasRegion;
 use earth_math::camera::Camera;
 use earth_math::relative::RelativeTransform;
 use earth_renderer::CommandGraph;
@@ -39,6 +40,13 @@ pub struct FrameStats {
     pub lod_max_level: u32,
     /// 本帧新生成的瓦片网格数（缓存命中时为 0）。
     pub tiles_generated: u64,
+    /// 本帧由在线影像数据源新交付的瓦片数。
+    ///
+    /// 只有首次把某瓦片的高清影像装配进图集时才计 1；后续帧复用
+    /// 调度器缓存里的字节，不再计数。
+    pub online_tiles_delivered: usize,
+    /// 本帧图集脏区域数（也就是增量上传的纹理矩形数）。
+    pub dirty_atlas_regions: usize,
 }
 
 impl FrameStats {
@@ -71,6 +79,12 @@ pub struct FrameState {
     /// `RenderSession` 用它从 `TileMeshCache` 取出对应网格；
     /// 关闭分块 LOD 时为空，会话走单网格路径。
     pub visible_tiles: Vec<TileId>,
+    /// 本帧图集内容发生变化的像素矩形（含 gutter）。
+    ///
+    /// `Engine` 产出帧时把累积的脏 slot 一次性排空到这里，
+    /// `RenderSession` 只对这几个矩形发 `write_texture`，而不是整张
+    /// 19 MB 图集重传。静态帧为空，零纹理上传。
+    pub dirty_atlas_regions: Vec<AtlasRegion>,
     /// 统计。
     pub stats: FrameStats,
 }
@@ -89,7 +103,7 @@ impl FrameState {
     /// 可读摘要，用于自检输出与性能面板。
     pub fn summary(&self) -> String {
         format!(
-            "帧 {} | {}×{} | 可见 {} / 遍历 {} / 剔除 {} | 命令 {} | 派发请求 {} | 瓦片 {} (L{}, 绘制 {}, 新生成 {})",
+            "帧 {} | {}×{} | 可见 {} / 遍历 {} / 剔除 {} | 命令 {} | 派发请求 {} | 瓦片 {} (L{}, 绘制 {}, 新生成 {}) | 在线瓦片 {} / 脏区 {}",
             self.frame,
             self.viewport.0,
             self.viewport.1,
@@ -102,6 +116,8 @@ impl FrameState {
             self.stats.lod_max_level,
             self.stats.tile_draws,
             self.stats.tiles_generated,
+            self.stats.online_tiles_delivered,
+            self.stats.dirty_atlas_regions,
         )
     }
 }
@@ -139,6 +155,7 @@ mod tests {
             relative: RelativeTransform::IDENTITY,
             commands: CommandGraph::new(),
             visible_tiles: vec![],
+            dirty_atlas_regions: vec![],
             stats: FrameStats::default(),
         };
         assert!(state.is_empty());
@@ -173,6 +190,7 @@ mod tests {
             relative: RelativeTransform::IDENTITY,
             commands: CommandGraph::new(),
             visible_tiles: vec![],
+            dirty_atlas_regions: vec![],
             stats: s,
         };
         let text = state.summary();

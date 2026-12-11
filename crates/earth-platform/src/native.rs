@@ -41,13 +41,20 @@ use crate::{
 };
 
 /// 启动原生窗口应用，阻塞直到窗口关闭。
-pub fn run_window(config: WindowConfig, engine_config: EngineConfig) -> Result<(), PlatformError> {
+pub fn run_window(
+    config: WindowConfig,
+    engine_config: EngineConfig,
+    source: Option<std::sync::Arc<dyn earth_engine::TileDataSource>>,
+) -> Result<(), PlatformError> {
     config
         .validate()
         .map_err(PlatformError::InvalidWindowConfig)?;
 
     let event_loop = EventLoop::new().map_err(|e| PlatformError::EventLoop(e.to_string()))?;
-    let engine = Engine::new(engine_config)?;
+    let mut engine = Engine::new(engine_config)?;
+    if let Some(s) = source {
+        engine = engine.with_tile_source(s);
+    }
     let session = RenderSession::new(engine.config(), config.width, config.height)?;
     let mut app = WindowApp::new(config, engine, session);
     event_loop
