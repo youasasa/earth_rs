@@ -144,21 +144,53 @@ let tileTemplate = null;
 // 瓦片（那才是 `sync_tiles` 会去查的层级）。自己定一个层级会踩
 // 「provider 被查询但一次不命中」的坑——画面与无地形完全一致且不报错。
 let demTpl = null;
-let demInFlight = 0;
 // 3D Tiles：tileset 的基准 URL（相对 uri 拼绝对地址用）。
 let tiles3dBase = null;
-let tiles3dInFlight = 0;
-const MAX_T3D_IN_FLIGHT = 4;
-let demLoadedOnce = 0;
-const MAX_DEM_IN_FLIGHT = 4;
 
-// 拉一批地形瓦片。与影像逻辑相同，但层级固定且数量更小。
+// --- 下面三个泵共用一条通道 -------------------------------------------
+//
+// 影像 / 地形 / 3D Tiles 的下载**记账**全部在 Rust 侧：去重、在飞上限、
+// 失败重试都由 `KeyedStreamer` 负责。页面只做三件事：
+//
+//   1. 问「下一批下载什么」（`pending_*` 返回清单，且已经按在飞上限裁好）；
+//   2. `fetch` 每一个；
+//   3. 成功投递 / 失败回报。
+//
+// 早先每个泵自己维护 `inFlight` 计数与 HashSet 去重，三份实现分别漏过
+// 一次重试或一次清理（地形那批实测同一张瓦片被请求 176 次）。现在页面
+// 不持有任何「已请求」状态，自然也不可能记错。
+//
+// 只有 `demLoadedOnce` 是页面自己的：它只是「首次空清单时提示一次」的
+// 防刷屏开关，与下载记账无关。
+let demLoadedOnce = 0;
+
+/// 把一个「清单 + 取件 + 投递」的批次跑完。
+///
+/// `keyOf(item)` 从清单项拆出坐标；`deliver` / `fail` 是 Rust 侧的投递函数。
+/// 抽出来是因为三个泵除了「怎么拆坐标、投给谁」之外完全一样——
+/// 之前的三份副本正是这样演化出不一致的。
+function pumpBatch(list, deliver, fail) {
+  for (const item of list) {
+    // 清单项是 `[key, url]`。`key` 可能是数组（地形坐标）也可能是字符串
+    // （3D Tiles 的 uri），所以这里**原样**传回 `deliver`/`fail`，
+    // 由调用方按自己的类型拆——不要在这里假设形状。
+    const [key, url] = item;
+    fetch(url)
+      .then((r) => (r.ok ? r.arrayBuffer() : Promise.reject(new Error('HTTP ' + r.status))))
+      .then((buf) => {
+        // 返回 false 表示解码/解析失败，Rust 侧已回报失败，这里不用再调 fail。
+        deliver(key, new Uint8Array(buf));
+      })
+      .catch(() => fail(key));
+  }
+}
+
+// 拉一批地形瓦片（数量小、解码贵，所以 Rust 侧的预算更保守）。
 function pumpDem() {
   if (!demTpl) return;
-  if (demInFlight >= MAX_DEM_IN_FLIGHT) return;
   let list;
   try {
-    list = JSON.parse(pending_dem(MAX_DEM_IN_FLIGHT - demInFlight));
+    list = JSON.parse(pending_dem());
   } catch (e) {
     console.warn('pending_dem 调用失败：' + e);
     return;
@@ -171,51 +203,34 @@ function pumpDem() {
     }
     return;
   }
-  for (const key of list) {
-    const [z, x, y] = key.split('/').map(Number);
-    const url = demTpl
-      .replace('{z}', z).replace('{level}', z)
-      .replace('{x}', x).replace('{column}', x)
-      .replace('{y}', y).replace('{row}', y);
-    demInFlight++;
-    fetch(url)
-      .then((r) => (r.ok ? r.arrayBuffer() : Promise.reject(new Error('HTTP ' + r.status))))
-      .then((buf) => {
-        if (deliver_dem(z, x, y, new Uint8Array(buf))) demLoadedOnce++;
-      })
-      .catch(() => fail_dem(z, x, y))
-      .finally(() => {
-        demInFlight--;
-      });
-  }
+  pumpBatch(
+    list,
+    (key, buf) => {
+      const [z, x, y] = key.split('/').map(Number);
+      if (deliver_dem(z, x, y, buf)) demLoadedOnce++;
+    },
+    (key) => {
+      const [z, x, y] = key.split('/').map(Number);
+      fail_dem(z, x, y);
+    },
+  );
 }
 
-// 拉一批待下载瓦片并发出去。**不 await**：下载与渲染必须并行，
-// 否则每次等网络往返就掉帧。
 // 拉一批 3D Tiles 内容（b3dm / glb）。
 function pumpTiles3d() {
-  if (!tiles3dBase || tiles3dInFlight >= MAX_T3D_IN_FLIGHT) return;
+  if (!tiles3dBase) return;
   let list;
   try {
-    list = JSON.parse(pending_tiles3d(MAX_T3D_IN_FLIGHT - tiles3dInFlight));
+    list = JSON.parse(pending_tiles3d());
   } catch (e) {
+    console.warn('pending_tiles3d 调用失败：' + e);
     return;
   }
-  for (const uri of list) {
-    // b3dm 里可能引用外部 glb（作为 uri 字段）；那种情况由 Rust 侧解析
-    // 后再次走本通道，这里只管把相对路径拼成绝对地址。
-    const url = uri.startsWith('http') ? uri : tiles3dBase + uri;
-    tiles3dInFlight++;
-    fetch(url)
-      .then((r) => (r.ok ? r.arrayBuffer() : Promise.reject(new Error('HTTP ' + r.status))))
-      .then((buf) => {
-        deliver_tiles3d(uri, new Uint8Array(buf));
-      })
-      .catch(() => fail_tiles3d(uri))
-      .finally(() => {
-        tiles3dInFlight--;
-      });
-  }
+  pumpBatch(
+    list,
+    (uri, buf) => deliver_tiles3d(uri, buf),
+    (uri) => fail_tiles3d(uri),
+  );
 }
 
 function pumpTiles() {
@@ -682,7 +697,7 @@ window.__earthStats = () => {
     const dem = JSON.parse(dem_stats());
     const t3d = JSON.parse(tiles3d_stats());
     return { ...base, online, dem, tiles3d: t3d,
-             in_flight: inFlight, dem_in_flight: demInFlight, t3d_in_flight: tiles3dInFlight,
+             in_flight: inFlight,
              dem_tpl: demTpl, tile_tpl: tileTemplate, dem_loaded_js: demLoadedOnce };
   } catch (e) {
     return { error: String(e) };

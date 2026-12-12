@@ -76,22 +76,61 @@ struct EarthApp {
     dem_template: Option<String>,
     /// 已投递的地形瓦片数（诊断用）。
     dem_loaded: u64,
-    /// 正在请求中的地形瓦片（去重，避免每帧重复发请求）。
-    dem_in_flight: std::collections::HashSet<(u32, u32, u32)>,
+    /// 地形瓦片下载调度：去重、在飞上限、失败重试。
+    ///
+    /// # 为什么键是 `(level, x, y)` 而不是别的东西
+    ///
+    /// 层级必须来自**可见集**（`Engine::visible_tiles()`），不能自己定一个
+    /// 固定层级：`DemTerrainProvider` 只在被请求的那个 `TileId` 或其祖先
+    /// 命中缓存，定错层级会「下载了很多、`loaded` 也在涨，但画面毫无变化」。
+    ///
+    /// 早先这里用 `dem_in_flight` + `dem_delivered` 两个 HashSet 手工去重，
+    /// 被证明漏了「交付后移出 in_flight 又不记 delivered 就会无限重请求」
+    /// 这类问题（实测同一批 4 个瓦片被请求 176 次）。改由 SDK 统一记账。
+    dem_stream: earth_runtime::KeyedStreamer<(u32, u32, u32)>,
     /// 3D Tiles 内容源（未启用时为 `None`）。
     tiles3d: Option<Arc<earth_platform::delivered_content::DeliveredContentSource>>,
     /// tileset.json 的基准 URL（用于把相对 uri 拼成绝对地址）。
     tileset_base: Option<String>,
-    /// 已请求过的内容 uri（避免重复）。
-    tiles3d_requested: std::collections::HashSet<String>,
-    /// **已成功投递**的地形瓦片。
+    /// 3D Tiles 内容下载调度（键是相对 tileset 的 uri）。
     ///
-    /// 只靠 `dem_in_flight` 去重是不够的：交付后要从那里移除（允许重试），
-    /// 于是一旦移除，`pending_dem` 又会把同一张瓦片排进队列——
-    /// 实测同一批 4 个瓦片被请求了 176 次，provider 缓存里却始终只有 4 张，
-    /// 而画面几乎不变（数据被反复覆盖写）。所以必须单独记「已交付」。
-    dem_delivered: std::collections::HashSet<(u32, u32, u32)>,
+    /// 与影像/地形不同，这里的「坐标」是字符串 uri，还可能两个 uri 指向
+    /// 同一个文件——所以用通用调度器而不是瓦片调度器。
+    tiles3d_stream: earth_runtime::KeyedStreamer<String>,
 }
+
+/// 页面侧的下载通道（`fetch` 由 JS 发起，SDK 只记账）。
+///
+/// # 为什么需要它
+///
+/// `KeyedStreamer` 要求一个 [`earth_runtime::HttpFetcher`] 来「发起请求」，
+/// 但在 Web 上真正的下载必须由页面做（Rust 侧单线程 + 异步 fetch）。
+/// 所以这里给一个**只记账不下载**的实现：`request` 记下 URL，
+/// `poll` 永远返回空——实际结果由页面 `fetch` 完再调 `deliver_*` 投递。
+///
+/// 这样做的代价是「同一份 URL 记录被存两次」（这里的 `requested` 与
+/// `KeyedStreamer` 的 `in_flight`），换来的是**所有资源共用一套调度逻辑**，
+/// 而不是三份各写一遍的去重代码——那三份以前分别漏过一次重试或一次清理。
+#[derive(Debug, Default)]
+struct WebChannel;
+
+impl earth_runtime::HttpFetcher for WebChannel {
+    fn request(&self, _url: &str) {
+        // 页面自己从 `pending_*` 拿到了 URL，不需要在这里再传一次。
+    }
+    fn poll(&self) -> Vec<(String, earth_runtime::FetchResult)> {
+        Vec::new()
+    }
+}
+
+/// 地形瓦片的同时在飞上限。
+///
+/// 地形瓦片是 256×256 PNG，单张约 20~40 KB，但解码比影像贵得多
+/// （逐像素算高程 + 触发网格重建），所以比影像的 8 张更保守。
+const MAX_DEM_IN_FLIGHT: usize = 4;
+
+/// 3D Tiles 内容的在飞上限。内容可能几十 MB，取更小的值避免挤占带宽。
+const MAX_T3D_IN_FLIGHT: usize = 4;
 
 /// 日志入口：统一打到浏览器控制台。
 ///
@@ -350,11 +389,10 @@ pub async fn start_full(
             terrain,
             dem_template: dem_tpl.filter(|t| !t.is_empty()),
             dem_loaded: 0,
-            dem_in_flight: std::collections::HashSet::new(),
-            dem_delivered: std::collections::HashSet::new(),
+            dem_stream: earth_runtime::KeyedStreamer::new(MAX_DEM_IN_FLIGHT),
             tiles3d: None,
             tileset_base: None,
-            tiles3d_requested: std::collections::HashSet::new(),
+            tiles3d_stream: earth_runtime::KeyedStreamer::new(MAX_T3D_IN_FLIGHT),
         });
     });
 
@@ -711,13 +749,13 @@ pub fn deliver_dem(z: u32, x: u32, y: u32, bytes: &[u8]) -> bool {
         let Some(app) = guard.as_mut() else {
             return false;
         };
-        app.dem_in_flight.remove(&(z, x, y));
         let Some(provider) = app.terrain.clone() else {
             return false;
         };
 
         let Ok(img) = earth_formats::png::decode_png(bytes) else {
             log::warn!("地形瓦片 {z}/{x}/{y} 不是合法 PNG");
+            app.dem_stream.mark_failed(&(z, x, y));
             return false;
         };
         // `decode_terrarium` 直接返回 `Vec<f64>`（不做错误报告：逐像素
@@ -726,7 +764,6 @@ pub fn deliver_dem(z: u32, x: u32, y: u32, bytes: &[u8]) -> bool {
         match provider.ingest_heights(&heights, img.width(), img.height(), tile) {
             Ok(()) => {
                 app.dem_loaded += 1;
-                app.dem_delivered.insert((tile.level, tile.x, tile.y));
                 // 新地形到了，让引擎重建受影响的瓦片网格。不通知的话，
                 // 数据在缓存里但几何还是旧的——表现是"地形不生效"。
                 app.engine.invalidate_terrain_meshes();
@@ -734,6 +771,8 @@ pub fn deliver_dem(z: u32, x: u32, y: u32, bytes: &[u8]) -> bool {
             }
             Err(e) => {
                 log::warn!("地形瓦片 {z}/{x}/{y} 摄入失败：{e}");
+                // 摄入失败不能被算作已交付，否则这张瓦片永不再试。
+                app.dem_stream.mark_failed(&(z, x, y));
                 false
             }
         }
@@ -746,7 +785,7 @@ pub fn fail_dem(z: u32, x: u32, y: u32) {
     EARTH.with(|cell| {
         let mut guard = cell.borrow_mut();
         if let Some(app) = guard.as_mut() {
-            app.dem_in_flight.remove(&(z, x, y));
+            app.dem_stream.mark_failed(&(z, x, y));
         }
     });
 }
@@ -763,7 +802,7 @@ pub fn fail_dem(z: u32, x: u32, y: u32) {
 /// 正确做法是直接用 `Engine::visible_tiles()` 里的瓦片：它们就是
 /// `sync_tiles` 会去 `request_tile_geometry` 的那些。
 #[wasm_bindgen]
-pub fn pending_dem(max: usize) -> String {
+pub fn pending_dem() -> String {
     EARTH.with(|cell| {
         let mut guard = cell.borrow_mut();
         let Some(app) = guard.as_mut() else {
@@ -773,26 +812,43 @@ pub fn pending_dem(max: usize) -> String {
             return "[]".to_owned();
         }
 
-        // 先克隆瓦片列表再改 `dem_in_flight`（借用检查）。
+        // 先克隆瓦片列表再改调度器（借用检查）。
         let visible = app.engine.visible_tiles().to_vec();
         let mut out = Vec::new();
+        let mut items = Vec::new();
         for t in visible {
-            if out.len() >= max {
+            if items.len() >= MAX_DEM_IN_FLIGHT {
                 break;
             }
             let key = (t.level, t.x, t.y);
-            // 已交付的瓦片跳过：provider 已经缓存了它的高程，
-            // 再请求一次只会覆盖写入同一份数据，白费一次下载 + 一次网格重建。
-            if app.dem_delivered.contains(&key) || app.dem_in_flight.contains(&key) {
+            // 已交付/在飞的跳过。判断交给调度器，避免「两个集合各记一半」
+            // 那种容易漏的状态分裂（实测同一批 4 张被请求了 176 次）。
+            if app.dem_stream.is_active_or_done(&key) {
                 continue;
             }
-            app.dem_in_flight.insert(key);
-            out.push(format!("{}/{}/{}", t.level, t.x, t.y));
+            let Some(tpl) = app.dem_template.as_deref() else {
+                break;
+            };
+            let url = earth_runtime::expand_url_template(
+                tpl,
+                earth_runtime::TileXyz::new(t.level as u8, t.x, t.y),
+            );
+            // 返回 `[["z/x/y", url], ...]`：URL 也由 Rust 给，
+            // 页面不必再展一遍模板（两份展开逻辑必然有一份会漏掉
+            // `{reverseY}` 这类别名——DEM 上就漏过一次）。
+            out.push(format!("[\"{}/{}/{}\",\"{}\"]", t.level, t.x, t.y, url));
+            items.push((key, url));
         }
+        // 只有真正发出去的那些可以返回给页面。多返回的会让页面下载
+        // 一份永远不会被认领的结果——白耗带宽。
+        let sent = app
+            .dem_stream
+            .request(items.iter().map(|(k, u)| (k, u.clone())), &WebChannel);
+        out.truncate(sent);
         if out.is_empty() && app.dem_loaded == 0 {
             log::info!("地形：可见集为空，暂无可下载瓦片");
         }
-        format!("[\"{}\"]", out.join("\",\""))
+        format!("[{}]", out.join(","))
     })
 }
 
@@ -834,7 +890,7 @@ pub async fn load_tileset(url: &str) -> Result<String, JsValue> {
         app.engine.attach_tiles3d(Arc::new(tileset), src.clone());
         app.tiles3d = Some(src);
         app.tileset_base = Some(base.clone());
-        app.tiles3d_requested.clear();
+        app.tiles3d_stream.clear();
         log::info!("3D Tiles 已加载：{tile_count} 个内容 uri，基准 {base}");
         Ok(format!("tileset 已加载：{tile_count} 个内容"))
     })
@@ -842,7 +898,7 @@ pub async fn load_tileset(url: &str) -> Result<String, JsValue> {
 
 /// 取下一批应下载的 3D Tiles 内容（相对 uri 的 JSON 数组）。
 #[wasm_bindgen]
-pub fn pending_tiles3d(max: usize) -> String {
+pub fn pending_tiles3d() -> String {
     EARTH.with(|cell| {
         let mut guard = cell.borrow_mut();
         let Some(app) = guard.as_mut() else {
@@ -862,24 +918,36 @@ pub fn pending_tiles3d(max: usize) -> String {
             .flatten()
             .collect();
 
+        // 用通用调度器记账：它同时处理「已交付」「在飞」「失败可重试」，
+        // 以及「同一个 uri 只下载一次」。`src.mark_requested` 那层是
+        // `DeliveredContentSource` 自己的防御性去重，两层都在不冲突。
+        let base = app.tileset_base.clone().unwrap_or_default();
         let mut out = Vec::new();
+        let mut items = Vec::new();
         for uri in all {
-            if out.len() >= max {
+            if items.len() >= MAX_T3D_IN_FLIGHT {
                 break;
             }
-            if app.tiles3d_requested.contains(&uri) {
+            if app.tiles3d_stream.is_active_or_done(&uri) || !src.mark_requested(&uri) {
                 continue;
             }
-            if !src.mark_requested(&uri) {
-                app.tiles3d_requested.insert(uri.clone());
-                continue;
-            }
-            app.tiles3d_requested.insert(uri.clone());
-            out.push(uri);
+            let url = if uri.starts_with("http") {
+                uri.clone()
+            } else {
+                format!("{base}{uri}")
+            };
+            out.push(format!(
+                "[\"{}\",\"{}\"]",
+                json_escape(&uri),
+                json_escape(&url)
+            ));
+            items.push((uri.clone(), url));
         }
-        // uri 里可能有引号或反斜杠（极罕见），做最小转义。
-        let quoted: Vec<String> = out.iter().map(|u| json_escape(u)).collect();
-        format!("[\"{}\"]", quoted.join("\",\""))
+        let sent = app
+            .tiles3d_stream
+            .request(items.iter().map(|(k, u)| (k, u.clone())), &WebChannel);
+        out.truncate(sent);
+        format!("[{}]", out.join(","))
     })
 }
 
@@ -905,7 +973,7 @@ pub fn fail_tiles3d(uri: &str) {
     EARTH.with(|cell| {
         let mut guard = cell.borrow_mut();
         if let Some(app) = guard.as_mut() {
-            app.tiles3d_requested.remove(uri);
+            app.tiles3d_stream.mark_failed(&uri.to_owned());
             if let Some(src) = &app.tiles3d {
                 src.fail(uri);
             }
@@ -1092,13 +1160,22 @@ pub fn dem_stats() -> String {
         };
         match &app.terrain {
             Some(p) => format!(
-                "{{\"enabled\":true,\"loaded\":{},\"cached\":{},\"range\":{}}}",
+                "{{\"enabled\":true,\"loaded\":{},\"cached\":{},\"failed\":{},\"in_flight\":{},\"range\":{}}}",
                 app.dem_loaded,
                 p.cached_count(),
+                app.dem_stream.stats().failed,
+                app.dem_stream.stats().in_flight,
                 // 高程范围决定地形有没有真的生效：全是 0 说明一张都没解出来。
+                // `terrain_range` 只对「整幅高程图」有意义；逐瓦片 provider
+                // 下它恒为 None，真实高程要看 provider 缓存。早先这里只报
+                // `terrain_range`，于是「地形明明生效了」诊断显示 null——
+                // 一个会让人白查半天的假阴性。
                 match app.engine.terrain_range() {
                     Some((lo, hi)) => format!("[{lo:.1},{hi:.1}]"),
-                    None => "null".to_owned(),
+                    None => match app.terrain.as_ref().and_then(|p| p.cached_range()) {
+                        Some((lo, hi)) => format!("[{lo:.1},{hi:.1}]"),
+                        None => "null".to_owned(),
+                    },
                 }
             ),
             None => "{\"enabled\":false}".to_owned(),

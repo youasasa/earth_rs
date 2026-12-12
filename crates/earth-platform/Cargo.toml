@@ -17,6 +17,7 @@ earth-streaming.workspace = true
 earth-renderer.workspace = true
 earth-engine.workspace = true
 earth-runtime.workspace = true
+glam.workspace = true
 # 拖拽灵敏度换算需要 WGS84 半径与 Cesium fov 语义（`window.rs`）。
 earth-math.workspace = true
 

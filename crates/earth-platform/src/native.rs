@@ -29,6 +29,9 @@ use std::sync::Arc;
 
 use earth_engine::{Engine, EngineConfig, RenderSession};
 use earth_renderer::RenderContext;
+use earth_runtime::controller::TouchPhase as RuntimeTouchPhase;
+use earth_runtime::input::MouseButtonKind;
+use earth_runtime::{CameraDelta, DragKind, InputController, InputEvent, ViewContext};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
@@ -38,7 +41,6 @@ use winit::window::{Window, WindowId};
 use crate::{
     PlatformError, WindowConfig,
     surface::{SurfaceInfo, SurfaceOptions, configure_surface},
-    window::{orbit_deltas, pan_deltas, scroll_to_zoom_factor},
 };
 
 /// 启动原生窗口应用，阻塞直到窗口关闭。
@@ -87,135 +89,32 @@ pub fn run_window_with_event_loop(
         .map_err(|e| PlatformError::EventLoop(e.to_string()))
 }
 
-/// 一次拖拽的**语义**，与产生它的输入设备无关。
+/// winit 的鼠标按键 → SDK 的抽象按键。
 ///
-/// 鼠标按键和触摸手势都映射到这里，绘制侧只认这一个枚举。
-/// 新增输入设备（手写笔、轨迹球）时只需给出映射，不必碰相机换算。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DragButton {
-    /// 水平拖拽：移动视线中心（看到不同大陆）。
-    Pan,
-    /// 垂直拖拽：调整相机方位与俯仰（倾斜视角）。
-    Orbit,
-}
-
-impl DragButton {
-    /// 鼠标按键映射，**按 VSG 的默认惯例**。
-    ///
-    /// | 按键 | 动作 |
-    /// |---|---|
-    /// | 左键拖拽 | 旋转视角（heading / pitch） |
-    /// | 中键拖拽 | 平移（移动视线中心） |
-    /// | 右键拖拽 | 平移 |
-    /// | 滚轮 | 缩放 |
-    ///
-    /// 这与 Cesium 的默认相反（Cesium 左键平移、中/右键倾斜），也与
-    /// 本项目早期的实现相反。统一到 VSG 是因为它是本项目在结构上的
-    /// 对标对象，且「左键转视角」在三维查看器里更接近直觉——
-    /// 拿起来就是在转物体，而不是在拖动地图。
-    fn from_mouse(button: MouseButton) -> Option<Self> {
-        match button {
-            MouseButton::Left => Some(Self::Orbit),
-            MouseButton::Middle | MouseButton::Right => Some(Self::Pan),
-            _ => None,
-        }
-    }
-
-    /// 触摸手势映射。
-    ///
-    /// # 为什么不照搬鼠标的映射
-    ///
-    /// 鼠标按 VSG 惯例是「左键 = `Orbit`（原地转视角）」。但触摸用户的
-    /// 心理模型是「**拖动地球本身**」——手指往右划，地球就往右走，看到
-    /// 西边的陆地。那对应的是 `Pan`（移动视线中心），不是 `Orbit`。
-    ///
-    /// 实测对比：同样滑 400 px，`Orbit` 只让地球转了一个很小的角度
-    /// （`orbit_deltas` 的角速度本就比 `pan_deltas` 小），手感像「推不动」；
-    /// 换 `Pan` 之后位移量与手指位移直观对应。
-    ///
-    /// 所以两种设备各用各的默认，不做强行统一：
-    /// - 鼠标：左键 `Orbit`、中/右键 `Pan`（VSG 惯例）
-    /// - 触摸：单指 `Pan`；双指捏合缩放
-    ///
-    /// 这也和 Cesium 的触摸行为一致（单指拖拽平移地球）。
-    ///
-    /// 保留方向判定是因为将来要区分「双指旋转」等手势，且阈值逻辑
-    /// 已有测试覆盖；当前一律返回 `Pan`。
-    fn from_touch_direction(dx: f64, dy: f64) -> Option<Self> {
-        const MIN_LOCK_PX: f64 = 8.0;
-        if dx.abs().max(dy.abs()) < MIN_LOCK_PX {
-            return None;
-        }
-        // 单指拖拽统一按「拖着地球走」处理。
-        Some(Self::Pan)
+/// 只是一个翻译函数：语义（左键转视角、中/右键平移）的**决定权在 SDK**
+/// （[`DragKind::for_mouse_button`]），平台层不解这个业务问题。
+///
+/// # 为什么这层翻译不能省
+///
+/// `earth-runtime` 不能依赖 winit（它要能编到任意平台），所以 `winit::MouseButton`
+/// 与 `MouseButtonKind` 必须由平台层转一次。这是 SDK 里唯一为「跨平台」
+/// 付出的接口成本。
+fn mouse_kind(button: MouseButton) -> MouseButtonKind {
+    match button {
+        MouseButton::Left => MouseButtonKind::Left,
+        MouseButton::Middle => MouseButtonKind::Middle,
+        MouseButton::Right => MouseButtonKind::Right,
+        MouseButton::Back | MouseButton::Forward | MouseButton::Other(_) => MouseButtonKind::Other,
     }
 }
 
-/// 捏合缩放的倍率换算：两指张开＝拉近，收拢＝拉远。
-///
-/// # 为什么开方
-///
-/// 直接用 `prev / cur` 时，两指张开一倍就是缩放 2 倍，手感过于敏感。
-/// 开方后是 `sqrt(2) ≈ 1.41`，与滚轮一格的量级接近，两种输入的手感
-/// 才能一致。
-///
-/// # 为什么夹住单帧幅度
-///
-/// Android 在第二根手指刚加入时会给出一次距离突变（上一帧还是单指、
-/// 没有捏合距离）。不夹的话地球会一瞬间飞到地表或外太空。
-///
-/// 返回 1.0 表示「不缩放」，调用方据此跳过多余的 redraw 请求。
-fn pinch_zoom_factor(prev: f64, cur: f64) -> f64 {
-    if prev <= 1.0 || cur <= 1.0 {
-        return 1.0;
-    }
-    ((prev / cur).sqrt()).clamp(0.5, 2.0)
-}
-
-/// 触摸手势状态机（多指）。
-///
-/// # 为什么需要它
-///
-/// winit 在 Android 上**只**派发 `WindowEvent::Touch`，没有 `MouseWheel`、
-/// 更没有捏合手势——`MouseWheel` 在 `platform_impl/android` 里一次都没出现。
-/// 也就是说，触摸设备上的缩放必须自己从多指位置算出来。
-///
-/// `TouchPhase::Moved` 会把**每个**指针各派发一次事件（winit 源码里是
-/// `Box::new(motion_event.pointers())`），所以这里按 `id → 位置` 记账，
-/// 而不是假设「一次事件只有一根手指」。
-#[derive(Debug, Default)]
-struct TouchTracker {
-    /// 当前按下的所有指针：`id → (x, y)`。
-    points: std::collections::HashMap<u64, (f64, f64)>,
-    /// 上一帧两指间距（像素）。`None` 表示还没进入捏合状态。
-    pinch_prev_distance: Option<f64>,
-}
-
-impl TouchTracker {
-    fn clear(&mut self) {
-        self.points.clear();
-        self.pinch_prev_distance = None;
-    }
-
-    /// 单指平移/倾斜用的那个 id：取**最早按下**的（`HashMap` 无序，
-    /// 用最小 id 近似——Android 的 pointer id 单调递增）。
-    fn primary_id(&self) -> Option<u64> {
-        self.points.keys().copied().min()
-    }
-
-    /// 当前是否为捏合态（恰好两指），给出两指间距。
-    ///
-    /// 三指及以上返回 `None`：那既不是平移也不是捏合，最安全的做法是
-    /// 什么都不做，而不是用其中两根手指算出抖动很大的距离。
-    fn pinch_distance(&self) -> Option<f64> {
-        if self.points.len() != 2 {
-            return None;
-        }
-        let mut it = self.points.values();
-        let (a, b) = (it.next()?, it.next()?);
-        let dx = a.0 - b.0;
-        let dy = a.1 - b.1;
-        Some((dx * dx + dy * dy).sqrt())
+/// winit 的触摸阶段 → SDK 的阶段。
+fn touch_phase(phase: TouchPhase) -> RuntimeTouchPhase {
+    match phase {
+        TouchPhase::Started => RuntimeTouchPhase::Down,
+        TouchPhase::Moved => RuntimeTouchPhase::Move,
+        TouchPhase::Ended => RuntimeTouchPhase::Up,
+        TouchPhase::Cancelled => RuntimeTouchPhase::Cancel,
     }
 }
 
@@ -229,16 +128,16 @@ struct WindowApp {
     surface: Option<wgpu::Surface<'static>>,
     surface_info: Option<SurfaceInfo>,
     cursor: Option<(f64, f64)>,
-    /// 当前拖拽的**语义**（旋转地球 / 倾斜视角），与事件源无关。
+    /// 输入状态机。**拖拽语义、手势拆分、捏合换算全部在 SDK 里**。
     ///
-    /// 鼠标和触摸都归到这里：鼠标用左右键区分，触摸只有一种手势，
-    /// 按移动方向区分（水平=旋转地球，垂直=倾斜视角，见
-    /// [`DragButton::from_touch_direction`]）。把「语义」和「事件源」
-    /// 分开是这套统一方案的关键——否则每加一种输入设备就要复制一遍
-    /// 相机换算逻辑。
-    drag_button: Option<DragButton>,
-    /// 触摸手势状态（多指记账 + 捏合距离）。
-    touch: TouchTracker,
+    /// # 为什么这里只剩一个字段
+    ///
+    /// 早先这个结构体里有 `drag_button`、`touch: TouchTracker`、
+    /// `apply_drag()` 三份状态与换算（约 120 行），而 `earth-runtime` 里
+    /// 又有一份等价实现——两套并行，改一处忘另一处，Web 端的手感就是
+    /// 这么走偏的。现在只保留 `InputController`，平台层做**纯翻译**：
+    /// winit 事件 → `InputEvent` / `touch()`。
+    input: InputController,
     pending_resize: Option<(u32, u32)>,
     frames: u64,
     /// 是否已做过离屏自检（只做一次，避免每 60 帧都读回一张全屏图）。
@@ -258,8 +157,7 @@ impl WindowApp {
             surface: None,
             surface_info: None,
             cursor: None,
-            drag_button: None,
-            touch: TouchTracker::default(),
+            input: InputController::new(),
             pending_resize: None,
             frames: 0,
             #[cfg(target_os = "android")]
@@ -350,148 +248,50 @@ impl WindowApp {
         }
     }
 
-    /// 处理一个触摸事件（单指拖拽 + 双指捏合缩放）。
+    /// 处理一个触摸事件：**全部委托给 SDK 的状态机**。
     ///
-    /// # 手势判定
+    /// # 这里应该始终保持这么薄
     ///
-    /// - **单指**：首次有效移动的方向决定这次手势是旋转视角（水平为主）
-    ///   还是平移（垂直为主），之后锁定到抬手。
-    /// - **双指**：两指间距变化 → 缩放。此时单指拖拽暂停，否则捏合时
-    ///   会同时触发平移，画面会「一边缩一边飘」。
-    /// - **三指及以上**：什么都不做。用其中两指算出来的距离抖动极大。
+    /// 平台层只做两件事：把 `winit::event::Touch` 拆成 `(id, x, y, phase)`
+    /// 四个标量，再调 `Runtime` 的触摸入口。手势判定（单指平移 / 双指捏合 /
+    /// 三指忽略 / 手势重启重置基线 / 单帧增量上限）全部在
+    /// `earth_runtime::InputController` 里，那边有 12 条测试覆盖。
+    ///
+    /// 一旦想把「这个手势该怎么解释」写在这里，就说明那件事属于 SDK。
     fn handle_touch(&mut self, touch: winit::event::Touch) {
-        let pos = (touch.location.x, touch.location.y);
-        match touch.phase {
-            TouchPhase::Started => {
-                // **同一个 id 再次 `Started` 意味着手势被重启**。
-                //
-                // 实测（Android 模拟器 + `input swipe`）：一次滑动会被
-                // 拆成十几个 `Started`/`Ended` 组，而且中间还会出现
-                // 「上一个 id 没 End 就来了新 Started」。若不在这里
-                // 强制重置，`cursor` 会停留在上一次手势的末尾，下一次
-                // `Moved` 就会算出一个几百像素的假增量——地球瞬间飞走。
-                //
-                // 判据：只要还在「上一段手势未正常结束」的状态，就先清空。
-                if self.touch.points.contains_key(&touch.id) {
-                    self.touch.clear();
-                }
-                self.touch.points.insert(touch.id, pos);
-
-                // 从单指变双指：进入捏合态，丢掉单指拖拽状态。
-                if self.touch.points.len() == 2 {
-                    self.touch.pinch_prev_distance = self.touch.pinch_distance();
-                    self.drag_button = None;
-                    self.cursor = None;
-                }
-                // 首指按下：记下起点，等第一次 `Moved` 定手势性质。
-                if self.touch.points.len() == 1 {
-                    self.cursor = Some(pos);
-                    self.drag_button = None;
-                }
-            }
-            TouchPhase::Moved => {
-                self.touch.points.insert(touch.id, pos);
-
-                // --- 双指捏合 --------------------------------------------
-                if let Some(dist) = self.touch.pinch_distance() {
-                    if let Some(prev) = self.touch.pinch_prev_distance {
-                        // 距离变大＝放大（拉近），变小＝缩小。
-                        //
-                        // 比率取倒数后开方：直接 `prev/cur` 会让两指张开
-                        // 一倍就缩放 2 倍，手感过于敏感；开方后是 sqrt(2)，
-                        // 与滚轮一格的量级接近，两种输入的手感才能一致。
-                        let factor = pinch_zoom_factor(prev, dist);
-                        if factor != 1.0 {
-                            self.engine.camera_mut().zoom(factor);
-                            self.request_redraw();
-                        }
-                    }
-                    self.touch.pinch_prev_distance = Some(dist);
-                    return;
-                }
-                // 单指离开后残留的捏合距离要清掉，否则返回单指时
-                // 第一帧会拿一个过期距离算出巨大增量。
-                self.touch.pinch_prev_distance = None;
-
-                // --- 单指拖拽 --------------------------------------------
-                if self.touch.primary_id() != Some(touch.id) {
-                    return;
-                }
-                let Some(prev) = self.cursor else {
-                    self.cursor = Some(pos);
-                    return;
-                };
-                let (dx, dy) = (pos.0 - prev.0, pos.1 - prev.1);
-                if self.drag_button.is_none() {
-                    self.drag_button = DragButton::from_touch_direction(dx, dy);
-                }
-                if let Some(kind) = self.drag_button {
-                    self.apply_drag(kind, dx, dy);
-                }
-                self.cursor = Some(pos);
-            }
-            TouchPhase::Ended | TouchPhase::Cancelled => {
-                self.touch.points.remove(&touch.id);
-                if self.touch.points.is_empty() {
-                    self.touch.clear();
-                    self.drag_button = None;
-                    self.cursor = None;
-                } else if self.touch.points.len() < 2 {
-                    // 从双指回到单指：重新以剩下那根手指为起点，
-                    // 不重置的话会算出一段跨越两指的假位移。
-                    self.touch.pinch_prev_distance = None;
-                    self.cursor = self.touch.points.get(&touch.id).copied();
-                    if self.cursor.is_none()
-                        && let Some(id) = self.touch.primary_id()
-                    {
-                        self.cursor = self.touch.points.get(&id).copied();
-                    }
-                    self.drag_button = None;
-                } else {
-                    // 三指里抬起一指：继续按两指捏合处理。
-                    self.touch.pinch_prev_distance = self.touch.pinch_distance();
-                }
-            }
-        }
+        let (w, h) = self.viewport();
+        self.input.handle_touch(
+            touch.id,
+            glam::DVec2::new(touch.location.x, touch.location.y),
+            touch_phase(touch.phase),
+            ViewContext {
+                width: w,
+                height: h,
+                range: self.engine.camera().range,
+            },
+        );
+        // 无法从 `CameraDelta` 直接知道「有没有变化」（它已被 apply 消费），
+        // 所以这里无条件请求重绘。触摸事件频率远低于鼠标移动，
+        // 多请求几次的代价可以忽略；漏掉一次的表现是「拖着不走」。
+        self.request_redraw();
     }
 
-    /// 施加一次拖拽增量（**鼠标与触摸共用**）。
+    /// 把一次 [`CameraDelta`] 施加到相机上。
     ///
-    /// 早期这段换算直接写在 `CursorMoved` 分支里，于是 Android 的触摸
-    /// 事件完全用不上——它派发的是 `WindowEvent::Touch`，压根不进那个
-    /// 分支。抽出来之后，`dx`/`dy` 从哪来不再重要。
-    ///
-    /// 灵敏度按视口尺寸与相机距离换算，与 Web 端同一套函数
-    /// （`pan_deltas` / `orbit_deltas`）。早先三端都用固定角速度，
-    /// 全球视图下看着还行，一拉近拖 100 px 就把相机甩出几十公里。
-    fn apply_drag(&mut self, kind: DragButton, dx: f64, dy: f64) {
-        if dx == 0.0 && dy == 0.0 {
+    /// 平台层不认识 pan / rotate / zoom 的语义，只负责调用相机方法。
+    fn apply_camera(&mut self, delta: CameraDelta) {
+        if delta.is_noop() {
             return;
         }
-        // **单帧增量上限**（兜底，不是主要防线）。
-        //
-        // 实测 Android 上出现过单帧 `dy = 573 px` 的增量——正常手指
-        // 不可能一帧移动这么多，那是手势拆分（一次 swipe 被拆成十几个
-        // Started/Ended 组）留下的假增量。主防线是 `handle_touch` 里的
-        // 状态重置，但输入源千奇百怪，这里再夹一道。
-        //
-        // 视口短边的 1/4 作为上限：正常快速滑动单帧也就几十像素，
-        // 而 573 px 这种幅度会被压到这里。取四分之一而不是固定值，
-        // 是为了在小窗口和大屏上都保持同样的手感。
-        let (vw, vh) = self.viewport();
-        let cap = (vw.min(vh) as f64 * 0.25).max(32.0);
-        let (dx, dy) = (dx.clamp(-cap, cap), dy.clamp(-cap, cap));
-        let (w, h) = self.viewport();
-        let range = self.engine.camera().range;
-        match kind {
-            DragButton::Pan => {
-                let (dlon, dlat) = pan_deltas(w, h, range, dx, dy);
-                self.engine.camera_mut().pan(dlon, dlat);
-            }
-            DragButton::Orbit => {
-                let (dh, dp) = orbit_deltas(w, h, range, dx, dy);
-                self.engine.camera_mut().rotate(dh, dp);
-            }
+        let cam = self.engine.camera_mut();
+        if let Some(p) = delta.pan {
+            cam.pan(p.x, p.y);
+        }
+        if let Some(r) = delta.rotate {
+            cam.rotate(r.x, r.y);
+        }
+        if let Some(z) = delta.zoom {
+            cam.zoom(z);
         }
         self.request_redraw();
     }
@@ -670,25 +470,44 @@ impl ApplicationHandler for WindowApp {
                 self.request_redraw();
             }
             WindowEvent::CursorMoved { position, .. } => {
-                let current = (position.x, position.y);
-                if let Some(kind) = self.drag_button
-                    && let Some(prev) = self.cursor
-                {
-                    let (dx, dy) = (current.0 - prev.0, current.1 - prev.1);
-                    self.apply_drag(kind, dx, dy);
-                }
-                self.cursor = Some(current);
+                // 鼠标移动一律转发给 SDK：它自己判断「有没有按下」。
+                // 平台层不维护「现在在拖吗」——那份状态在 SDK 里只有一份。
+                let (w, h) = self.viewport();
+                let delta = self.input.handle(
+                    InputEvent::drag_move(position.x, position.y),
+                    ViewContext {
+                        width: w,
+                        height: h,
+                        range: self.engine.camera().range,
+                    },
+                );
+                self.apply_camera(delta);
+                self.cursor = Some((position.x, position.y));
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 // 中键等其他按键不参与拖拽，但**不能**无视它们把状态清掉：
-                // 按着左键拖的同时点一下中键，拖拽应当继续。
-                if let Some(kind) = DragButton::from_mouse(button) {
-                    if state == ElementState::Pressed {
-                        self.drag_button = Some(kind);
-                    } else {
-                        self.drag_button = None;
-                        self.cursor = None;
-                    }
+                // 按着左键拖的同时点一下中键，拖拽应当继续。SDK 的
+                // `InputController` 只在收到 `DragEnd` 时结束手势，
+                // 所以这里对未映射的按键直接返回即可。
+                let Some(kind) = DragKind::for_mouse_button(mouse_kind(button)) else {
+                    return;
+                };
+                let (w, h) = self.viewport();
+                let ctx = ViewContext {
+                    width: w,
+                    height: h,
+                    range: self.engine.camera().range,
+                };
+                let (dx, dy) = self.cursor.unwrap_or((0.0, 0.0));
+                let event = if state == ElementState::Pressed {
+                    InputEvent::drag_start(kind, dx, dy)
+                } else {
+                    InputEvent::DragEnd
+                };
+                let delta = self.input.handle(event, ctx);
+                self.apply_camera(delta);
+                if state != ElementState::Pressed {
+                    self.cursor = None;
                 }
             }
             // --- 触摸（Android、触摸屏笔记本）------------------------------
@@ -702,8 +521,18 @@ impl ApplicationHandler for WindowApp {
                     MouseScrollDelta::LineDelta(_, y) => f64::from(y),
                     MouseScrollDelta::PixelDelta(p) => p.y / 100.0,
                 };
-                self.engine.camera_mut().zoom(scroll_to_zoom_factor(ticks));
-                self.request_redraw();
+                // 换算成刻度后交给 SDK：`deltaMode` 的差异（像素/行/页）
+                // 是平台知识，缩放曲线（指数）是 SDK 知识。
+                let (w, h) = self.viewport();
+                let delta = self.input.handle(
+                    InputEvent::Zoom { delta: ticks },
+                    ViewContext {
+                        width: w,
+                        height: h,
+                        range: self.engine.camera().range,
+                    },
+                );
+                self.apply_camera(delta);
             }
             WindowEvent::Touch(touch) => {
                 self.handle_touch(touch);
@@ -722,6 +551,7 @@ impl ApplicationHandler for WindowApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use earth_runtime::{Runtime, RuntimeConfig};
 
     #[test]
     fn 窗口配置在启动前被校验() {
@@ -733,153 +563,114 @@ mod tests {
         assert!(bad.validate().is_err());
     }
 
-    /// 鼠标映射按 VSG 惯例：左键转视角、中/右键平移。
+    /// 鼠标按键翻译要覆盖所有分支，尤其 `Back`/`Forward`/`Other` 必须落到
+    /// `Other` 而不是被映射成某个拖拽语义。
     ///
-    /// 这条曾经是反的（左键平移、右键倾斜）。改回 VSG 是因为它是本项目
-    /// 在结构上的对标对象，且「左键转物体」更接近三维查看器的直觉。
+    /// # 为什么要单独测这层翻译
+    ///
+    /// 语义的决定权在 SDK（`DragKind::for_mouse_button`），平台层只翻译。
+    /// 翻译写错（例如把 Middle 写成 Left）在 SDK 那边看起来完全正常，
+    /// 只有真机上「按中键却在转视角」——而这条路径没有任何自动化覆盖。
     #[test]
-    fn 鼠标映射遵循vsg惯例() {
-        assert_eq!(
-            DragButton::from_mouse(MouseButton::Left),
-            Some(DragButton::Orbit)
-        );
-        assert_eq!(
-            DragButton::from_mouse(MouseButton::Middle),
-            Some(DragButton::Pan)
-        );
-        assert_eq!(
-            DragButton::from_mouse(MouseButton::Right),
-            Some(DragButton::Pan)
-        );
-        // 其余按键不参与拖拽，必须返回 None 而不是猜一个。
-        assert_eq!(DragButton::from_mouse(MouseButton::Back), None);
-        assert_eq!(DragButton::from_mouse(MouseButton::Forward), None);
-    }
-
-    /// 触摸手势的判定：阈值 + 语义。
-    ///
-    /// # 阈值
-    ///
-    /// 手指刚按下时的 1~2 px 抖动不该决定手势性质，阈值以下必须返回
-    /// `None`（本次手势还没定性质，等更大位移）。
-    ///
-    /// # 语义
-    ///
-    /// 触摸**不**照搬鼠标的「左键 = Orbit」，而是统一 `Pan`：手指往右划，
-    /// 地球就往右走。实测 `Orbit` 下滑 400 px 只转一个很小的角度，
-    /// 手感像「推不动」。这条测试把这个决定钉住——以后若有人想改回
-    /// 「与左键一致」，会先看到这里写明的原因。
-    #[test]
-    fn 触摸方向判定有抖动阈值且统一为平移() {
-        // 阈值内：不判定
-        assert_eq!(DragButton::from_touch_direction(3.0, 2.0), None);
-        assert_eq!(DragButton::from_touch_direction(-1.0, 4.0), None);
-        assert_eq!(DragButton::from_touch_direction(7.9, 7.9), None);
-        // 任意方向、超过阈值 → 一律平移（拖动地球）
-        for (dx, dy) in [
-            (40.0, 10.0),
-            (10.0, 40.0),
-            (-40.0, -5.0),
-            (5.0, -40.0),
-            (-50.0, 50.0),
+    fn 鼠标按键翻译完整映射() {
+        assert_eq!(mouse_kind(MouseButton::Left), MouseButtonKind::Left);
+        assert_eq!(mouse_kind(MouseButton::Middle), MouseButtonKind::Middle);
+        assert_eq!(mouse_kind(MouseButton::Right), MouseButtonKind::Right);
+        // 这几个不参与拖拽，必须映射成 Other，再由 SDK 返回 None
+        for b in [
+            MouseButton::Back,
+            MouseButton::Forward,
+            MouseButton::Other(7),
         ] {
+            assert_eq!(mouse_kind(b), MouseButtonKind::Other);
             assert_eq!(
-                DragButton::from_touch_direction(dx, dy),
-                Some(DragButton::Pan),
-                "触摸 ({dx},{dy}) 应统一为平移"
+                DragKind::for_mouse_button(mouse_kind(b)),
+                None,
+                "{b:?} 不该产生拖拽语义"
             );
         }
     }
 
-    /// 捏合距离只认「恰好两指」。
+    /// 触摸阶段翻译不能丢、不能错位。
     ///
-    /// 三指时返回 None 是刻意的：用其中两指算出的距离在两指交替接触的
-    /// 情况下会剧烈跳变，缩放会变成抽搐。
+    /// 错位的后果很具体：`Cancelled` 若翻成 `Move`，抬手时会被当成一次
+    /// 移动，屏幕上地球会在松手瞬间跳一下。
     #[test]
-    fn 捏合距离只在两指时有效() {
-        let mut t = TouchTracker::default();
-        // 没有手指
-        assert_eq!(t.pinch_distance(), None);
-        // 一根手指
-        t.points.insert(0, (100.0, 100.0));
-        assert_eq!(t.pinch_distance(), None);
-        // 两根手指：3-4-5 直角三角形，距离恰为 50
-        t.points.insert(1, (130.0, 140.0));
-        assert_eq!(t.pinch_distance(), Some(50.0));
-        // 三根手指
-        t.points.insert(2, (0.0, 0.0));
-        assert_eq!(t.pinch_distance(), None);
-        // 清空后归零
-        t.clear();
-        assert_eq!(t.pinch_distance(), None);
-        assert!(t.points.is_empty());
+    fn 触摸阶段翻译不丢不错位() {
+        assert_eq!(touch_phase(TouchPhase::Started), RuntimeTouchPhase::Down);
+        assert_eq!(touch_phase(TouchPhase::Moved), RuntimeTouchPhase::Move);
+        assert_eq!(touch_phase(TouchPhase::Ended), RuntimeTouchPhase::Up);
+        assert_eq!(
+            touch_phase(TouchPhase::Cancelled),
+            RuntimeTouchPhase::Cancel
+        );
     }
 
-    #[test]
-    fn 捏合张开是拉近收拢是拉远() {
-        // 间距变大（张开）→ 倍率 < 1 → range 变小 → 拉近
-        let f = pinch_zoom_factor(100.0, 200.0);
-        assert!(f < 1.0, "张开应拉近，实际倍率 {f}");
-        // sqrt(100/200) = sqrt(1/2) = FRAC_1_SQRT_2 ≈ 0.7071
-        assert!((f - std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-9);
-
-        // 间距变小（收拢）→ 倍率 > 1 → range 变大 → 拉远
-        let f = pinch_zoom_factor(200.0, 100.0);
-        assert!(f > 1.0, "收拢应拉远，实际倍率 {f}");
-
-        // 没动 → 不变
-        assert!((pinch_zoom_factor(150.0, 150.0) - 1.0).abs() < 1e-9);
-    }
-
-    /// 单帧幅度必须被夹住。
+    /// **端到端：平台层的翻译 + SDK 状态机，走一遍完整的鼠标拖拽**。
     ///
-    /// Android 在第二根手指刚加入时会给出一次距离突变（上一帧是单指、
-    /// 没有捏合距离，这一帧突然是两指的完整间距）。不夹的话地球会
-    /// 一瞬间飞到地表或外太空。
+    /// 这条测的是「删掉 native.rs 那 120 行之后功能没丢」：左键拖拽要改
+    /// heading 而不动 center，中键拖拽要移动 center。
+    ///
+    /// 用 `Runtime` 而不是裸 `InputController`：只有这样才能同时覆盖
+    /// 「翻译出来的事件被正确施加到相机上」这一步。裸控制器只返回
+    /// `CameraDelta`，测不到 `apply_camera` 的符号。
     #[test]
-    fn 捏合单帧幅度有上限() {
-        // 极端跳变也要落在 [0.5, 2.0]
-        assert_eq!(pinch_zoom_factor(10.0, 1000.0), 0.5);
-        assert_eq!(pinch_zoom_factor(1000.0, 10.0), 2.0);
-        // 非法输入不改变状态
-        assert_eq!(pinch_zoom_factor(0.0, 100.0), 1.0);
-        assert_eq!(pinch_zoom_factor(100.0, 0.0), 1.0);
+    fn 鼠标事件经sdk驱动相机() {
+        let mut rt = Runtime::offline(RuntimeConfig::default()).expect("默认配置应合法");
+        let view = (1200u32, 600u32);
+
+        // --- 左键（Orbit）---
+        let h0 = rt.camera().heading;
+        let lon0 = rt.camera().center.longitude;
+        let kind = DragKind::for_mouse_button(mouse_kind(MouseButton::Left)).expect("左键应可拖拽");
+        rt.input(InputEvent::drag_start(kind, 100.0, 100.0), view);
+        rt.input(InputEvent::drag_move(160.0, 100.0), view);
+        assert!(
+            (rt.camera().heading - h0).abs() > 1e-9,
+            "左键拖拽应改变 heading"
+        );
+        assert_eq!(rt.camera().center.longitude, lon0, "左键不该移动 center");
+        rt.input(InputEvent::DragEnd, view);
+
+        // --- 中键（Pan）---
+        let h1 = rt.camera().heading;
+        let kind =
+            DragKind::for_mouse_button(mouse_kind(MouseButton::Middle)).expect("中键应可拖拽");
+        rt.input(InputEvent::drag_start(kind, 100.0, 100.0), view);
+        rt.input(InputEvent::drag_move(160.0, 100.0), view);
+        assert_ne!(rt.camera().center.longitude, lon0, "中键拖拽应移动视线中心");
+        assert!(
+            (rt.camera().heading - h1).abs() < 1e-12,
+            "中键不该改 heading"
+        );
     }
 
-    /// 主指针取最小 id（Android 的 pointer id 单调递增，最小即最早按下）。
+    /// 触摸经 SDK 驱动相机：单指平移、双指捏合缩放。
     #[test]
-    fn 主指针取最早按下的() {
-        let mut t = TouchTracker::default();
-        assert_eq!(t.primary_id(), None);
-        t.points.insert(7, (0.0, 0.0));
-        t.points.insert(3, (0.0, 0.0));
-        t.points.insert(9, (0.0, 0.0));
-        assert_eq!(t.primary_id(), Some(3));
+    fn 触摸事件经sdk驱动相机() {
+        let mut rt = Runtime::offline(RuntimeConfig::default()).expect("默认配置应合法");
+        let view = (1200u32, 600u32);
+
+        let lon0 = rt.camera().center.longitude;
+        rt.touch(0, 100.0, 100.0, RuntimeTouchPhase::Down, view);
+        rt.touch(0, 160.0, 100.0, RuntimeTouchPhase::Move, view);
+        assert_ne!(rt.camera().center.longitude, lon0, "单指应平移");
+
+        let r0 = rt.camera().range;
+        rt.touch(1, 300.0, 100.0, RuntimeTouchPhase::Down, view);
+        rt.touch(1, 400.0, 100.0, RuntimeTouchPhase::Move, view);
+        assert!(rt.camera().range < r0, "双指张开应拉近");
     }
 
-    /// `HashMap` 无序，捏合距离不能依赖迭代顺序。
+    /// 滚轮刻度换算与 SDK 的缩放曲线一致（向上滚拉近）。
     #[test]
-    fn 捏合距离与插入顺序无关() {
-        let mut a = TouchTracker::default();
-        a.points.insert(1, (0.0, 0.0));
-        a.points.insert(2, (0.0, 120.0));
-        let mut b = TouchTracker::default();
-        b.points.insert(9, (0.0, 120.0));
-        b.points.insert(4, (0.0, 0.0));
-        assert_eq!(a.pinch_distance(), b.pinch_distance());
-    }
-
-    #[test]
-    fn 拖拽与滚轮换算可用于相机() {
-        let cam0 = earth_engine::OrbitCamera::beijing_overview();
-        let (dh, dp) = orbit_deltas(1280, 720, cam0.range, 20.0, 10.0);
-        let mut cam = cam0;
-        let before = (cam.heading, cam.pitch);
-        cam.rotate(dh, dp);
-        assert_ne!((cam.heading, cam.pitch), before);
-        let r0 = cam.range;
-        cam.zoom(scroll_to_zoom_factor(1.0));
-        assert!(cam.range < r0);
+    fn 滚轮经sdk缩放() {
+        let mut rt = Runtime::offline(RuntimeConfig::default()).expect("默认配置应合法");
+        let r0 = rt.camera().range;
+        rt.zoom_ticks(1.0, (1200, 600));
+        assert!(rt.camera().range < r0, "向上滚应拉近");
+        rt.zoom_ticks(-2.0, (1200, 600));
+        assert!(rt.camera().range > r0 * 0.9, "向下滚应拉远");
     }
 
     #[test]
@@ -889,18 +680,5 @@ mod tests {
             PlatformError::SurfaceLost
         ));
         assert!(!PlatformError::SurfaceLost.to_string().is_empty());
-    }
-
-    #[test]
-    fn 左键拖拽换算能旋转地球() {
-        let cam0 = earth_engine::OrbitCamera::beijing_overview();
-        let (dlon, dlat) = pan_deltas(1280, 720, cam0.range, 200.0, 0.0);
-        let mut cam = cam0;
-        let lon0 = cam.center.longitude;
-        cam.pan(dlon, dlat);
-        assert!(
-            (cam.center.longitude - lon0).abs() > 0.1,
-            "拖动 200 像素应明显改变视线中心，而不是只改 heading"
-        );
     }
 }

@@ -108,6 +108,28 @@ impl DemTerrainProvider {
         self.ready.lock().map(|m| m.len()).unwrap_or(0)
     }
 
+    /// 缓存里的高程范围 `(min, max)`，米。空缓存返回 `None`。
+    ///
+    /// # 为什么必须单独提供
+    ///
+    /// 诊断面板原先读 `Engine::terrain_range()`，但那个只对「整幅高程图」
+    /// （`with_terrain`）有意义，逐瓦片 provider 下**恒为 `None`**。
+    /// 于是地形明明生效了，面板却显示 `null`——一个会让人白查半天的
+    /// 假阴性。真实高程范围只能从 provider 缓存里算。
+    ///
+    /// 逐帧调用会遍历全部缓存瓦片，所以这里只适合诊断接口（面板刷新
+    /// 频率远低于帧率）。
+    pub fn cached_range(&self) -> Option<(f64, f64)> {
+        let guard = self.ready.lock().ok()?;
+        let mut lo = f64::INFINITY;
+        let mut hi = f64::NEG_INFINITY;
+        for data in guard.values() {
+            lo = lo.min(data.min_height());
+            hi = hi.max(data.max_height());
+        }
+        (lo.is_finite() && hi.is_finite()).then_some((lo, hi))
+    }
+
     /// 已解码瓦片数（累计）。
     pub fn decoded_count(&self) -> u64 {
         self.decoded.load(std::sync::atomic::Ordering::Relaxed)
@@ -357,6 +379,64 @@ pub fn sort_requests(reqs: &mut [DemRequest]) {
 /// `childTileMask`」时有现成的映射。
 pub fn mask_bit_for_child(parent: TileId, child_x: u32, child_y: u32) -> u8 {
     child_tile_bit(parent.x, parent.y, child_x, child_y)
+}
+
+#[cfg(test)]
+mod cached_range_tests {
+    use super::*;
+    use earth_formats::terrain::HeightmapStructure;
+
+    fn provider() -> DemTerrainProvider {
+        let s = HeightmapStructure::new(0.1, 0.0).unwrap();
+        let r = TerrainRgbProvider::new("http://h/{z}/{x}/{y}.png", 12, 4, s).unwrap();
+        DemTerrainProvider::new(r, 6, 1000.0, 1.0)
+    }
+
+    /// 空缓存返回 `None`，不能返回 `(0, 0)`。
+    ///
+    /// 返回 `(0,0)` 会被面板显示成「高程范围 0~0」，看起来像
+    /// 「地形数据全是 0」，而真相是「一张都还没到」——两种问题查法
+    /// 完全不同，所以必须能区分。
+    #[test]
+    fn 空缓存返回none() {
+        assert_eq!(provider().cached_range(), None);
+    }
+
+    /// 摄入一张真实高程后，范围应反映出数据。
+    #[test]
+    fn 摄入后给出高程范围() {
+        let p = provider();
+        // 用 `ingest_heights` 直接给已知高程（绕开 RGB 编码），
+        // 4×4 的瓦片里放进 100 m 与 900 m 两个极值。
+        let mut heights = vec![500.0_f64; 16];
+        heights[3] = 900.0;
+        heights[12] = 100.0;
+        let id = TileId::new(earth_streaming::TilingScheme::Geographic, 2, 3, 1).unwrap();
+        p.ingest_heights(&heights, 4, 4, id).expect("应能摄入");
+
+        let (lo, hi) = p.cached_range().expect("应有范围");
+        assert!((lo - 100.0).abs() < 0.2, "最低高程应约 100，实际 {lo}");
+        assert!((hi - 900.0).abs() < 0.2, "最高高程应约 900，实际 {hi}");
+    }
+
+    /// 多张瓦片合并取全局极值。
+    #[test]
+    fn 多瓦片合并取极值() {
+        let id1 = TileId::new(earth_streaming::TilingScheme::Geographic, 2, 0, 0).unwrap();
+        let id2 = TileId::new(earth_streaming::TilingScheme::Geographic, 2, 1, 0).unwrap();
+        // 用显式结构参数而不是 `new(0.1, 0.0)`：后者的 offset 为 0，
+        // `(h-0)/0.1` 把负高程钳到 0，测不出「负高程」这条路径。
+        // `new(0.1, -1000.0)` 才是真正覆盖 [-1000, 5553.5] 的那套映射
+        // （也是 `to_terrain_data` 解码 Terrain-RGB 时用的映射）。
+        let s = HeightmapStructure::new(0.1, -1000.0).unwrap();
+        let r = TerrainRgbProvider::new("http://h/{z}/{x}/{y}.png", 12, 4, s).unwrap();
+        let p = DemTerrainProvider::new(r, 6, 1000.0, 1.0);
+        p.ingest_heights(&[200.0; 4], 2, 2, id1).unwrap();
+        p.ingest_heights(&[-100.0; 4], 2, 2, id2).unwrap();
+        let (lo, hi) = p.cached_range().expect("应有范围");
+        assert!((lo + 100.0).abs() < 0.3, "应包含负高程，实际 {lo}");
+        assert!((hi - 200.0).abs() < 0.3, "应包含正高程，实际 {hi}");
+    }
 }
 
 #[cfg(test)]
