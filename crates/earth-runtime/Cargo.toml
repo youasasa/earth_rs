@@ -1,0 +1,21 @@
+[package]
+name = "earth-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "与平台无关的运行时：输入控制、资源下载调度、帧推进"
+
+[dependencies]
+glam.workspace = true
+thiserror.workspace = true
+log.workspace = true
+
+earth-core.workspace = true
+earth-math.workspace = true
+earth-formats.workspace = true
+earth-streaming.workspace = true
+earth-engine.workspace = true
+
+[lints]
+workspace = true

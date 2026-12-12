@@ -34,8 +34,9 @@ use earth_formats::{
     imagery::{MAX_IMAGE_PIXELS, RgbaImage},
 };
 use earth_streaming::{
-    GeoExtent, ImageryProvider, StreamingError, TileId, TileRange, WEB_MERCATOR_MAX_LATITUDE,
-    lonlat_to_mercator_uv, mercator_tile_range, zoom_for_geographic_level,
+    GeoExtent, ImageryProvider, MAX_LEVEL, StreamingError, TileId, TileRange,
+    WEB_MERCATOR_MAX_LATITUDE, lonlat_to_mercator_uv, mercator_tile_range,
+    zoom_for_geographic_level,
 };
 use std::collections::HashMap;
 
@@ -269,6 +270,55 @@ pub trait TileDataSource: Send + Sync {
     fn is_async(&self) -> bool {
         false
     }
+}
+
+/// 反查：一个 Geographic 瓦片需要下载哪些 Mercator 瓦片。
+///
+/// # 为什么必须由引擎给出，而不是让调用方自己算
+///
+/// 从「LOD 选出来的 Geographic 瓦片」到「该请求哪个 `z/x/y`」中间隔着三层
+/// 约定，每一层写错都**不会报错**，只会表现成「一直在请求、永远不出图」：
+///
+/// 1. 层级换算：`zoom = level + 1`（见 [`zoom_for_geographic_level`]）。
+///    Geographic L0 是 2×1，Mercator Z0 是 1×1，差一级。
+/// 2. **行号方向**：`TileId.y` 从**南**往北，XYZ/URL 里的 `y` 从**北**往南。
+///    直接把 `TileId` 的 `y` 拿去拼 URL，画面会南北颠倒。
+/// 3. 覆盖范围：一个 Geographic 瓦片通常被切成 2×2 甚至更多 Mercator 瓦片，
+///    只按左上角取一张会让瓦片边缘出现明显错位。
+///
+/// 平台层（`earth-platform` 的下载器、`earth-runtime` 的调度器、示例里的
+/// 手写循环）都只需要「拿这个函数吐出来的列表去下」，不必再理解上述约定。
+///
+/// # 参数
+///
+/// - `tile`：LOD 选出的 Geographic 瓦片。
+/// - `max_zoom`：服务商支持的最大层级，超出时钳到它（而不是报错——高分屏
+///   上 LOD 很容易选到比影像服务更细的层级，钳制后的效果只是「该处不清」）。
+///
+/// 返回的 `TileXyz` 已是**网络协议坐标**（`y` 为北→南），可直接喂给
+/// 模板展开函数。
+pub fn imagery_requests(
+    tile: TileId,
+    max_zoom: u8,
+) -> Result<Vec<crate::tiles::ImageryTile>, StreamingError> {
+    let rect = crate::tiles::geographic_rect(tile).map_err(|_| StreamingError::LevelTooHigh {
+        level: tile.level,
+        max: MAX_LEVEL,
+    })?;
+    let extent = extent_from_rect(rect).map_err(|_| StreamingError::LevelTooHigh {
+        level: tile.level,
+        max: MAX_LEVEL,
+    })?;
+    let zoom = zoom_for_geographic_level(tile.level)?.min(u32::from(max_zoom));
+    let range = mercator_tile_range(extent, zoom)?;
+    Ok(range
+        .xyz_pairs()
+        .map(|(x, y)| crate::tiles::ImageryTile {
+            zoom: zoom as u8,
+            x,
+            y,
+        })
+        .collect())
 }
 
 /// 由 Geographic 经纬度矩形（弧度）构造 [`GeoExtent`] 的便捷函数。

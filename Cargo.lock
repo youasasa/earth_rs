@@ -482,6 +482,7 @@ dependencies = [
  "earth-formats",
  "earth-math",
  "earth-renderer",
+ "earth-runtime",
  "earth-streaming",
  "js-sys",
  "log",
@@ -511,6 +512,20 @@ dependencies = [
  "thiserror 2.0.21",
  "web-sys",
  "wgpu",
+]
+
+[[package]]
+name = "earth-runtime"
+version = "0.1.0"
+dependencies = [
+ "earth-core",
+ "earth-engine",
+ "earth-formats",
+ "earth-math",
+ "earth-streaming",
+ "glam",
+ "log",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

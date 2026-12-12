@@ -61,6 +61,25 @@ fn snap_zero(v: f64) -> f64 {
     if v.abs() < 1e-12 { 0.0 } else { v }
 }
 
+/// 一张**网络协议坐标**下的影像瓦片（Web Mercator / XYZ 约定）。
+///
+/// # 为什么不复用 `TileId`
+///
+/// `TileId` 是**内核**坐标：行号从**南**往北、带 `TilingScheme`、要过
+/// 范围校验。影像服务用的是另一个体系：行号从**北**往南、层级独立、
+/// 没有 scheme 概念。两者混用是这里最容易犯的错，而且不报错——只是
+/// 画面南北颠倒。所以特意用一个独立的小结构，名字也取成 `ImageryTile`
+/// 而不是 `Xyz`，让「这是网络坐标」在调用点上一眼可见。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ImageryTile {
+    /// 影像服务的层级（Web Mercator zoom，不等于内核 `level`）。
+    pub zoom: u8,
+    /// 列号，从西往东。
+    pub x: u32,
+    /// 行号，**从北往南**（XYZ 约定，与 `TileId::y` 相反）。
+    pub y: u32,
+}
+
 /// 计算 Geographic 剖分下一个瓦片的经纬度矩形。
 ///
 /// 只支持 [`TilingScheme::Geographic`]：WebMercator 的纬度需要反投影，

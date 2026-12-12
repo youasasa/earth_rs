@@ -8,6 +8,7 @@ members = [
     "crates/earth-renderer",
     "crates/earth-scene",
     "crates/earth-engine",
+    "crates/earth-runtime",
     "crates/earth-platform",
     "apps/earth-viewer",
     "apps/earth-android",
@@ -142,6 +143,7 @@ earth-streaming = { path = "crates/earth-streaming" }
 earth-renderer = { path = "crates/earth-renderer" }
 earth-scene = { path = "crates/earth-scene" }
 earth-engine = { path = "crates/earth-engine" }
+earth-runtime = { path = "crates/earth-runtime" }
 earth-platform = { path = "crates/earth-platform" }
 
 [profile.release]
