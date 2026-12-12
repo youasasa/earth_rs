@@ -183,7 +183,17 @@ WindowEvent::MouseWheel { delta, .. } => rt.on_input(InputEvent::Zoom { delta: t
 
 **风险**：`pending_tiles` 这类 wasm 导出函数是 JS 直接调用的，改成 SDK 内部逻辑后导出签名会变——需要同步改 `build_web.sh` 的导出校验（那个脚本会比对 Rust 的 `#[wasm_bindgen]` 与 JS 的 `export function`）。
 
-## 需要你确认的两点
+## 落地情况
 
-1. **`earth-runtime` 是否作为独立 crate**，还是并进 `earth-engine`？我倾向独立 crate，因为 `engine` 应该保持「纯数据/逻辑」，而 runtime 引入「时间推进、下载调度」这类有状态驱动逻辑。
-2. **原生 HTTP 后端用什么**？`ureq`（同步、纯 Rust、已有 rustls 配置）最省事；`reqwest` 功能全但依赖重。
+设计已全部实现（2026-12-12），两点当时的疑问后来都定了：
+
+1. **独立 crate**：`crates/earth-runtime` 独立存在。`earth-engine` 保持「纯数据与
+   逻辑」，runtime 承担「时间推进、下载调度」这类有状态驱动逻辑。
+2. **原生 HTTP 后端用 `ureq`**，通过 `HttpFetcher` trait 注入，SDK 本身不认识它。
+
+实际接口与本文设计的差异，只在于多了一个 `ImageDecoder`（解码器也做成注入式）——
+这一点写设计时漏了，实现时才发现 SDK 内置解码器等于给所有平台选一种最慢的方案。
+
+**还没做的迁移**见 [`roadmap.md`](roadmap.md) 第一节 1.6~1.11：原生示例与 Android
+仍然各维护一份 `DragButton` / `TouchTracker`，`wasm.rs` 的地形与 3D Tiles 下载
+也还没进 SDK。

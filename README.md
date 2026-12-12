@@ -817,6 +817,8 @@ EARTH_TILES3D=1 cargo run -q -p earth-viewer -- render 640 480 116.4 39.9
 5. **矢量要素** — 无 billboard / label / polygon / clampToGround。
    `label` 的搜索结果全部来自日志与文档字符串，不是实现。
 
+完整的剩余任务（含入口、判据、建议顺序）见 [`docs/roadmap.md`](docs/roadmap.md)。
+
 ### 尚未验证
 
 - **点云与 glTF 贴图在 Android 上的实机观感**：逻辑与测试都覆盖了，但模拟器
