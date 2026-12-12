@@ -84,7 +84,7 @@ impl TileLodConfig {
             min_level: 2,
             max_level: 14,
             segments: TileSegments::default(),
-            geometric_error_level0: 5.0e5,
+            geometric_error_level0: 1.2e6,
             max_tiles: 1024,
             atlas: Some(AtlasConfig::desktop()),
         }

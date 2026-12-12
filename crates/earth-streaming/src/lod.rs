@@ -100,10 +100,10 @@ impl LodView {
             camera_forward: [-1.0, 0.0, -0.4],
             vertical_fov: 0.63,
             viewport_height: 720,
-            max_sse: 16.0,
+            max_sse: 2.0,
             min_level: 2,
             max_level: 14,
-            geometric_error_level0: 5.0e5,
+            geometric_error_level0: 1.2e6,
             planet_radius: 6.371e6,
             max_tiles: 1024,
         }
@@ -805,6 +805,52 @@ mod tests {
         );
     }
 
+    /// **贴近地表时必须细化到足够深——这是「只有两级」的直接判据。**
+    ///
+    /// # 为什么需要这条
+    ///
+    /// 用户反馈「最大缩放等级好像只有两级」。实测（Web 端）：
+    /// 距离 300 km 时最深只到 **L7**，而 L7 瓦片跨约 150 km——画面里
+    /// 确实只有几块大方块，看起来就像没有缩放能力。
+    ///
+    /// 根因是 `geometric_error_level0 = 5.0e5`（500 km）偏小：
+    /// Geographic L0 跨 180°（约 20000 km）、每瓦片 16 段，几何误差应
+    /// 在 **1000 km 量级**。起点小了，`error / 2^level` 掉得比实际需要
+    /// 快，于是还没到应有的深度就「已经够细」了。
+    ///
+    /// 这条测试钉住绝对深度，而不只是「越近越深」——后者在起点偏小时
+    /// 照样成立（远也浅、近也浅），抓不到问题。
+    #[test]
+    fn 贴近地表必须细化到足够深() {
+        // 300 km 高度：此时地面覆盖约 350 km 宽，屏幕每像素约 0.6 km。
+        // 要看不出马赛克，瓦片宽度应在公里量级，即 **L11 以上**
+        // （L11 瓦片跨 360/2^12 ≈ 0.088°，约 9.8 km）。
+        let near = select_tiles(TilingScheme::Geographic, &over_surface(3.0e5)).unwrap();
+        assert!(
+            near.max_level_reached >= 11,
+            "300 km 高度只细化到 L{}，瓦片跨约 {:.0} km——画面上就是几块大方块。\
+             检查 `geometric_error_level0` 是否偏小（当前应约 1.25e6，不是 5.0e5）",
+            near.max_level_reached,
+            tile_width_km(near.max_level_reached)
+        );
+
+        // 更近（20 km）：应接近 max_level 上限。
+        let very_near = select_tiles(TilingScheme::Geographic, &over_surface(2.0e4)).unwrap();
+        assert!(
+            very_near.max_level_reached >= 13,
+            "20 km 高度只到 L{}，瓦片跨约 {:.1} km",
+            very_near.max_level_reached,
+            tile_width_km(very_near.max_level_reached)
+        );
+    }
+
+    /// Geographic 剖分下某层级瓦片的经向宽度（km），用于失败信息。
+    fn tile_width_km(level: u32) -> f64 {
+        // L 级每瓦片跨 360 / 2^(L+1) 度。
+        let deg = 360.0 / 2f64.powi(level as i32 + 1);
+        deg.to_radians() * 6_378_137.0 / 1000.0
+    }
+
     #[test]
     fn 贴近地表时结果不含背面瓦片() {
         // 修复「少画」不能靠「多画」：垂直向下看时，地球背面的瓦片
@@ -890,10 +936,10 @@ mod tests {
             camera_forward: [0.437847, -0.882424, -0.172101],
             vertical_fov: 0.63,
             viewport_height: 720,
-            max_sse: 16.0,
+            max_sse: 2.0,
             min_level: 2,
             max_level: 6,
-            geometric_error_level0: 5.0e5,
+            geometric_error_level0: 1.2e6,
             planet_radius: 6.356752e6,
             max_tiles: 512,
         }

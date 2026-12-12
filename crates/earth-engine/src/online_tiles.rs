@@ -437,6 +437,63 @@ mod tests {
         assert_eq!(mid, [10, 20, 30, 255]);
     }
 
+    /// **一个 Geographic 瓦片需要多张 Mercator 瓦片——这是 Web 端影像
+    /// 错位 bug 的本质。**
+    ///
+    /// # 这条守的是一个「看起来完全合理」的错误假设
+    ///
+    /// Web 端原先的实现是：`pending_imagery` 逐项发出 `imagery_requests`
+    /// 的结果，页面每下载到一张就调一次 `deliver_imagery`，而那个函数把
+    /// **任意一张** Mercator 瓦片当作整个 Geographic 瓦片直接投递。
+    /// 后到的覆盖先到的，于是每块 Geographic 瓦片最终只含一张网络瓦片的
+    /// 内容，其余区域被拉伸填补。
+    ///
+    /// 画面上的表现是**一块块亮度不同的矩形**（北京视角 13 块全部如此），
+    /// 且**不报任何错**——看起来像影像源本身的质量问题。
+    ///
+    /// 修法：把同一 Geographic 瓦片的多张 Mercator 瓦片攒齐，拼成 mosaic
+    /// 再重投影（与原生 `DiskTileSource` 完全一致）。
+    ///
+    /// 变异验证：把 `imagery_requests` 改成 `.take(1)`（模拟「1:1」的
+    /// 错误假设），这条测试立刻失败。
+    #[test]
+    fn 一个geographic瓦片需要多张mercator瓦片() {
+        // L2 瓦片跨 45°×45°。Mercator Z3 每张跨 45° 经度，但纬度方向
+        // 被拉伸——中纬度一个 45° 纬度带通常跨 2 张以上。
+        let mut multi = 0;
+        let mut checked = 0;
+        for gx in 0..8u32 {
+            for gy in 0..4u32 {
+                let Ok(t) = TileId::new(earth_streaming::TilingScheme::Geographic, 2, gx, gy)
+                else {
+                    continue;
+                };
+                let Ok(list) = imagery_requests(t, 18) else {
+                    continue;
+                };
+                checked += 1;
+                if list.len() > 1 {
+                    multi += 1;
+                }
+            }
+        }
+        assert!(checked > 0, "应有可检查的瓦片");
+        assert!(
+            multi > 0,
+            "至少有一个 Geographic 瓦片需要多张 Mercator 瓦片；\
+             若这条失败，说明坐标换算退化成了 1:1——\
+             此时 Web 端「一张顶一片」的实现看起来会是对的，但它就是错的"
+        );
+        // 具体点：赤道附近的纬度带在 Mercator 里被放大，必须多于一张。
+        let equator = TileId::new(earth_streaming::TilingScheme::Geographic, 2, 4, 1).unwrap();
+        let list = imagery_requests(equator, 18).unwrap();
+        assert!(
+            list.len() >= 2,
+            "赤道带 L2 瓦片应跨多张 Mercator 瓦片，实际 {} 张：{list:?}",
+            list.len()
+        );
+    }
+
     #[test]
     fn 重投影左右顺序与经度递增一致() {
         // 左半张红、右半张蓝：输出左列应偏红、右列偏蓝

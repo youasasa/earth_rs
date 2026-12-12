@@ -105,11 +105,11 @@ window.addEventListener('unhandledrejection', (e) => {
 import init, {
   start_full, render_frame, selftest, shutdown,
   pointer_down, pointer_move, pointer_up, wheel, resize,
-  pending_imagery, deliver_imagery, fail_imagery, online_stats,
+  pending_imagery, deliver_imagery_xyz, fail_imagery, online_stats,
   pending_dem, deliver_dem, fail_dem, dem_url_template, dem_stats,
   load_tileset, pending_tiles3d, deliver_tiles3d, fail_tiles3d,
   tileset_base_url, tiles3d_stats, camera_state,
-  set_starfield, set_sun_time, probe_gpu_error, set_view,
+  set_starfield, set_sun_time, probe_gpu_error, set_view, visible_tiles_json,
 } from './pkg/earth_viewer_wasm.js';
 
 // ES module 的 import 只在本模块作用域可见，CDP / 控制台拿不到。
@@ -262,13 +262,17 @@ function pumpTiles() {
     fetch(url, { cache: 'force-cache' })
       .then((r) => (r.ok ? r.arrayBuffer() : Promise.reject(new Error('HTTP ' + r.status))))
       .then((buf) => {
-        // 解码失败返回 false：Rust 侧已经回报失败，这里不用再调 fail。
-        deliver_imagery(level, gx, gy, new Uint8Array(buf));
+        // 把 Mercator 坐标也传回去：Rust 侧要按 `(zoom,x,y)` 攒齐
+        // 同一个 Geographic 瓦片需要的所有拼接块，再重投影。
+        // 早先只传 Geographic 三件套，收到哪张就整片覆盖，于是每块瓦片
+        // 只有一张 Mercator 的内容、其余被拉伸——画面上是一块块亮度
+        // 不同的矩形。
+        deliver_imagery_xyz(z, x, y, level, gx, gy, new Uint8Array(buf));
       })
       .catch(() => {
         // 失败必须显式回报，否则这张瓦片会永远停在「请求中」、
         // 既不重试也不再被请求——画面缺一块且无任何错误信息。
-        fail_imagery(level, gx, gy);
+        fail_imagery(z, x, y, level, gx, gy);
       })
       .finally(() => {
         inFlight--;
@@ -405,6 +409,9 @@ async function boot() {
       if (v.length === 5 && v.every(Number.isFinite)) {
         set_view(v[0], v[1], v[2], v[3], v[4]);
       }
+    }
+    if (qs.get('tiles_dbg') === '1') {
+      setTimeout(() => console.info('TILES ' + visible_tiles_json()), 3000);
     }
     if (qs.get('probe') === '1') {
       console.info('probe → ' + probe_gpu_error());

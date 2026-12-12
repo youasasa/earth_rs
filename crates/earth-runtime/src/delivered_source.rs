@@ -48,6 +48,16 @@ pub struct DeliveredTileSource {
     seq: AtomicU64,
     /// 已请求但还没回来的瓦片（JS 侧回报，用于避免重复请求与统计）。
     requested: Mutex<HashMap<TileId, u8>>,
+    /// 已请求但还没回来的 **Mercator** 瓦片（`(z, x, y)`）。
+    ///
+    /// # 为什么不能只用 `requested`（Geographic 粒度）
+    ///
+    /// 一个 Geographic 瓦片需要**多张** Mercator 瓦片拼成 mosaic。
+    /// 早先按 Geographic 去重，于是内层循环只放出第一张，其余全被挡住——
+    /// 表现为「每块瓦片只有一张 Mercator 的内容，画面上是一块块
+    /// 亮度不同的矩形」。而把去重挪到 Mercator 粒度后，同一张网络瓦片
+    /// 也不会被两个相邻 Geographic 瓦片重复下载（它们经常共享）。
+    requested_xyz: Mutex<HashMap<(u8, u32, u32), u8>>,
 }
 
 impl DeliveredTileSource {
@@ -59,6 +69,7 @@ impl DeliveredTileSource {
             failed: AtomicU64::new(0),
             seq: AtomicU64::new(1),
             requested: Mutex::new(HashMap::new()),
+            requested_xyz: Mutex::new(HashMap::new()),
         }
     }
 
@@ -95,6 +106,30 @@ impl DeliveredTileSource {
             return true;
         }
         false
+    }
+
+    /// 按 **Mercator 坐标**标记已发起请求。返回 `false` 表示请求中，应跳过。
+    ///
+    /// 与 [`Self::mark_requested`] 的区别见 `requested_xyz` 的说明：
+    /// 拼 mosaic 时必须用这个粒度，否则每块 Geographic 瓦片只会下载到
+    /// 一张网络瓦片。
+    pub fn mark_requested_xyz(&self, zoom: u8, x: u32, y: u32) -> bool {
+        if let Ok(mut r) = self.requested_xyz.lock() {
+            let key = (zoom, x, y);
+            if r.contains_key(&key) {
+                return false;
+            }
+            r.insert(key, 1);
+            return true;
+        }
+        false
+    }
+
+    /// 清除某张 Mercator 瓦片的「请求中」标记（投递或失败后调用）。
+    pub fn clear_requested_xyz(&self, zoom: u8, x: u32, y: u32) {
+        if let Ok(mut r) = self.requested_xyz.lock() {
+            r.remove(&(zoom, x, y));
+        }
     }
 
     /// 已成功交付总数。

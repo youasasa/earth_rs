@@ -70,6 +70,33 @@ struct EarthApp {
     online_template: Option<String>,
     /// 已发起的下载数（诊断用）。
     online_started: u64,
+    /// 已下载、尚未拼成 mosaic 的 Mercator 瓦片。
+    ///
+    /// # 为什么需要这一层缓存
+    ///
+    /// 一个 Geographic 瓦片通常需要**多张** Mercator 瓦片（`imagery_requests`
+    /// 返回列表），把它们拼成 mosaic 再重投影才算完整。早先 Web 端收到
+    /// 任意一张就直接 `deliver(geo, image)`，于是后到的覆盖先到的——
+    /// 每个 Geographic 瓦片只有一张 Mercator 的内容，其余区域被拉伸填补，
+    /// 屏幕上是**一块块亮度不同的矩形**（实测北京视角 13 块瓦片全部如此）。
+    ///
+    /// 键是 `(zoom, x, y)`：Mercator 瓦片与目标 Geographic 瓦片无关，
+    /// 按网络坐标存最省（同一张可能被多个 Geographic 瓦片复用）。
+    imagery_mosaic_cache:
+        std::collections::HashMap<(u8, u32, u32), earth_formats::imagery::RgbaImage>,
+    /// 已经拼完 mosaic 并投递过的 Geographic 瓦片。
+    ///
+    /// # 为什么必须记
+    ///
+    /// 拼完 mosaic 后要把用到的 Mercator「请求中」标记全清掉（否则它们
+    /// 永远算在飞、去重表积满后不再发新请求）。但清掉之后，
+    /// `pending_imagery` 下一帧又会把同一批瓦片排出来——实测
+    /// `delivered` 从 12 涨到 2317，即同一块瓦片被反复重拼重投。
+    ///
+    /// 引擎那边确实会再次 `load`（它的数据被取走了），但那是为了
+    /// 「重新请求同一瓦片」的场景，不该被这里的地毯式重试触发。
+    /// 用这个集合把「已完成的」钉住：可见集变化时清空即可。
+    imagery_done: std::collections::HashSet<(u32, u32, u32)>,
     /// 地形 provider（未启用地形时为 `None`）。
     terrain: Option<Arc<DemTerrainProvider>>,
     /// 地形瓦片 URL 模板。
@@ -386,6 +413,8 @@ pub async fn start_full(
             online,
             online_template,
             online_started: 0,
+            imagery_mosaic_cache: std::collections::HashMap::new(),
+            imagery_done: std::collections::HashSet::new(),
             terrain,
             dem_template: dem_tpl.filter(|t| !t.is_empty()),
             dem_loaded: 0,
@@ -1010,6 +1039,9 @@ pub fn pending_imagery(max: usize) -> String {
             if out.len() >= max {
                 break;
             }
+            if app.imagery_done.contains(&(t.level, t.x, t.y)) {
+                continue;
+            }
             let Ok(list) = earth_engine::online_tiles::imagery_requests(*t, IMAGERY_MAX_ZOOM)
             else {
                 continue;
@@ -1018,7 +1050,13 @@ pub fn pending_imagery(max: usize) -> String {
                 if out.len() >= max {
                     break;
                 }
-                if !src.mark_requested(*t) {
+                // **按 Mercator 坐标去重**，不是按 Geographic。
+                //
+                // 一个 Geographic 瓦片需要多张 Mercator 瓦片拼成 mosaic，
+                // 按 Geographic 去重会让内层循环只放出第一张——画面表现
+                // 是「每块瓦片只有一张网络瓦片的内容，其余被拉伸」，
+                // 也就是一块块亮度不同的矩形。
+                if !src.mark_requested_xyz(it.zoom, it.x, it.y) {
                     continue;
                 }
                 // 把 Geographic 坐标一起带回去：投递时要知道写给哪张。
@@ -1035,39 +1073,130 @@ pub fn pending_imagery(max: usize) -> String {
 /// 影像服务支持的最大层级。
 const IMAGERY_MAX_ZOOM: u8 = 18;
 
-/// 投递一张已下载的影像瓦片（`zoom/x/y` + 原始字节）。
+/// 投递一张已下载的 **Mercator** 瓦片（`zoom/x/y`），目标是 Geographic `(level, gx, gy)`。
 ///
-/// `level` / `gx` / `gy` 是**请求时那张 Geographic 瓦片**的坐标。
-/// 为什么不在这里反查：一张 Mercator 瓦片常被两张乃至四张 Geographic
-/// 瓦片共享，反查需要重建「谁在等这张」的完整映射；而页面本来就拿着
-/// `pending_imagery` 返回的三元组，直接带回来最省事且不会错位。
+/// # 为什么要分开两个坐标
 ///
-/// 返回 `false` 表示坐标非法或解码失败——**必须**让页面知道，否则那张
-/// 瓦片会永远停在「已请求」而不再重试，画面上是一个补不回来的洞。
+/// 一个 Geographic 瓦片需要多张 Mercator 瓦片拼成 mosaic 再重投影。
+/// 早先 Web 端只传 Geographic 三件套、收到任意一张就直接
+/// `deliver(geo, image)`，于是**后到的覆盖先到的**——每个 Geographic
+/// 瓦片只拿到一张 Mercator 的内容，其余区域被拉伸，画面上是一块块
+/// 亮度不同的矩形（北京视角 13 块瓦片全部如此，肉眼很明显）。
+///
+/// 现在把网络坐标也传进来：按 `(zoom,x,y)` 存进 `imagery_mosaic_cache`，
+/// 集齐该 Geographic 瓦片需要的全部瓦片后才拼 mosaic 重投影并投递。
+/// 任何一张缺失就保持「未就绪」，让引擎继续用低清占位——
+/// 与原生 `DiskTileSource` 的行为一致（它也是缺一张就返回 `None`）。
+///
+/// 返回 `true` 表示这次投递让某个 Geographic 瓦片就绪。
 #[wasm_bindgen]
-pub fn deliver_imagery(level: u32, gx: u32, gy: u32, bytes: &[u8]) -> bool {
+pub fn deliver_imagery_xyz(
+    zoom: u32,
+    x: u32,
+    y: u32,
+    level: u32,
+    gx: u32,
+    gy: u32,
+    bytes: &[u8],
+) -> bool {
+    use earth_engine::{Mosaic, MosaicTile, reproject_to_geographic};
     use earth_formats::jpeg::decode_image;
     use earth_streaming::{TileId, TilingScheme};
 
     let Ok(geo) = TileId::new(TilingScheme::Geographic, level, gx, gy) else {
         return false;
     };
+    let Ok(zoom_u8) = u8::try_from(zoom) else {
+        return false;
+    };
     let image = match decode_image(bytes) {
         Ok(img) => img,
         Err(e) => {
-            log::warn!("影像瓦片 {level}/{gx}/{gy} 解码失败：{e}");
+            log::warn!("影像瓦片 {zoom}/{x}/{y} 解码失败：{e}");
+            // 清除「请求中」标记，否则这张永远不再重试（画面留一个洞）。
+            EARTH.with(|cell| {
+                if let Some(app) = cell.borrow().as_ref()
+                    && let Some(src) = &app.online
+                {
+                    src.clear_requested_xyz(zoom_u8, x, y);
+                }
+            });
             return false;
         }
     };
+
     EARTH.with(|cell| {
-        let guard = cell.borrow();
-        let Some(app) = guard.as_ref() else {
+        let mut guard = cell.borrow_mut();
+        let Some(app) = guard.as_mut() else {
+            return false;
+        };
+        if app.online.is_none() {
+            return false;
+        }
+        app.imagery_mosaic_cache.insert((zoom_u8, x, y), image);
+
+        // 该 Geographic 瓦片还缺哪些 Mercator 瓦片？
+        let Ok(rect) = earth_engine::geographic_rect(geo) else {
+            return false;
+        };
+        let Ok(extent) = earth_engine::extent_from_rect(rect) else {
+            return false;
+        };
+        let Ok(plan) = earth_engine::online_tiles::imagery_requests(geo, IMAGERY_MAX_ZOOM) else {
+            return false;
+        };
+        let mut tiles = Vec::with_capacity(plan.len());
+        let mut all_ready = true;
+        for it in &plan {
+            let key = (it.zoom, it.x, it.y);
+            match app.imagery_mosaic_cache.get(&key) {
+                Some(img) => tiles.push(MosaicTile {
+                    x: it.x,
+                    // `ImageryTile.y` 已是网络协议坐标（北→南），
+                    // 与 `MosaicTile.y_xyz` 的语义一致。
+                    y_xyz: it.y,
+                    image: img.clone(),
+                }),
+                None => {
+                    all_ready = false;
+                    break;
+                }
+            }
+        }
+        if !all_ready || tiles.is_empty() {
+            // 保持「未就绪」：引擎继续用低清占位，不拼半张黑图。
+            return false;
+        }
+        let Some(zoom_of_plan) = plan.first().map(|it| u32::from(it.zoom)) else {
+            return false;
+        };
+        let Ok(range) = earth_streaming::imagery::mercator_tile_range(extent, zoom_of_plan) else {
+            return false;
+        };
+        let Some(tile_size) = tiles.first().map(|t| t.image.width()) else {
+            return false;
+        };
+        let Ok(mosaic) = Mosaic::new(range, &tiles, tile_size) else {
+            return false;
+        };
+        let Ok(out) = reproject_to_geographic(&mosaic, extent, tile_size, [8, 10, 16, 255]) else {
             return false;
         };
         let Some(src) = &app.online else {
             return false;
         };
-        src.deliver(geo, image);
+        src.deliver(geo, out);
+        // **清掉这张 Geographic 瓦片用到的所有 Mercator 请求标记**。
+        //
+        // 不能只清最后到达的那张：其余几张早已回来、标记也还在，
+        // 它们会永远算「在飞」。去重表积满后 `pending_imagery` 就再也
+        // 发不出新请求——表现为「画面逐渐加载到一半就停住」。
+        for it in &plan {
+            src.clear_requested_xyz(it.zoom, it.x, it.y);
+        }
+        let _ = (zoom_u8, x, y);
+        // 钉住「这张 Geographic 瓦片已经拼完」，避免下一帧又被排出来。
+        app.imagery_done.insert((level, gx, gy));
         true
     })
 }
@@ -1078,9 +1207,12 @@ pub fn deliver_imagery(level: u32, gx: u32, gy: u32, bytes: &[u8]) -> bool {
 /// 画面缺一块，且没有任何错误信息。这是本项目反复踩到的同一类坑，
 /// 所以下载失败必须显式回调这里。
 #[wasm_bindgen]
-pub fn fail_imagery(level: u32, gx: u32, gy: u32) {
+pub fn fail_imagery(zoom: u32, x: u32, y: u32, level: u32, gx: u32, gy: u32) {
     use earth_streaming::{TileId, TilingScheme};
     let Ok(geo) = TileId::new(TilingScheme::Geographic, level, gx, gy) else {
+        return;
+    };
+    let Ok(zoom_u8) = u8::try_from(zoom) else {
         return;
     };
     EARTH.with(|cell| {
@@ -1088,6 +1220,9 @@ pub fn fail_imagery(level: u32, gx: u32, gy: u32) {
         if let Some(app) = guard.as_ref()
             && let Some(src) = &app.online
         {
+            // 两个标记都要清：Mercator 那个是「下次还要重试」，
+            // Geographic 那个是旧的兼容路径。
+            src.clear_requested_xyz(zoom_u8, x, y);
             src.fail(geo);
         }
     });
@@ -1517,6 +1652,28 @@ pub fn set_view(lon: f64, lat: f64, heading_deg: f64, pitch_deg: f64, range: f64
         cam.pitch = pitch_deg.to_radians();
         cam.range = range;
         true
+    })
+}
+
+/// 当前可见瓦片清单（诊断用，JSON）。
+///
+/// 每项是 `[level, x, y]`。用途：排查「影像错位」时确认画面里到底
+/// 有哪些层级的瓦片在同时渲染——不同层级混用时，同一屏幕区域会以
+/// 不同分辨率采样，视觉上就是一块块亮度不同的矩形。
+#[wasm_bindgen]
+pub fn visible_tiles_json() -> String {
+    EARTH.with(|cell| {
+        let guard = cell.borrow();
+        let Some(app) = guard.as_ref() else {
+            return "[]".to_owned();
+        };
+        let tiles: Vec<String> = app
+            .engine
+            .visible_tiles()
+            .iter()
+            .map(|t| format!("[{},{},{}]", t.level, t.x, t.y))
+            .collect();
+        format!("[{}]", tiles.join(","))
     })
 }
 

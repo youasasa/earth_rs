@@ -181,11 +181,20 @@ pub fn scroll_to_zoom_factor(ticks: f64) -> f64 {
 
 /// 拖拽灵敏度的手感系数。
 ///
-/// 下面 [`surface_rad_per_pixel`] 的公式是纯几何基准，偏"飞"：
-/// 远距时「拖满球直径」会转过 180°，近距时完全跟手。实测 Google Earth
-/// 全球视图约 0.15°/px，这里取 0.40 让全球视图约 0.16°/px，
-/// 拉近后仍按比例递减。
-pub const PAN_GAIN: f64 = 0.40;
+/// [`surface_rad_per_pixel`] 的公式是纯几何基准（「拖满球直径转 180°」）。
+///
+/// # 【必须与 earth-runtime 的 `math::PAN_GAIN` 相同】
+///
+/// 这份常量与本文件里的其余换算，与 `earth-runtime/src/math.rs` 是
+/// **两份并行实现**：原生窗口走这里，Web / Android 走 `InputController`
+/// （用 runtime 那份）。早先改了一处忘了另一处，结果同一个 SDK 在
+/// 桌面端与浏览器里手感差一倍——这正是项目记忆里记过的坑。
+///
+/// `一致性与runtime同步` 那条测试把两者钉在一起，改一边不改另一边会红。
+///
+/// 0.75 的取舍见 runtime 里的说明：全球视图不会「拖一下转过半圈」，
+/// 拉近后按 `range` 比例递减，三个方向 1:1。
+pub const PAN_GAIN: f64 = 0.75;
 
 /// 每像素对应的地表角位移，单位弧度。
 ///
@@ -264,14 +273,30 @@ pub fn pan_deltas(width: u32, height: u32, range: f64, dx: f64, dy: f64) -> (f64
         return (0.0, 0.0);
     }
     let per_px = surface_rad_per_pixel(width, height, range);
-    (dx * per_px, dy * per_px * 0.7)
+    // **1:1 跟手，不再额外衰减。**
+    //
+    // 早先纵向乘了 0.7，理由是「纬度方向看起来更敏感」。实际手感是
+    // 「拖了不动」，用户反馈很直接。横向本就不衰减，纵向一衰减就变成
+    // 斜着拖时横向跟得上、纵向跟不上，像是被橡皮筋拽住。
+    //
+    // 真正的「太灵敏」问题应该由**限位**解决（见 `MAX_PAN_LATITUDE`），
+    // 而不是靠全局降低增益——后者会让正常操作也变迟钝。
+    (dx * per_px, dy * per_px)
 }
 
 /// 右键倾斜的阻尼。
 ///
-/// 倾斜是有硬限位的有限量程（pitch 只有 0…90°），完全跟手会让用户
-/// 两下就把视角撞到头顶的天花板上。0.7 是「够快」与「不至于撞墙」的折中。
-pub const ORBIT_DAMPING: f64 = 0.7;
+/// # 为什么从 0.7 提到 1.0
+///
+/// 0.7 的初衷是「别让用户两下把 pitch 撞到 0° 或 90° 的天花板」。
+/// 但实际手感是**拖不动**：`orbit_deltas` 的角速度本来就比
+/// `pan_deltas` 小（倾斜是要把一个有限的量程走完，而平移是在球面上
+/// 连续移动），再乘 0.7 之后，同样滑 400 px 只能倾斜几度。
+///
+/// 撞墙问题由 `OrbitCamera` 自己的 `MIN_PITCH` / `MAX_PITCH` 钳制解决
+/// ——它会把越界值夹住，不会产生非法状态。所以这里不需要用阻尼来
+/// 「预防撞墙」，那等于用降低可用性的方式掩盖一个已经被处理的问题。
+pub const ORBIT_DAMPING: f64 = 1.0;
 
 /// 把像素位移换算成倾斜用的 `(delta_heading, delta_pitch)`，单位弧度。
 ///
@@ -409,6 +434,66 @@ mod tests {
         );
     }
 
+    /// **本文件的手感换算必须与 `earth-runtime` 完全一致。**
+    ///
+    /// # 这条守的是「两份并行实现」这个结构性问题
+    ///
+    /// 原生窗口走本文件，Web / Android 走 `earth_runtime::math`
+    /// （经 `InputController`）。两边是各自独立的一套公式与常量。
+    ///
+    /// 实际踩过：调灵敏度时只改了 runtime 那份，桌面端仍是旧值，
+    /// 于是同一个 SDK 在窗口里「拖不动」、在浏览器里「跟手」。
+    /// 排查时两边代码看起来都对——因为它们各自内部自洽。
+    ///
+    /// 这条测试逐项比常数与换算结果，改一边不改另一边立刻红，
+    /// 且失败信息直接指出是哪一项。
+    #[test]
+    fn 一致性与runtime同步() {
+        // 1) 常量
+        assert!(
+            (PAN_GAIN - earth_runtime::math::PAN_GAIN).abs() < 1e-12,
+            "PAN_GAIN 不一致：platform {} / runtime {}",
+            PAN_GAIN,
+            earth_runtime::math::PAN_GAIN
+        );
+        assert!(
+            (ORBIT_DAMPING - earth_runtime::math::ORBIT_DAMPING).abs() < 1e-12,
+            "ORBIT_DAMPING 不一致：platform {} / runtime {}",
+            ORBIT_DAMPING,
+            earth_runtime::math::ORBIT_DAMPING
+        );
+
+        // 2) 每像素弧度（几何基准）
+        for &range in &[1.0e5, 1.0e6, 2.4e7] {
+            let a = surface_rad_per_pixel(W, H, range);
+            let b = earth_runtime::math::surface_rad_per_pixel(W, H, range);
+            assert!(
+                (a - b).abs() < 1e-15,
+                "range={range} 时每像素弧度不一致：{a} vs {b}"
+            );
+        }
+
+        // 3) 平移与倾斜的最终输出（这是用户真正感受到的量）
+        for &(dx, dy) in &[(200.0, 100.0), (-50.0, 30.0)] {
+            let (px, py) = pan_deltas(W, H, 1.0e6, dx, dy);
+            let r = earth_runtime::math::pan_deltas(W, H, 1.0e6, dx, dy);
+            assert!(
+                (px - r.x).abs() < 1e-15 && (py - r.y).abs() < 1e-15,
+                "pan 输出不一致：({px},{py}) vs ({}, {})",
+                r.x,
+                r.y
+            );
+            let (ox, oy) = orbit_deltas(W, H, 1.0e6, dx, dy);
+            let o = earth_runtime::math::orbit_deltas(W, H, 1.0e6, dx, dy);
+            assert!(
+                (ox - o.x).abs() < 1e-15 && (oy - o.y).abs() < 1e-15,
+                "orbit 输出不一致：({ox},{oy}) vs ({}, {})",
+                o.x,
+                o.y
+            );
+        }
+    }
+
     #[test]
     fn 平移符号是地球跟手() {
         let (dlon, dlat) = pan_deltas(W, H, GLOBAL_RANGE, 200.0, 100.0);
@@ -417,11 +502,18 @@ mod tests {
             "右拖应得到正 delta_lon（pan 内部取负→中心向西）"
         );
         assert!(dlat > 0.0, "下拖应得到正 delta_lat（中心向北）");
-        // 纬度方向比经度钝 0.7 倍，没有别的缩放。
+        // **两个方向必须严格 1:1。**
+        //
+        // 早先纵向额外乘 0.7，理由是「纬度方向更敏感」。实际手感是
+        // 斜着拖时横向跟得上、纵向跟不上，像被橡皮筋拽住——用户反馈
+        // 很直接：「拖动的敏捷度太低了」。
+        //
+        // 这条测试钉住 1:1，防止有人再用「降低增益」来解决撞限位的问题。
+        // 真正的限位由 `OrbitCamera` 的钳制负责。
         let r = (dlat / 100.0) / (dlon / 200.0);
         assert!(
-            (r - 0.7).abs() < 1e-9,
-            "纬度/经度灵敏度比应为 0.7，实际 {r}"
+            (r - 1.0).abs() < 1e-9,
+            "纬度/经度灵敏度比应为 1:1（跟手），实际 {r}"
         );
     }
 
