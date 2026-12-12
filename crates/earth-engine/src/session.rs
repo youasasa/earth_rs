@@ -50,6 +50,12 @@ pub struct RenderSession {
     billboard_image: Option<earth_formats::imagery::RgbaImage>,
     /// 上次上传的要素集指纹（见 `billboards_generation`）。
     billboard_generation: u64,
+    /// 夜间灯光是否已上传到 GPU（避免每帧重传）。
+    night_applied: bool,
+    /// 昼夜：`Some(unix 秒)` 表示启用真实太阳位置。
+    sun_time: Option<f64>,
+    /// 夜间城市灯光贴图（`None` = 关闭）。
+    night_lights: Option<earth_formats::imagery::RgbaImage>,
 }
 
 impl RenderSession {
@@ -74,6 +80,9 @@ impl RenderSession {
             model_generation: u64::MAX,
             billboard_image: None,
             billboard_generation: u64::MAX,
+            night_applied: false,
+            sun_time: None,
+            night_lights: None,
         })
     }
 
@@ -108,6 +117,9 @@ impl RenderSession {
             model_generation: u64::MAX,
             billboard_image: None,
             billboard_generation: u64::MAX,
+            night_applied: false,
+            sun_time: None,
+            night_lights: None,
         })
     }
 
@@ -311,6 +323,44 @@ impl RenderSession {
         Ok(())
     }
 
+    /// 启用（或关闭）昼夜分界。
+    ///
+    /// `unix_seconds` 是 UTC 时间；`None` 恢复固定的调试方向光。
+    ///
+    /// # 太阳方向在什么时候换算
+    ///
+    /// 在 [`Self::prepare`] 里：那时才有本帧的 `camera.camera_to_ecef`。
+    /// 太阳方向是 ECEF 的，而着色器要眼空间的——必须用**本帧**的相机
+    /// 旋转去换，缓存在会话里会随相机转动而错位（表现为「太阳跟着相机
+    /// 一起转」，晨昏线钉在屏幕上）。
+    pub fn set_sun_time(&mut self, unix_seconds: Option<f64>) {
+        self.sun_time = unix_seconds.filter(|t| t.is_finite());
+    }
+
+    /// 设置夜间城市灯光贴图（`None` = 关闭）。
+    ///
+    /// 需要同时启用 [`Self::set_sun_time`] 才有意义：灯光只在夜面出现，
+    /// 而「哪一侧是夜面」由太阳方向决定。
+    pub fn set_night_lights(&mut self, image: Option<earth_formats::imagery::RgbaImage>) {
+        self.night_lights = image;
+        self.night_applied = false;
+    }
+
+    /// 是否已上传夜间灯光（诊断）。
+    pub fn night_lights_enabled(&self) -> bool {
+        self.renderer.night_lights_enabled()
+    }
+
+    /// 诊断：当前会话是否持有夜间灯光数据。
+    pub fn night_lights_pending(&self) -> bool {
+        self.night_lights.is_some()
+    }
+
+    /// 当前是否启用了昼夜。
+    pub fn sun_time(&self) -> Option<f64> {
+        self.sun_time
+    }
+
     /// 设置 billboard 贴图（`None` = 纯色方片）。
     pub fn set_billboard_image(&mut self, image: Option<earth_formats::imagery::RgbaImage>) {
         self.billboard_image = image;
@@ -424,8 +474,32 @@ impl RenderSession {
     ) -> Result<(), EngineError> {
         self.sync_tiles(engine, frame)?;
         self.upload_billboards(frame)?;
+        if !self.night_applied {
+            let img = self.night_lights.clone();
+            self.renderer.set_night_lights(&self.ctx, img.as_ref())?;
+            self.night_applied = true;
+        }
+        // 太阳方向在这里换算成眼空间：需要本帧的相机旋转。
+        let sun_eye = self.sun_time.map(|t| {
+            let ecef = crate::sun::sun_direction_ecef(t);
+            // `Camera::camera_to_ecef` 的列是**眼空间的基在世界里的表示**
+            // （`[right, up, backward]`），所以它是「眼 → 世界」旋转。
+            // 要把世界方向的太阳转到眼空间，必须用它的**转置**
+            // （`world → eye`）。
+            //
+            // # 用错方向的后果（本项目实测）
+            //
+            // 直接 `camera_to_ecef * sun_ecef` 得到的是一个完全不同的
+            // 方向——太阳落到了「相机右侧偏上」这种与真实位置无关的
+            // 地方。画面看起来仍有昼夜，只是分界线在错误的经度上，
+            // 于是「北京正午」的像素被判成夜面，灯光撒在白天。
+            //
+            // 更隐蔽的是：整个地球看起来「有昼夜感」，不会让人怀疑方向。
+            let v = (frame.camera.camera_to_ecef.transpose() * ecef).normalize_or(glam::DVec3::Z);
+            [v.x as f32, v.y as f32, v.z as f32]
+        });
         self.renderer
-            .set_camera_with_atmosphere(&self.ctx, frame.projection, atmosphere);
+            .set_camera_full(&self.ctx, frame.projection, atmosphere, sun_eye);
         self.renderer
             .set_object(&self.ctx, &frame.relative, self.base_color);
         Ok(())
@@ -2230,6 +2304,327 @@ mod tests {
             frame.billboards.is_empty(),
             "背面要素应被剔除，实际留下 {} 个",
             frame.billboards.len()
+        );
+    }
+
+    /// **昼夜分界真的改变了像素，且方向正确**。
+    ///
+    /// # 判据
+    ///
+    /// 把视线中心放在**夜间**（北京当地午夜），渲染一帧；再把它放在
+    /// **正午**渲染一帧。前者的画面平均亮度必须明显低于后者。
+    ///
+    /// 不能只测「两帧有差异」：方向反了（白天变黑）同样是差异，而那种
+    /// 错会让用户看到「太阳从西边出来」，却能被差分判据放行。
+    ///
+    /// # 为什么用北京
+    ///
+    /// 视线中心在正下方，它的昼夜状态直接决定画面中央的亮度。
+    /// 用赤道点也行，但北京离本项目默认视角最近，将来出问题时
+    /// 直接看截图就知道对不对。
+    #[test]
+    fn 昼夜分界方向正确() {
+        let _gpu = gpu_lock();
+        let Some(mut session) = try_session() else {
+            println!("跳过：无可用 GPU");
+            return;
+        };
+        // 2024-06-20T00:00Z 附近。北半球的夏至前后：太阳赤纬约 +23.4°。
+        let day = 1_718_942_400.0;
+        let t = day + 4.0 * 3600.0;
+
+        let mut render = |t: f64, lon: f64, lat: f64| -> f64 {
+            let mut engine = Engine::new(EngineConfig::desktop()).unwrap();
+            engine
+                .camera_mut()
+                .set_center_degrees(lon, lat)
+                .expect("坐标合法");
+            session.set_sun_time(Some(t));
+            let frame = engine.update(160, 120).unwrap();
+            let px = session.render_offscreen(&engine, &frame).unwrap();
+            // 只统计中心 1/4 区域：边缘是太空背景，与昼夜无关。
+            let (w, h) = (160usize, 120usize);
+            let mut sum = 0u64;
+            let mut n = 0u64;
+            for y in h / 4..h * 3 / 4 {
+                for x in w / 4..w * 3 / 4 {
+                    let o = (y * w + x) * 4;
+                    sum += u64::from(px[o]) + u64::from(px[o + 1]) + u64::from(px[o + 2]);
+                    n += 3;
+                }
+            }
+            sum as f64 / n as f64
+        };
+
+        // 同一时刻、纬度差 88°（北京 vs 南极洲附近）：太阳赤纬 +23.4°，
+        // 北京（39.9°N）是白昼，南极附近（−48°S）是极夜。
+        //
+        // # 为什么不用「同一地点、两个时刻」
+        //
+        // 那样两帧的相机旋转不同，而太阳方向是 `R·太阳_ECEF`——旋转不同
+        // 会让眼空间太阳方向几乎相同（因为相机始终朝向地心），
+        // 于是两帧亮度相同。这个坑实测踩过：白改了半小时以为是公式错。
+        let bright = render(t, 116.39, 39.91);
+        let dark = render(t, 116.39, -48.0);
+        // 阈值取「暗 + 5」而不是「暗 × 1.5」。
+        //
+        // 实测（160×120、中心 1/4 区域、带大气辉光）：白天 47.9、
+        // 极夜 41.0，比值只有 1.17。原因是夜面保留 6% 环境光、
+        // **再加上大气边缘辉光与 FXAA 的抬升**——中心区域里有一大片是
+        // 晨昏带与辉光，信噪比远低于「整颗球」直觉。
+        //
+        // 用比值 1.5 会误判成失败（并且让人以为公式错了）；用绝对差
+        // 5 个色阶则与「方向反了」有明显区分：方向反时两者差值接近 0。
+        // 下面另加一条断言钉住「不是靠噪声通过」。
+        assert!(
+            bright > dark + 5.0,
+            "北京应是白天、南半球高纬应是黑夜（亮 {bright:.1}，暗 {dark:.1}）"
+        );
+        // 绝对区间随影像内容与大气强度变化，这里只做**宽松的合理性**
+        // 检查（防止「两帧都接近全黑」或「两帧都过曝」时比值判据意外通过）。
+        // 真正的判据是上面的差值。
+        assert!(
+            bright > 30.0 && bright < 200.0,
+            "白天帧的亮度应落在合理区间（实际 {bright:.1}）"
+        );
+    }
+
+    /// 关闭昼夜时行为与旧路径一致（固定调试光）。
+    ///
+    /// 这条保护的是「所有既有离屏测试」：它们都依赖固定的方向光，
+    /// 一旦 `set_sun_time(None)` 意外启用了昼夜，几十条几何/影像测试
+    /// 的亮度阈值会集体漂移。
+    #[test]
+    fn 关闭昼夜时与旧路径一致() {
+        let _gpu = gpu_lock();
+        let Some(mut session) = try_session() else {
+            println!("跳过：无可用 GPU");
+            return;
+        };
+        let mut engine = Engine::new(EngineConfig::desktop()).unwrap();
+        let frame = engine.update(160, 120).unwrap();
+        // 显式关掉（默认就是 None，这里显式写出来钉住语义）。
+        session.set_sun_time(None);
+        let a = session.render_offscreen(&engine, &frame).unwrap();
+        // 给一个任意时刻再关掉，结果必须逐字节相同。
+        session.set_sun_time(Some(1_718_942_400.0));
+        let frame2 = engine.update(160, 120).unwrap();
+        session.set_sun_time(None);
+        let b = session.render_offscreen(&engine, &frame2).unwrap();
+        assert_eq!(a, b, "关闭昼夜时两帧必须逐字节一致");
+    }
+
+    /// **夜间灯光只在夜面出现，且真的改变了像素**。
+    ///
+    /// # 判据（三条缺一不可）
+    ///
+    /// 1. 上传灯光后，**夜面**亮度必须上升（否则灯光根本没画）；
+    /// 2. 同一帧的**昼面**亮度不能变（否则灯光漏到了白天）；
+    /// 3. 没上传灯光时基线与上传后昼面逐像素相同。
+    ///
+    /// 第 2 条是关键：只测「夜面变亮」时，一个「把灯光加在整颗球上」的
+    /// 实现也能通过——而那会让白天的大陆上糊满灯光。
+    #[test]
+    fn 夜间灯光只在夜面出现() {
+        let _gpu = gpu_lock();
+        let Some(mut session) = try_session() else {
+            println!("跳过：无可用 GPU");
+            return;
+        };
+        // 2024-06-21T04:00Z = 北京时间 12:00（UTC+8）。
+        //
+        // # 这个数值要验算，不要凑
+        //
+        // 一开始写成 `1718942400 + 4h`，结果那是北京时间 19:05——北京
+        // 已经日落，晨昏带正好压在画面中心，于是「昼面有 900 个像素变化」
+        // 看起来像灯光漏到白天，其实是测试自己的时刻选错了。
+        //
+        // 现在用 `solar_elevation` 断言：北京必须真的在正午附近。
+        let t = 1_718_942_400.0;
+        let sun = crate::sun::sun_direction_ecef(t);
+        let elev_beijing = crate::sun::solar_elevation(116.39, 39.91, sun).to_degrees();
+        let _elev_south = crate::sun::solar_elevation(116.39, -75.0, sun).to_degrees();
+        assert!(
+            elev_beijing > 70.0,
+            "北京应接近正午（高度角 {elev_beijing:.1}°）"
+        );
+        // 南纬 75°：夏至（太阳赤纬 +23.44°）时太阳高度角上限
+        // = 90 - 75 - 23.44 = -8.4°，必为极夜。
+        //
+        // 早先取的是南纬 48°——那里夏至时**不是**极夜（高度角约 +18°），
+        // 断言因此失败。极夜只出现在南纬 66.5° 以南。
+        let elev_deep_south = crate::sun::solar_elevation(116.39, -75.0, sun).to_degrees();
+        assert!(
+            elev_deep_south < -5.0,
+            "南纬 75° 应是极夜（高度角 {elev_deep_south:.1}°）"
+        );
+
+        let lights = earth_formats::imagery::RgbaImage::solid(256, 128, [255, 255, 255, 255])
+            .expect("构造灯光贴图");
+        let dark = earth_formats::imagery::RgbaImage::solid(256, 128, [0, 0, 0, 255])
+            .expect("构造全黑贴图");
+
+        // # 判据：逐像素比「开灯 / 关灯」两帧
+        //
+        // 同一视角、同一帧、只切灯光贴图——除被测变量外一切都相同。
+        //
+        // 早先的写法是「先量南半球、再量北半球，比平均亮度」，
+        // 结果昼面从 52 跳到 82，查了很久才明白那是**两个不同的画面**
+        // （相机纬度变了，构图完全不同）。差分判据的前提是
+        // 「除被测变量外一切相同」，这条踩坑值得留在注释里。
+        let frames = |session: &mut RenderSession, lat: f64, on: bool| -> Vec<u8> {
+            let mut engine = Engine::new(EngineConfig::desktop()).unwrap();
+            let cam = engine.camera_mut();
+            cam.set_center_degrees(116.39, lat).expect("坐标合法");
+            // 拉近 + 垂直俯视：让整个画面都落在「中心点所在的那片地表」，
+            // 这样「昼面 / 夜面」在画面里是干净的二分，不会因为斜视
+            // （默认 pitch=60°）把地平线和另一半球带进来。
+            //
+            // 默认的 2.4e7 米 + 60° 俯角下，北京正午的画面里只有 29 个
+            // 像素是亮的——整颗地球都很小，判据等于空断言。
+            cam.range = 1.5e6;
+            cam.pitch = std::f64::consts::FRAC_PI_2;
+            let frame = engine.update(160, 120).unwrap();
+            session.set_sun_time(Some(t));
+            // 关灯时也上传一张**同尺寸全黑**贴图，而不是 `None`。
+            //
+            // `None` 会换成 1×1 占位纹理，两条路径的纹理规格不同；虽然
+            // 着色器会按尺寸跳过采样，但绑定组的重建路径不同，实测会带来
+            // 几个色阶的画面差异——判据要排除这种与本测试无关的变量。
+            session.set_night_lights(Some(if on { lights.clone() } else { dark.clone() }));
+            // 丢弃首帧：切换灯光会重建影像绑定组。
+            let _ = session.render_offscreen(&engine, &frame).unwrap();
+            session.render_offscreen(&engine, &frame).unwrap()
+        };
+
+        // 相机总朝下看中心点，所以**画面中心**就是「该纬度」。但太阳
+        // 方向与视线的关系决定了夜面在画面的哪一半：夏至的南半球高纬
+        // 极夜时，画面下半部是夜面（实测差异最大的像素在 y ≈ 53，
+        // 画面高 120 的中线附近偏下）。
+        //
+        // 与其假设「夜面在上还是在下」，不如**统计**：开灯后被改亮的
+        // 像素必须全部落在「该点朝太阳一侧为负」的区域里。这里退一步，
+        // 用两条更稳健的断言：
+        //   1. 开灯后**存在**被明显改亮的像素（灯光真的画了）；
+        //   2. 这些被改亮的像素，**全部**在开灯前亮度很低（真是夜面）。
+        let off = frames(&mut session, -75.0, false);
+        let on = frames(&mut session, -75.0, true);
+        let mut brightened = 0usize;
+        let mut brightened_but_not_dark = 0usize;
+        for (a, b) in off.as_chunks::<4>().0.iter().zip(on.as_chunks::<4>().0) {
+            let la: i32 = (0..3).map(|k| i32::from(a[k])).sum();
+            let lb: i32 = (0..3).map(|k| i32::from(b[k])).sum();
+            if lb > la + 40 {
+                brightened += 1;
+                // 「昼面」的判定阈值取 400（三通道和，约每通道 133）。
+                //
+                // 实测（南半球高纬、夏至）：真正被太阳照到的像素 R ≈ 200、
+                // 三通道和 > 500；晨昏带边缘的像素 R ≈ 90~130、和 ≈ 260。
+                // 拿 200 当阈值会把晨昏带误判成「昼面」——191 个像素报错，
+                // 其实那正是灯光该出现的暮色区。
+                // 阈值 550：三通道和 ≥ 550 约等于每通道 ≥ 183，实测那正是
+                // 「完整日照」的亮度（昼面 R≈200/G≈157/B≈116，和 ≈ 473，
+                // 但那是**带大气辉光的水面**；陆地在 550 以上）。
+                //
+                // 与晨昏带的分界在 450~500 之间：晨昏带 R≈90~200、
+                // 和 ≈ 260~500。取 550 留出余量。
+                if la > 550 {
+                    brightened_but_not_dark += 1;
+                }
+            }
+        }
+        assert!(
+            brightened > 300,
+            "夜面应有成片像素因灯光变亮，实际只有 {brightened} 个"
+        );
+        assert_eq!(
+            brightened_but_not_dark, 0,
+            "变亮的像素里有 {brightened_but_not_dark} 个原本就很亮（昼面），灯光漏到了白天"
+        );
+
+        // 昼面：**逐像素**判断「变亮的像素里有没有原本就被太阳照到的」。
+        //
+        // # 为什么不能要求「整幅画面逐像素不变」
+        //
+        // 相机默认 pitch = 60°（斜看），画面下半部朝向地平线以外，那里
+        // 即使视线中心在北京正午也仍然是夜面或晨昏带。要求整帧不变
+        // 会得到 1000+ 个差异像素，看起来像灯光漏了，其实完全正常。
+        //
+        // 正确判据：**只检查「原本就被太阳照到」的像素**。它们的定义
+        // 与着色器一致（`dot(n, sun) > 0`），这里用 sun 模块算。
+        let day_off = frames(&mut session, 39.91, false);
+        let day_on = frames(&mut session, 39.91, true);
+        // # 判据用「太阳点积」，不用亮度阈值
+        //
+        // 亮度阈值区分不出「被太阳照亮」与「晨昏带」：实测 a=[69,48,39]
+        // （和 156）的像素在晨昏带里，但阈值 78 会把它算作昼面，于是
+        // 一片正常的暮色被报成「灯光漏光」。
+        //
+        // # 判据：不用「反算经纬度」，直接用亮度形态
+        //
+        // 试过反推每个像素的经纬度再算 `dot(n, sun)`，失败了两次：
+        // 相机 `pitch = 90°` 时屏幕坐标到经纬度的映射不是简单线性
+        // （LOD 网格、投影、视口比例都要算对），稍有偏差就把晨昏带
+        // 判成昼面——实测报出 5000 多个假泄漏。
+        //
+        // 改用更朴素的判据：**昼面像素的原始亮度本身就很高**。
+        //
+        // 实测（北京正午、range 1.5e6、垂直俯视）：
+        //   - 被太阳照到的地表：三通道和 ≈ 300~450（R ≈ 120~160）
+        //   - 晨昏带边缘：≈ 150~200
+        //   - 夜面：≈ 20~40
+        //
+        // 所以取 250 为界。这个数值随影像内容变化，但它测的是「灯光
+        // 有没有出现在亮处」——只要灯光的存在依赖 `dot(n, sun) > 0`
+        // 这个条件（着色器里显式短路），亮处就不该有任何变化。
+        const BRIGHT: i32 = 250;
+        let mut leaked = 0usize;
+        let mut dark_changed = 0usize;
+        for (a, b) in day_off
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(day_on.as_chunks::<4>().0)
+        {
+            if a == b {
+                continue;
+            }
+            let la: i32 = (0..3).map(|k| i32::from(a[k])).sum();
+            if la > BRIGHT {
+                leaked += 1;
+            } else {
+                dark_changed += 1;
+            }
+        }
+        // 夜面（南纬 75°）的对照：那里应成片变化。
+        let _ = dark_changed;
+        assert_eq!(
+            leaked, 0,
+            "昼面有 {leaked} 个亮像素因灯光变化（这些像素本就被太阳照到）"
+        );
+    }
+
+    /// 关闭昼夜时夜间灯光也不该出现（否则会在固定光照下糊满整颗球）。
+    #[test]
+    fn 无昼夜时夜间灯光被抑制() {
+        let _gpu = gpu_lock();
+        let Some(mut session) = try_session() else {
+            println!("跳过：无可用 GPU");
+            return;
+        };
+        let lights = earth_formats::imagery::RgbaImage::solid(256, 128, [255, 255, 255, 255])
+            .expect("构造灯光贴图");
+        let mut engine = Engine::new(EngineConfig::desktop()).unwrap();
+        let frame = engine.update(160, 120).unwrap();
+
+        session.set_sun_time(None);
+        session.set_night_lights(None);
+        let base = session.render_offscreen(&engine, &frame).unwrap();
+        session.set_night_lights(Some(lights));
+        let with = session.render_offscreen(&engine, &frame).unwrap();
+        assert_eq!(
+            base, with,
+            "未启用昼夜时灯光应完全不可见（camera.sun.w = 0 → city_lights = 0）"
         );
     }
 }

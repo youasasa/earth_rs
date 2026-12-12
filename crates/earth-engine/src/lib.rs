@@ -76,6 +76,7 @@ pub mod frame;
 pub mod online_tiles;
 pub mod orbit;
 pub mod session;
+pub mod sun;
 pub mod terrain;
 pub mod tiles;
 pub mod tiles3d_content;
@@ -90,6 +91,7 @@ pub use online_tiles::{
 };
 pub use orbit::{MAX_PAN_LATITUDE, MAX_PITCH, MIN_PITCH, OrbitCamera};
 pub use session::RenderSession;
+pub use sun::{day_factor, solar_elevation, sun_direction_ecef};
 pub use terrain::{
     EllipsoidTerrainProvider, ProceduralTerrainProvider, TerrainProvider, TerrainTile,
     estimated_level_zero_geometric_error, ray_mesh_intersection,

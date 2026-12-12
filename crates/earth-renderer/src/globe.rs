@@ -122,6 +122,18 @@ struct CameraUniform {
     /// - `.y`：**大气散射强度倍数**（0 = 关闭，1 = 正常）
     /// - `.zw`：保留
     encode_srgb: [f32; 4],
+    /// 太阳方向（**眼空间**，已归一化）+ `.w` = 是否启用昼夜分界。
+    ///
+    /// # 为什么是眼空间而不是 ECEF
+    ///
+    /// 着色器里 `in.normal` 也是眼空间的（顶点变换链 `R·A·p + R·(O−C)`
+    /// 之后）。直接在同一个空间里点积，省掉一次矩阵乘法，也避免「两个
+    /// 空间混用」——那种错误的表现是「昼夜分界线位置对但方向反」，
+    /// 一眼看不出来。
+    ///
+    /// `.w = 0` 时着色器退回到固定的调试方向光（旧行为逐字节不变），
+    /// 这样所有既有测试与「只想看几何」的离屏渲染不受影响。
+    sun: [f32; 4],
 }
 
 impl CameraUniform {
@@ -133,14 +145,32 @@ impl CameraUniform {
     ///
     /// `atmosphere` 为 0 时完全关闭辉光，便于与开启态做逐像素差分。
     fn with_atmosphere(projection: [[f32; 4]; 4], encode_srgb: bool, atmosphere: f32) -> Self {
+        Self::full(projection, encode_srgb, atmosphere, None)
+    }
+
+    /// 完整构造。
+    ///
+    /// `sun_eye` 为 `None` 表示不启用昼夜（着色器用固定的调试方向光）。
+    /// 这是**保持既有测试逐字节不变**的关键：所有旧路径都走 `None`。
+    fn full(
+        projection: [[f32; 4]; 4],
+        encode_srgb: bool,
+        atmosphere: f32,
+        sun_eye: Option<[f32; 3]>,
+    ) -> Self {
+        let (sun, on) = match sun_eye {
+            Some(d) => ([d[0], d[1], d[2], 1.0], 1.0),
+            None => ([0.0, 0.0, 0.0, 0.0], 0.0),
+        };
         Self {
             projection,
             encode_srgb: [
                 if encode_srgb { 1.0 } else { 0.0 },
                 atmosphere.max(0.0),
                 0.0,
-                0.0,
+                on,
             ],
+            sun,
         }
     }
 }
@@ -697,6 +727,10 @@ pub struct GlobeRenderer {
     color_format: wgpu::TextureFormat,
     // 分组 2：影像。纹理必须自己持有，否则 bind group 里的 view 会悬空。
     imagery_bgl: wgpu::BindGroupLayout,
+    /// 夜间城市灯光贴图。占位是 1×1 白（着色器按尺寸判定不采样）。
+    night_texture: wgpu::Texture,
+    /// 是否真的上传了夜间灯光（诊断用）。
+    night_enabled: bool,
     sampler: wgpu::Sampler,
     imagery_texture: wgpu::Texture,
     imagery_bind_group: wgpu::BindGroup,
@@ -814,6 +848,22 @@ impl GlobeRenderer {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                // 夜间城市灯光贴图。与影像**同 UV、同尺寸**，所以直接共用
+                // 同一个采样器；单独一个 binding 而不是塞进影像的 alpha
+                // 通道——影像的 alpha 将来可能用于别的语义（透明度掩码）。
+                //
+                // 默认绑 1×1 黑色：`textureDimensions = 1` 时着色器不会
+                // 采样它，行为与未加这层完全一致。
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
 
@@ -833,8 +883,16 @@ impl GlobeRenderer {
             .map_err(|e| RenderError::Upload(format!("默认影像构造失败：{e}")))?;
         let imagery_texture = create_imagery_texture(ctx, 1, 1)?;
         write_rgba_texture(ctx, &imagery_texture, &white)?;
-        let imagery_bind_group =
-            make_imagery_bind_group(ctx, &imagery_texture, &imagery_bgl, &sampler);
+        // 夜间灯光占位：1×1 黑。`textureDimensions = 1` 时着色器直接跳过。
+        let night_texture = create_imagery_texture(ctx, 1, 1)?;
+        write_rgba_texture(ctx, &night_texture, &white)?;
+        let imagery_bind_group = make_imagery_bind_group_full(
+            ctx,
+            &imagery_texture,
+            &night_texture,
+            &imagery_bgl,
+            &sampler,
+        );
 
         // --- 管线 ---
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -1374,6 +1432,8 @@ impl GlobeRenderer {
             size: (0, 0),
             color_format,
             imagery_bgl,
+            night_texture,
+            night_enabled: false,
             sampler,
             imagery_texture,
             imagery_bind_group,
@@ -1944,10 +2004,26 @@ impl GlobeRenderer {
         projection: [[f32; 4]; 4],
         atmosphere: f32,
     ) {
-        let data = CameraUniform::with_atmosphere(
+        self.set_camera_full(ctx, projection, atmosphere, None);
+    }
+
+    /// 设置相机，并可选启用昼夜分界。
+    ///
+    /// `sun_eye` 是**眼空间**的太阳方向（单位向量）。`None` 表示不启用，
+    /// 着色器回退到固定的调试方向光——所有既有路径都走 `None`，保证
+    /// 逐字节行为不变。
+    pub fn set_camera_full(
+        &self,
+        ctx: &RenderContext,
+        projection: [[f32; 4]; 4],
+        atmosphere: f32,
+        sun_eye: Option<[f32; 3]>,
+    ) {
+        let data = CameraUniform::full(
             projection,
             !format_is_srgb(self.color_format),
             atmosphere,
+            sun_eye,
         );
         ctx.queue()
             .write_buffer(&self.camera_uniform, 0, bytemuck::bytes_of(&data));
@@ -2069,11 +2145,79 @@ impl GlobeRenderer {
     ) -> Result<(), RenderError> {
         let texture = create_imagery_texture(ctx, image.width(), image.height())?;
         write_rgba_texture(ctx, &texture, image)?;
-        let bind_group = make_imagery_bind_group(ctx, &texture, &self.imagery_bgl, &self.sampler);
+        // 重建影像绑定组时**必须**带上夜间纹理：漏传会让 binding 2 悬空，
+        // `create_bind_group` 直接报错（比静默丢弃好，但同样是白跑一次）。
+        let bind_group = make_imagery_bind_group_full(
+            ctx,
+            &texture,
+            &self.night_texture,
+            &self.imagery_bgl,
+            &self.sampler,
+        );
         self.imagery_texture = texture;
         self.imagery_bind_group = bind_group;
         self.imagery_size = (image.width(), image.height());
         Ok(())
+    }
+
+    /// 设置夜间城市灯光贴图（`None` = 关闭）。
+    ///
+    /// # 尺寸要求
+    ///
+    /// 与影像**同 UV**，所以宽高比应当一致（通常就是同一张等距圆柱的
+    /// 1:0.5 比例）。不对齐时灯光会与海岸线错位，且不会报错——这里
+    /// 不强制校验，因为「灯光贴图分辨率与影像不同」是很常见的做法
+    /// （灯光不需要那么细）。
+    pub fn set_night_lights(
+        &mut self,
+        ctx: &RenderContext,
+        image: Option<&RgbaImage>,
+    ) -> Result<(), RenderError> {
+        let Some(img) = image else {
+            // 关掉：换回 1×1 占位，着色器按尺寸判定跳过采样。
+            let white = RgbaImage::solid(1, 1, [0, 0, 0, 255])
+                .map_err(|e| RenderError::Upload(format!("夜间灯光占位构造失败：{e}")))?;
+            let tex = create_imagery_texture(ctx, 1, 1)?;
+            write_rgba_texture(ctx, &tex, &white)?;
+            self.night_texture = tex;
+            self.night_enabled = false;
+            self.rebuild_imagery_bind_group(ctx);
+            return Ok(());
+        };
+        let tex = create_imagery_texture(ctx, img.width(), img.height())?;
+        write_rgba_texture(ctx, &tex, img)?;
+        self.night_texture = tex;
+        self.night_enabled = true;
+        self.rebuild_imagery_bind_group(ctx);
+        // 这里**只**重建绑定组，不动 `imagery_size`。
+        //
+        // # 为什么要写这段注释
+        //
+        // 曾经在这里加过 `self.imagery_size = (0, 0)`，想「顺便强制影像
+        // 全量重建一次」。后果是：下一次 `update_imagery` 会因为尺寸不匹配
+        // 走 `set_imagery`——那是**重建纹理 + 重新采样**，与「原地写像素」
+        // 的过滤结果有细微差别（sRGB 纹理重新上传时的行对齐补齐）。
+        // 实测表现是「开关夜间灯光会让整幅画面的亮度漂移几个色阶」，
+        // 昼面因此出现 748 个像素差异，看起来像灯光漏到了白天。
+        //
+        // 教训：绑定组重建与纹理重建是两件事。前者只需要换 view。
+        Ok(())
+    }
+
+    /// 是否已启用夜间灯光。
+    pub fn night_lights_enabled(&self) -> bool {
+        self.night_enabled
+    }
+
+    /// 用当前的影像纹理与夜间纹理重建影像绑定组。
+    fn rebuild_imagery_bind_group(&mut self, ctx: &RenderContext) {
+        self.imagery_bind_group = make_imagery_bind_group_full(
+            ctx,
+            &self.imagery_texture,
+            &self.night_texture,
+            &self.imagery_bgl,
+            &self.sampler,
+        );
     }
 
     /// 更新影像内容，尺寸不变时**原地写纹理**，不重建 texture / bind group。
@@ -2809,7 +2953,27 @@ fn make_imagery_bind_group(
     bgl: &wgpu::BindGroupLayout,
     sampler: &wgpu::Sampler,
 ) -> wgpu::BindGroup {
+    make_imagery_bind_group_full(ctx, texture, texture, bgl, sampler)
+}
+
+/// 与 [`make_imagery_bind_group`] 相同，但夜间灯光用单独一张纹理。
+///
+/// # 为什么必须显式传
+///
+/// bgl 里 binding 2 是**必需**条目：漏填时 `create_bind_group` 会直接
+/// 报错（不像着色器那样静默丢弃 draw）。但模型贴图 / billboard 贴图那些
+/// 路径不需要夜间灯光，所以它们走上面那个「night = 同一张纹理」的重载
+/// ——纹理内容是白的，而着色器只在 `textureDimensions > 1` 时才采样它，
+/// 于是那些路径完全不受影响。
+fn make_imagery_bind_group_full(
+    ctx: &RenderContext,
+    texture: &wgpu::Texture,
+    night: &wgpu::Texture,
+    bgl: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+) -> wgpu::BindGroup {
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let night_view = night.create_view(&wgpu::TextureViewDescriptor::default());
     ctx.device().create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("imagery bind group"),
         layout: bgl,
@@ -2821,6 +2985,10 @@ fn make_imagery_bind_group(
             wgpu::BindGroupEntry {
                 binding: 1,
                 resource: wgpu::BindingResource::Sampler(sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::TextureView(&night_view),
             },
         ],
     })

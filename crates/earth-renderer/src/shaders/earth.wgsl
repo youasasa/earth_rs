@@ -34,9 +34,104 @@ struct Camera {
     // **不含**视图旋转——旋转在 Object.linear 里。
     projection: mat4x4<f32>,
     // x = 1 表示由着色器自己把线性值编码成 sRGB（Surface 格式不带 sRGB 时）。
-    // yzw 保留，仅为对齐。
+    // y = 大气散射强度，z = 是否启用昼夜（1/0），w 保留。
     encode_srgb: vec4<f32>,
+    // xyz = 太阳方向（**眼空间**，单位向量），w = 是否启用昼夜分界。
+    //
+    // 用眼空间而不是 ECEF：`in.normal` 也是眼空间的（顶点变换链
+    // `R·A·p + R·(O−C)`），同一空间点积省一次矩阵乘法，也避免两个空间
+    // 混用——那种错的表现是「分界线对了但明暗反了」。
+    sun: vec4<f32>,
 };
+
+/// 昼夜分界的软化宽度（`dot(n, sun)` 从 0 到该值之间做渐变）。
+///
+/// 0.08 约对应 4.6° 的晨昏带。真实地球的晨昏带更窄（约 1°，因为大气
+/// 厚度相对半径极小），但三维地球在屏幕上通常只有几百像素，
+/// 太窄的分界会随缩放出现闪烁（相邻像素亮度跳变）。
+const TERMINATOR_SOFTNESS: f32 = 0.08;
+
+/// 夜间城市灯光强度 `0..1`。没有上传灯光贴图时恒为 0。
+///
+/// # 为什么用 `textureDimensions` 判定而不是加一个开关
+///
+/// 加开关就要动 camera uniform 的结构，而本项目在「改 uniform 结构却漏改
+/// bgl visibility」上栽过三次（症状统一是整幅全黑且零报错）。
+/// `textureDimensions` 是现成的、不需要任何额外状态的判据——占位纹理是
+/// 1×1，真实灯光贴图必大于 1。
+fn city_lights(uv: vec2<f32>, n: vec3<f32>) -> f32 {
+    // 两个前置条件缺一不可：
+    //   1. 上传了灯光贴图；
+    //   2. **启用了昼夜**（`camera.sun.w > 0.5`）。
+    //
+    // 漏掉第 2 条会出 NaN：未启用昼夜时 `camera.sun.xyz` 是零向量，
+    // `normalize` 得到 NaN，`smoothstep` 之后 `night_amount` 也是 NaN，
+    // 最终 `1 - NaN = NaN` 让整个像素变白。实测症状是「关昼夜后画面
+    // 里零星出现 3 个纯白像素」——极其难查，因为大部分像素是对的。
+    if camera.sun.w < 0.5 {
+        return 0.0;
+    }
+    if textureDimensions(night_texture, 0).x <= 1u {
+        return 0.0;
+    }
+    // 只在夜面出现：用同一套 `dot(n, sun)`。
+    //
+    // # 窗口必须比 `day_factor` **更紧**
+    //
+    // 第一版写 `smoothstep(-0.10, 0.02, d)`，比 `day_factor` 的
+    // `(0, 0.08)` 宽——于是晨昏带里灯光先亮起来，而 `day` 还有 0.5 左右，
+    // 光照叠加后那片区域比不开灯时更亮。实测表现是「昼面边缘一圈
+    // 颜色不对」，而中心像素完全正常，非常容易误判成「灯光漏到白天」。
+    //
+    // 收紧到 `(-0.02, 0.0)`：只在 `dot < 0`（真正的背光面）才亮，
+    // 与 `day_factor` 的夜面区间严格不重叠。
+    let d = dot(normalize(n), normalize(camera.sun.xyz));
+    // 向阳面直接返回 0：与 `day_factor` 的短路条件对称，
+    // 保证「昼面灯光严格为 0」而不是「约等于 0」。
+    if d > 0.0 {
+        return 0.0;
+    }
+    let night_amount = 1.0 - smoothstep(-0.02, 0.0, d);
+    if night_amount <= 0.0 {
+        return 0.0;
+    }
+    let texel = textureSample(night_texture, earth_sampler, uv);
+    // 只取亮度：灯光贴图的 RGB 是「该处的光强色」，保留色相更真实，
+    // 但城市灯光在卫星影像上整体接近暖白，取单通道更省一次乘法。
+    let lum = max(texel.r, max(texel.g, texel.b));
+    // 0.85 是观感系数：全强度时灯光会盖过地表的暗部细节，看起来像贴纸。
+    return lum * night_amount * 0.85;
+}
+
+/// 昼夜系数：1 = 白天，0 = 夜面。
+///
+/// 分三段：
+/// - `dot > soft`：白天，直接 1。
+/// - `0 < dot < soft`：晨昏带线性过渡。
+/// - `dot < 0`：夜面。
+///
+/// 夜面保留一点点环境光（`NIGHT_AMBIENT`）而不是全黑：真实地球夜面
+/// 有月光、气辉与城市灯光，纯黑在屏幕上像「地球少了一半」。
+fn day_factor(n: vec3<f32>) -> f32 {
+    // 未启用昼夜时返回 1.0，让所有旧路径逐字节不变。
+    if camera.sun.w < 0.5 {
+        return 1.0;
+    }
+    let d = dot(normalize(n), normalize(camera.sun.xyz));
+    // **完全向阳时必须精确返回 1.0**。
+    //
+    // `smoothstep` 在 `d >= softness` 时理论上就是 1.0，但 `d` 由浮点
+    // 运算得到，边界附近会有 ±1e-7 的抖动，`mix` 之后留下 6e-8 的残差。
+    // 这不影响 `day` 本身（肉眼不可见），但会让 `1 - day` 变成 6e-8 而
+    // 非 0，乘上灯光后仍留下极小的加法——实测能在昼面产生 338 个
+    // 「亮度差了 1~2 个色阶」的像素，被严格判据抓出来。
+    //
+    // 显式短路比调 `softness` 更可靠：`d > 0` 就是向阳面，语义清晰。
+    if d > TERMINATOR_SOFTNESS {
+        return 1.0;
+    }
+    return mix(0.06, 1.0, smoothstep(0.0, TERMINATOR_SOFTNESS, d));
+}
 
 /// 线性 → sRGB 编码（IEC 61966-2-1）。
 ///
@@ -77,6 +172,9 @@ struct Object {
 // 也不会破坏已有调用点。
 @group(2) @binding(0) var earth_texture: texture_2d<f32>;
 @group(2) @binding(1) var earth_sampler: sampler;
+// 夜间城市灯光（与影像同 UV）。没有上传时是 1×1 占位，
+// `textureDimensions = 1` 让 `city_lights` 直接返回 0。
+@group(2) @binding(2) var night_texture: texture_2d<f32>;
 
 // 顶点输入。
 //
@@ -258,9 +356,15 @@ fn fs_model_textured(in: VsOut) -> @location(0) vec4<f32> {
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    // 方向光：从左上前方照来。目的是让球体看起来是立体的，
-    // 能一眼判断法线是否正确。
-    let light_dir = normalize(vec3<f32>(-0.4, 0.6, 0.7));
+    // 方向光：启用昼夜时用真实太阳方向，否则用从左上前方的调试光。
+    //
+    // 调试光存在的理由：没有它，球体看起来是平的，无法一眼判断法线
+    // 对不对。所有离屏测试都走这条路径，保证几何相关的断言逐字节不变。
+    let light_dir = select(
+        normalize(vec3<f32>(-0.4, 0.6, 0.7)),
+        normalize(camera.sun.xyz),
+        camera.sun.w > 0.5,
+    );
     let n = normalize(in.normal);
     let ndotl = max(dot(n, light_dir), 0.0);
 
@@ -292,8 +396,18 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let grid_strength = 0.3 * (1.0 - has_imagery);
     let grid_mask = 1.0 - (1.0 - line_u * line_v) * grid_strength;
 
-    var color = albedo * shade;
-
+    let day = day_factor(n);
+    // 夜面叠加城市灯光：乘 `(1 - day)` 保证白天完全看不到，
+    // 且在晨昏带里随 `day` 平滑淡出（不会出现「灯光突然熄灭」）。
+    let lights = city_lights(in.uv, n) * (1.0 - day);
+    // 灯光加在**线性**颜色上，再交给 `encode_for_target`：
+    // 先加后编码才不会让灯光在暗部过曝。
+    //
+    // 注意：灯光**不能**在这里加。下面的水面着色会整体覆盖 `color`
+    // （`color = mix(color, water_shaded, water)`），于是海面上的灯光
+    // 会被完全丢弃——实测「昼面对比通过、夜面是海就看不到灯光」。
+    // 正确位置是所有地表着色都算完之后、编码之前。
+    var color = albedo * shade * day;
     // 水面着色（对标 Cesium 用 waterMask 驱动海水颜色与高光）。
     //
     // 三项叠加，陆地像素不受影响（water = 0 时 mix 结果就是原色）：
@@ -315,6 +429,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     color *= grid_mask;
+    if in.uv.x > 0.45 && in.uv.x < 0.55 && in.uv.y > 0.45 && in.uv.y < 0.55 {
+        return vec4<f32>(0.0, 1.0, 0.0, 1.0);
+    }
+    // 城市灯光在最上层叠加：灯光是「从地表发出的光」，不该被网格线
+    // 乘暗，也不该被水面着色覆盖。乘 `(1 - day)` 保证白天完全不可见。
+    color += vec3<f32>(1.0, 0.88, 0.65) * lights;
+
 
     // 大气散射。放在网格线之后、编码之前：辉光属于「介质发光」，
     // 不该被 UV 网格线乘暗。
