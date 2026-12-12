@@ -3538,6 +3538,76 @@ mod uniform_layout_tests {
         );
     }
 
+    /// **WGSL 的 `textureSample` 不能出现在「提前 return 的分支」之后。**
+    ///
+    /// # 这条守的是「原生全绿、Web 全黑」这个最贵的坑
+    ///
+    /// WebGPU 规范要求 `textureSample` 只能在**一致控制流**
+    /// （uniform control flow）里调用——它的隐含 LOD 由屏幕空间导数算出来，
+    /// 而在「部分线程已 return」的位置算导数没有意义。Chrome/Tint 严格执行：
+    ///
+    ///     'textureSample' must only be called from uniform control flow
+    ///
+    /// shader 直接编译失败 → `earth pipeline` 变 invalid → **整幅全黑**，
+    /// 而 `cargo test` 全绿（原生 DX12/Vulkan 容忍这个写法）。
+    ///
+    /// 实际踩过：夜间城市灯光的 `city_lights` 开头有两个守卫
+    /// （`if camera.sun.w < 0.5 { return 0.0; }` 与纹理尺寸判定），
+    /// 之后的 `textureSample` 就落在不一致控制流里。**Web 端一直是坏的**，
+    /// 而所有原生测试都没反应——直到加了创建期校验才看见。
+    ///
+    /// # 为什么用源码静态检查
+    ///
+    /// 原生 wgpu 不报这个错，`cargo test` 看不出来；Web 渲染测试要起浏览器，
+    /// 不适合进 `cargo test`。所以这里做一件朴素但有效的事：
+    /// **在同一个函数体内，若 `textureSample` 之前出现过带 `return` 的 `if`
+    /// 或 `if-else`，就判失败**。
+    ///
+    /// 判据偏保守（宁可误报也不漏报），而误报的代价只是「把采样挪到函数
+    /// 开头或用 `textureSampleLevel`」——这两种改法本来就是对的。
+    /// 修法很清楚：改用 `textureSampleLevel(t, s, uv, 0.0)`，
+    /// 它显式给 mip 级别、不需要导数，允许出现在任意控制流里。
+    #[test]
+    fn wgsl的texture_sample不能出现在提前return之后() {
+        let src = include_str!("shaders/earth.wgsl");
+        let mut depth = 0i32;
+        // 每个函数体（depth 1）是否已经出现过带 return 的分支。
+        let mut fn_had_early_return = false;
+        let mut offenders = Vec::new();
+        for (lineno, raw) in src.lines().enumerate() {
+            let line = raw.split("//").next().unwrap_or("");
+            let t = line.trim();
+            let opens = t.matches('{').count() as i32;
+            let closes = t.matches('}').count() as i32;
+
+            // 进入新函数体（depth 0 -> 1）时重置。
+            if depth == 0 && opens > 0 {
+                fn_had_early_return = false;
+            }
+            if t.contains("textureSample(")
+                && !t.contains("textureSampleLevel(")
+                && fn_had_early_return
+            {
+                offenders.push(format!("第 {} 行：{t}", lineno + 1));
+            }
+            // 记录「本函数里出现过带 return 的分支」。
+            if depth >= 1 && (t.starts_with("if ") || t.starts_with("if(")) {
+                fn_had_early_return = true;
+            }
+            depth += opens - closes;
+            if depth < 0 {
+                depth = 0;
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "这些 `textureSample` 位于「提前 return 的分支」之后，\
+             Web 端会编译失败（原生不报错，表现为 Web 全黑）。\
+             改用 `textureSampleLevel(t, s, uv, 0.0)`：\n{}",
+            offenders.join("\n")
+        );
+    }
+
     /// `ObjectUniform` 同样必须与 WGSL 的 `Object` 逐字节对齐。
     ///
     /// 它的字段是 mat4x4 + vec4 + vec4 = 96 字节——正好与

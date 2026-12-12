@@ -104,7 +104,22 @@ fn city_lights(uv: vec2<f32>, n: vec3<f32>) -> f32 {
     if night_amount <= 0.0 {
         return 0.0;
     }
-    let texel = textureSample(night_texture, earth_sampler, uv);
+    // **必须用 `textureSampleLevel` 而不是 `textureSample`**。
+    //
+    // WebGPU 规范要求 `textureSample` 只能在**一致控制流**（uniform
+    // control flow）里调用：它的隐含 LOD 由屏幕空间导数算出来，而导数
+    // 在分支里没有意义。这行位于上面两个 `if`（太阳开关、纹理尺寸判定）
+    // 之后，控制流不一致——Chrome/Tint 直接判 shader 编译失败：
+    //
+    //     'textureSample' must only be called from uniform control flow
+    //
+    // 而 **原生 wgpu（DX12/Vulkan）容忍这个写法**，所以 `cargo test`
+    // 全绿、Web 上整幅全黑。这正是「原生过、Web 黑」的典型成因，也是
+    // 这轮定位了很久的原因。
+    //
+    // `textureSampleLevel(..., 0.0)` 显式指定 mip 级别，不需要导数，
+    // 因此允许出现在任意控制流里。灯光贴图本来也不需要 mipmap。
+    let texel = textureSampleLevel(night_texture, earth_sampler, uv, 0.0);
     // 只取亮度：灯光贴图的 RGB 是「该处的光强色」，保留色相更真实，
     // 但城市灯光在卫星影像上整体接近暖白，取单通道更省一次乘法。
     let lum = max(texel.r, max(texel.g, texel.b));

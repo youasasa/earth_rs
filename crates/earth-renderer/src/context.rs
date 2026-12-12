@@ -412,9 +412,16 @@ pub fn report_shader_errors(module: &wgpu::ShaderModule, label: &'static str) {
     let module = module.clone();
     wasm_bindgen_futures::spawn_local(async move {
         let info = module.get_compilation_info().await;
+        if info.messages.is_empty() {
+            web_sys::console::warn_1(&format!("[着色器 {label}] 无编译消息").into());
+        }
         for m in &info.messages {
             let text = format!("[着色器 {label}] {:?}: {}", m.message_type, m.message);
-            web_sys::console::error_1(&text.into());
+            web_sys::console::error_1(&text.clone().into());
+            // 也写进 title：截图/自动化无法读 console 时靠它取证据。
+            if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+                doc.set_title(&format!("SHADER_ERR {text}"));
+            }
         }
     });
 }
