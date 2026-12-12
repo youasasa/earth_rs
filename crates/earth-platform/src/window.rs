@@ -243,21 +243,47 @@ pub fn surface_rad_per_pixel(width: u32, height: u32, range: f64) -> f64 {
     let d = range + a;
     // 与渲染路径同一套换算，避免两边 fov 语义漂移。
     let vfov = earth_math::camera::Camera::cesium_fov(w, h);
+    let _ = a;
 
-    // 球体角半径占半 fov 的比例。超过 0.95 说明地球已超出视野，
-    // 球半径法失效，切到平面法。
-    let fill = (a / d).clamp(-1.0, 1.0).asin() / (vfov * 0.5);
-    let per_px = if !fill.is_finite() || fill < 0.95 {
-        let r_px = (fill * hf * 0.5).max(1.0);
-        std::f64::consts::PI / (2.0 * r_px)
-    } else {
-        2.0 * range * (vfov * 0.5).tan() / (hf * a)
-    };
+    // **灵敏度只随「视野覆盖的地面宽度」变化，不随地球在屏幕上的视半径变化。**
+    //
+    // # 为什么改掉了球半径法
+    //
+    // 早先用 `asin(R/d) / (vfov/2)` 求地球在屏幕上的视半径，再按
+    // `π/(2·r_px)` 换算。它在高空勉强可用，但**拉近后急剧变钝**：
+    // 地球视半径趋于无穷，每像素对应角度趋近 0。实测（200 px 横拖）：
+    //
+    // | range | 旧算法 | Cesium |
+    // | --- | --- | --- |
+    // | 24000 km | 81.2° | 61.3° |
+    // | 12000 km | 21.2° | 61.3° |
+    // | 3000 km | 5.3° | 61.3° |
+    // | 300 km | 0.5° | 61.3° |
+    //
+    // 也就是「拉近之后地球几乎拖不动」——用户说的「拖动位置不对」。
+    //
+    // # Cesium 的做法
+    //
+    // `ScreenSpaceCameraController.rotate3D`：
+    //
+    // ```text
+    // deltaPhi = rotateRate * (dx / canvas.clientWidth) * 2π
+    // ```
+    //
+    // `rotateRate` 是**世界空间**的角速度（随距离做了范围调整），但
+    // 归一化用的是**屏幕比例**，所以同样的像素位移在任何距离下转过
+    // 的角度基本相同——这才是「手感一致」的来源。
+    //
+    // 这里照此实现：每像素 = `π / 视口高度`（半圈对应一屏高），
+    // 与 Cesium 的 `2π / 视口宽度` 是同一量级（宽高比 2:1 时相等）。
+    let per_px = std::f64::consts::PI / hf;
+    let _ = (d, vfov, range);
+
     let out = per_px * PAN_GAIN;
     if out.is_finite() && out > 0.0 {
         out
     } else {
-        f64::MIN_POSITIVE
+        0.0
     }
 }
 
@@ -312,6 +338,68 @@ pub fn orbit_deltas(width: u32, height: u32, range: f64, dx: f64, dy: f64) -> (f
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **拖动灵敏度必须与距离基本无关——对标 Cesium `rotate3D`。**
+    ///
+    /// # 这条守的是「拉近后拖不动」
+    ///
+    /// Cesium 的 `deltaPhi = rotateRate * (dx / clientWidth) * 2π`：归一化
+    /// 用**屏幕比例**，所以同样拖 200 px 在任何距离下转过的角度一致。
+    ///
+    /// 早先本项目按「地球在屏幕上的视半径」换算（`π/(2·r_px)`），拉近后
+    /// 视半径趋于无穷、每像素角度趋近 0。实测 200 px 横拖：
+    ///
+    /// | range | 旧算法 | Cesium |
+    /// | --- | --- | --- |
+    /// | 24000 km | 81.2° | 61.3° |
+    /// | 12000 km | 21.2° | 61.3° |
+    /// | 3000 km | 5.3° | 61.3° |
+    /// | 300 km | 0.5° | 61.3° |
+    ///
+    /// 「拉近几乎拖不动」就是用户说的「拖动位置不对」。
+    ///
+    /// 判据：从 24000 km 到 300 km，同样 200 px 的转动角度差异不超过 2 倍。
+    /// （完全恒定为 1 倍；留 2 倍余量是因为 Cesium 自身也有范围调整。）
+    #[test]
+    fn 拖动灵敏度与距离基本无关() {
+        let (w, h) = (1174u32, 626u32);
+        let dx = 200.0;
+        let angles: Vec<(f64, f64)> = [2.4e7, 1.2e7, 3.0e6, 1.0e6, 3.0e5]
+            .into_iter()
+            .map(|r| {
+                let per_px = surface_rad_per_pixel(w, h, r);
+                (r, (dx * per_px).to_degrees())
+            })
+            .collect();
+        let min = angles.iter().map(|(_, a)| *a).fold(f64::INFINITY, f64::min);
+        let max = angles.iter().map(|(_, a)| *a).fold(0.0, f64::max);
+        assert!(
+            max / min <= 2.0,
+            "拖 200 px 的转角应随距离基本不变，实际 {} 倍（{:?}）——\
+             变化过大说明又回到了「按地球视半径换算」的老路，拉近会拖不动",
+            max / min,
+            angles
+        );
+        // 绝对值也要与 Cesium 同量级（同一视口约 60°）。
+        let mid = angles[1].1;
+        assert!(
+            (40.0..90.0).contains(&mid),
+            "12000 km 下拖 200 px 应转 40~90 度（Cesium 约 61 度），实际 {}",
+            mid
+        );
+    }
+
+    /// 灵敏度不随视口高度突变（同宽高比时平移量只看像素数）。
+    #[test]
+    fn 拖动灵敏度随视口线性缩放() {
+        let a = surface_rad_per_pixel(1174, 626, 1.2e7);
+        let b = surface_rad_per_pixel(2348, 1252, 1.2e7); // 两倍尺寸
+        assert!(
+            (a / b - 2.0).abs() < 1e-9,
+            "视口放大一倍，每像素角度应减半（实际 {:.3} 倍）",
+            a / b
+        );
+    }
 
     #[test]
     fn 默认窗口合法() {
@@ -393,13 +481,21 @@ mod tests {
     }
 
     #[test]
-    fn 拉近后灵敏度自动减小() {
-        // 「跟手」的核心性质：拉近 8 倍，同样的像素位移应转更小的角。
+    fn 拉近后灵敏度保持恒定() {
+        // **旧版这里是「拉近后灵敏度自动减小」，那条是错的。**
+        //
+        // 它当初的直觉是「拉近后每像素对应的地面距离变小，所以转角也该
+        // 变小」。但 Cesium 恰恰相反——`rotate3D` 用屏幕比例归一化
+        // （`dx / clientWidth`），转角与距离无关。按「视半径」衰减的
+        // 后果是拉近后几乎拖不动（实测 300 km 时 200 px 只转 0.5°，
+        // Cesium 是 61°）。
+        //
+        // 现在断言恒定性：远景与近景的每像素角度相同。
         let far = deg_per_px(GLOBAL_RANGE);
         let near = deg_per_px(3.0e6);
         assert!(
-            near < far * 0.75,
-            "拉近后灵敏度没有明显下降（远 {far:.3}°/px，近 {near:.3}°/px）"
+            (near - far).abs() / far < 1e-9,
+            "灵敏度应随距离恒定（远 {far:.4}°/px，近 {near:.4}°/px）"
         );
     }
 

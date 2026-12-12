@@ -233,35 +233,23 @@ pub fn pinch_zoom_factor(prev: f64, cur: f64) -> f64 {
 /// - `width` / `height`：画布像素尺寸（会被钳到至少 1）。
 /// - `range`：相机到视线中心的距离，米。非有限或 ≤0 时按 1 处理。
 pub fn surface_rad_per_pixel(width: u32, height: u32, range: f64) -> f64 {
-    let w = width.max(1);
+    let _ = width;
     let h = height.max(1);
     let hf = f64::from(h);
-    let a = earth_math::ellipsoid::Ellipsoid::WGS84.semi_major;
-    let range = if range.is_finite() {
-        range.max(1.0)
-    } else {
-        1.0
-    };
-    // 相机到**地心**距离：`range` 是到视线中心的距离，加半径才接近地心距。
-    let d = range + a;
-    // 与渲染路径同一套换算，避免两边 fov 语义漂移。
-    let vfov = earth_math::camera::Camera::cesium_fov(w, h);
+    let _ = range;
 
-    // 球体角半径占半 fov 的比例。超过 0.95 说明地球已超出视野，
-    // 球半径法失效，切到平面法。
-    let fill = (a / d).clamp(-1.0, 1.0).asin() / (vfov * 0.5);
-    let per_px = if !fill.is_finite() || fill < 0.95 {
-        let r_px = (fill * hf * 0.5).max(1.0);
-        std::f64::consts::PI / (2.0 * r_px)
-    } else {
-        2.0 * range * (vfov * 0.5).tan() / (hf * a)
-    };
-    let out = per_px * PAN_GAIN;
-    if out.is_finite() && out > 0.0 {
-        out
-    } else {
-        f64::MIN_POSITIVE
-    }
+    // **必须与 `earth_platform::window::surface_rad_per_pixel` 逐字一致。**
+    //
+    // 这里是同一套换算的第二份实现（`wasm.rs` 与桌面端各走一边）。
+    // 两份漂移过一次：平台侧改成了「按屏幕比例」，SDK 侧还是「按地球
+    // 视半径」，于是同一个手势在浏览器里正常、在原生端拖不动。
+    // `earth-platform` 的 `一致性与runtime同步` 测试锁住了这一点。
+    //
+    // 灵敏度只随「视野覆盖的地面宽度」变化，不随地球视半径变化——详见
+    // 平台侧同名函数的说明（含 Cesium `rotate3D` 的公式与实测表）。
+    let per_px = std::f64::consts::PI / hf;
+    let _ = (hf, width);
+    per_px * PAN_GAIN
 }
 
 /// 把像素位移换算成平移用的 `(delta_lon, delta_lat)`，单位弧度。
@@ -347,31 +335,35 @@ mod tests {
     /// 实测（1200×600 视口）：
     ///
     /// | range | rad/px |
-    /// |---|---|
-    /// | 24000 km | 2.78e-3 |
-    /// | 1000 km | 6.03e-5 |
-    /// | 100 km | 6.03e-6 |
+    /// # 这里曾经记的是错的
     ///
-    /// 这正是「固定角速度」的错误所在：那条路径下所有距离都是同一个值，
-    /// 于是拉近后拖 100 px 会把相机甩出几十公里。
+    /// 旧注释说「固定角速度是错误所在，拉近会甩出几十公里」。这个判断
+    /// 来自对 `pan_deltas`（平移，按地表距离换算）的类推，但**旋转不是
+    /// 平移**：Cesium 的 `ScreenSpaceCameraController.rotate3D` 就是
+    /// 固定角速度——
+    ///
+    /// ```text
+    /// deltaPhi = rotateRate * (dx / canvas.clientWidth) * 2π
+    /// ```
+    ///
+    /// `rotateRate` 有范围调整，但归一化分母是**窗口宽度**，与距离无关。
+    /// 所以「同样的像素位移转过同样的角度」才是正确行为。
+    ///
+    /// 按「地球视半径」衰减的后果是拉近后拖不动：实测 200 px 横拖在
+    /// 300 km 高度只转 0.5°，而 Cesium 转 61°。
     #[test]
-    fn 灵敏度随距离递减() {
+    fn 灵敏度与距离无关() {
         let far = surface_rad_per_pixel(1200, 600, 2.4e7);
         let mid = surface_rad_per_pixel(1200, 600, 1.0e6);
         let near = surface_rad_per_pixel(1200, 600, 1.0e5);
         assert!(
-            far > mid && mid > near,
-            "距离越近每像素角度越小（地表跟手）：远 {far} 中 {mid} 近 {near}"
+            (far - mid).abs() < 1e-12 && (mid - near).abs() < 1e-12,
+            "灵敏度应随距离恒定（Cesium rotate3D 用屏幕比例归一化）：\
+             远 {far} 中 {mid} 近 {near}"
         );
-        // 数量级检查。`PAN_GAIN` 从 0.40 提到 0.75 之后，全球视图约
-        // 5.3e-3 rad/px（≈0.30°/px）。上限放宽到 1e-2 是为了给后续调
-        // 手感留空间，同时挡住「误把几何基准整个乘了个 10」这类错误。
-        assert!(
-            far > 1e-3 && far < 1e-2,
-            "全球视图灵敏度 {far} 偏离合理区间"
-        );
-        // 固定角速度的典型值 5e-3 会让远距与近距相等，这里必须不等
-        assert!((far / near) > 100.0, "灵敏度随距离的变化幅度太小");
+        // 数量级：600 px 高、π/600 × 0.75 ≈ 3.9e-3 rad/px ≈ 0.22°/px。
+        // 拖 200 px 约 45°，与 Cesium 在 1174×626 下的 61° 同量级。
+        assert!(far > 1e-3 && far < 1e-2, "灵敏度 {far} 偏离合理区间");
     }
 
     /// 退化输入不能产生 NaN/负数。

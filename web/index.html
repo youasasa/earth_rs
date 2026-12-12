@@ -122,6 +122,11 @@ window.__earthPointerMove = pointer_move;
 window.__earthPointerUp = pointer_up;
 window.__earthWheel = wheel;
 // 诊断：当前可见瓦片清单 `[[level,x,y],...]`。
+// 复位机位：自动化测试里每个手势前调一次，避免上一个手势的累积
+// （旋转惯性/俯仰顶格）污染下一个手势。
+window.__earthSetView = (lon, lat, heading, pitch, range) => {
+  try { return set_view(lon, lat, heading, pitch, range); } catch (e) { return false; }
+};
 window.__earthTiles = () => {
   try { return JSON.parse(visible_tiles_json()); } catch (e) { return []; }
 };
@@ -623,8 +628,18 @@ let activePointer = null;
 // 那里若没有 pointerdown 处理器，`rightDown` 就不会置位，
 // 随后的 contextmenu 只能靠区域判据，一旦坐标飘了就漏。
 stage.addEventListener('pointerdown', (e) => {
-  // 只处理主键（左）与次键（右）。中键留给浏览器（滚轮点击新标签页）。
-  if (e.button !== 0 && e.button !== 2) return;
+  // 左 / 中 / 右 都接管。
+  //
+  // # 为什么中键必须接管
+  //
+  // Cesium 的 `tiltEventTypes = [MIDDLE_DRAG, PINCH, Ctrl+LEFT, Ctrl+RIGHT]`
+  // ——中键拖动是**倾斜（改俯仰）**的默认手势。早先这里直接 return
+  // （注释写「留给浏览器」），于是中键拖动完全无反应，用户按 Cesium 的
+  // 习惯去用会发现「拖不动」。
+  //
+  // 代价：中键的默认行为（滚轮点击新标签页）不再触发。这个页面里
+  // 那本来就没什么用，而倾斜手感更重要。
+  if (e.button !== 0 && e.button !== 1 && e.button !== 2) return;
   // 右键：置「待拦截菜单」标记 + 阻止默认。
   //
   // 这个标记**不在这里消费**，而是留给随后的 `contextmenu`——因为

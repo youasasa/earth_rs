@@ -645,7 +645,9 @@ impl EarthApp {
     /// 同样走 `pending_zoom` 累积器，与滚轮共用同一套平滑逻辑：
     /// 按住右键拖时是连续运动，松手后按 Cesium 的 `inertiaZoom` 收敛。
     fn drag_zoom(&mut self, dy: f64) {
-        if !dy.is_finite() {
+        // 亚像素抖动会给出 0.2~0.5 px 的 dy，纯横向拖动时不该被当成
+        // 缩放。1 px 门槛见 `earth_runtime` 里 `DragKind::Zoom` 的说明。
+        if !dy.is_finite() || dy.abs() < 1.0 {
             return;
         }
         // 向上拖（dy < 0）→ 拉近 → 正刻度。300 px 约等于滚轮 1 格，
@@ -662,7 +664,7 @@ impl EarthApp {
     /// `tilt` 与 `rotate` 落到同一组字段上——差别在**符号**：
     /// Cesium 的 tilt 是「往下拖 → 俯仰变平」，这里用同样的符号。
     fn drag_tilt(&mut self, dx: f64, dy: f64) {
-        if !(dx.is_finite() && dy.is_finite()) {
+        if !(dx.is_finite() && dy.is_finite()) || dy.abs() < 1.0 {
             return;
         }
         let (dh, dp) = earth_platform::window::orbit_deltas(

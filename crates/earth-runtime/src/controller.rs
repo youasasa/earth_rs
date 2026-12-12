@@ -130,10 +130,17 @@ impl InputController {
                     // 只用**纵向**分量：Cesium 的 `zoom3D2` 也是沿视线
                     // 移动，横向拖动没有意义。`300 px ≈ 1 格`，与滚轮
                     // 一次的量级对齐（拖满一屏约 2 格）。
-                    // 纵向为 0（纯横向拖动）时不产生操作：
-                    // 否则会得到一个 `zoom: Some(1.0)` 的空操作，
-                    // 让「有没有交互」的判断失真（也被测试抓过）。
-                    DragKind::Zoom if dy == 0.0 => CameraDelta::default(),
+                    // 纵向位移可忽略时不产生操作。
+                    //
+                    // # 为什么不是 `dy == 0.0`
+                    //
+                    // 浏览器 `mouseMoved` 带亚像素坐标，纯横向拖动时 dy
+                    // 常是 0.2~0.5 而不是 0。用等零判断的话这点抖动会被
+                    // 当成缩放用，实测表现是「右键横着拖，画面也在缩」
+                    // （真实事件模拟测出来的，直调导出函数测不到）。
+                    //
+                    // 1.0 px 的门槛：真人拖动一定超过它，抖动不会。
+                    DragKind::Zoom if dy.abs() < 1.0 => CameraDelta::default(),
                     DragKind::Zoom => CameraDelta {
                         zoom: Some(super::math::scroll_to_zoom_factor(-dy / 300.0)),
                         ..Default::default()
@@ -143,7 +150,7 @@ impl InputController {
                     // 只改俯仰，不绕地心转——所以横向分量丢弃。
                     // 同 Zoom：纵向为 0 时不产生操作，避免空的
                     // `rotate: Some((0, 0))` 污染「有没有交互」的判断。
-                    DragKind::Tilt if dy == 0.0 => CameraDelta::default(),
+                    DragKind::Tilt if dy.abs() < 1.0 => CameraDelta::default(),
                     DragKind::Tilt => {
                         let d =
                             super::math::orbit_deltas(ctx.width, ctx.height, ctx.range, 0.0, dy);
