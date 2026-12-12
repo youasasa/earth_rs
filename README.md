@@ -4,7 +4,7 @@
 
 对标基线：**CesiumJS 1.146**（commit `b8d3a36`）。
 
-> **项目状态：端到端链路已打通，贴上真实卫星影像，实现分块 LOD 四叉树渲染、按瓦片影像图集、按瓦片的在线影像加载与脏 slot 增量上传、完整逐瓦片 `TerrainProvider`（`childTileMask` 上采样 / **水印驱动的水面着色** / 裙边 / 地形夸张）、Cesium 式 GPU ID 拾取 + 椭球射线拾取 + 地形高程拾取，以及 **3D Tiles 树遍历**（包围体 / `ADD`·`REPLACE` 细化 / `skipLevelOfDetail` / 缓存预算与 `tileset.json` 解析）。** 9 个 crate 全部落地，能离屏渲染出带真实地表纹理的地球，并能打开原生交互窗口（左键拖拽旋转地球、右键调倾角、滚轮缩放、Esc 退出）。**598 个测试通过**，clippy 零警告，fmt 干净，`wasm32-unknown-unknown` 全 workspace 编译通过。
+> **项目状态：端到端链路已打通，贴上真实卫星影像，实现分块 LOD 四叉树渲染、按瓦片影像图集、按瓦片的在线影像加载与脏 slot 增量上传、完整逐瓦片 `TerrainProvider`（`childTileMask` 上采样 / **水印驱动的水面着色** / 裙边 / 地形夸张）、Cesium 式 GPU ID 拾取 + 椭球射线拾取 + 地形高程拾取，以及 **3D Tiles 树遍历**（包围体 / `ADD`·`REPLACE` 细化 / `skipLevelOfDetail` / 缓存预算与 `tileset.json` 解析）。** 9 个 crate 全部落地，能离屏渲染出带真实地表纹理的地球，并能打开原生交互窗口（左键拖拽旋转地球、右键调倾角、滚轮缩放、Esc 退出）。**801 个测试通过**，clippy 零警告，fmt 干净，`wasm32-unknown-unknown` 全 workspace 编译通过。
 >
 > 影像有两条来源：① `tools/fetch_imagery.py` 从 Esri World Imagery `export` 一次请求取整幅等距圆柱影像；② `EARTH_ONLINE=1` 走 `tools/fetch_tiles.py` 按瓦片下载 ArcGIS `MapServer/tile` 的 Web Mercator 瓦片，经重投影写入图集。没有数据文件时自动回退到程序化离线底图，CI 与无网环境不受影响。
 >
@@ -14,7 +14,7 @@
 >
 > 3D Tiles 已支持三类内容：`b3dm` 三角面模型（含 glTF `baseColorTexture` 采样）、`i3dm` 实例化模型、`pnts` 点云（独立的 `PointList` 管线）。**Android 后端已跑通**（Vulkan Surface + 60 fps，实测可显示真实卫星影像，见下文「Android」一节）。地球本体仍是程序化经纬网格；在线瓦片既可由平台层 Python 脚本预取到磁盘（`EARTH_ONLINE=1`），也可由 Rust 原生异步下载（`EARTH_HTTP_FETCH=1`，见下文，**含 HTTPS**）。
 >
-> 尚未实现（按对标 Cesium 的差距排序）：**大气散射**（地球边缘无蓝色辉光）、**抗锯齿**（`sample_count` 恒为 1，无 MSAA/FXAA，轮廓有锯齿）、**相机飞行动画**（无 `flyTo` 缓动，只能拖拽/滚轮）、**太阳位置与昼夜**（有方向光但无时间模型）、**天空盒与星空**、**地形夸张系数**的运行时可调接口。详见「能力清单与本轮缺口」一节。
+> 尚未实现（按对标 Cesium 的差距排序）：**相机飞行动画**（无 `flyTo` 缓动，只能拖拽/滚轮）、**太阳位置与昼夜**（有方向光但无时间模型）、**天空盒与星空**、**地形夸张系数**的运行时可调接口。详见「能力清单与本轮缺口」一节。
 
 ---
 
@@ -23,7 +23,7 @@
 需要 Rust 1.90+。
 
 ```bash
-cargo test --workspace                        # 598 个测试
+cargo test --workspace                        # 801 个测试
 cargo run -p earth-viewer                     # 自检（无 GPU 也能跑）
 cargo run -p earth-viewer -- render 800 600   # 离屏渲染 → earth_render.ppm
 cargo run -p earth-viewer -- render 800 600 0 40   # 指定视线中心经纬度（度）
@@ -808,17 +808,13 @@ EARTH_TILES3D=1 cargo run -q -p earth-viewer -- render 640 480 116.4 39.9
 
 ### 未实现（按观感 / 能力影响排序）
 
-1. **大气散射** — 地球边缘无蓝色辉光与渐变，与 Cesium 观感差距最大的一处。
-   需要沿视线积分大气密度，或退而求其次做屏幕空间的边缘辉光。
-2. **抗锯齿** — `sample_count` 恒为 1，无 MSAA 也无 FXAA。地球轮廓、地形山脊、
-   3D Tiles 模型边缘都有明显锯齿。
-3. **相机飞行动画** — 无 `flyTo` / `zoomTo` 缓动，只有拖拽与滚轮到指定视角。
+1. **相机飞行动画** — 无 `flyTo` / `zoomTo` 缓动，只有拖拽与滚轮到指定视角。
    对比 Cesium 的 `Camera.flyTo` 是体验上的代差。
-4. **太阳位置与昼夜分界** — 有固定方向光，但没有基于时间/经纬度的太阳
+2. **太阳位置与昼夜分界** — 有固定方向光，但没有基于时间/经纬度的太阳
    位置模型，因此没有晨昏线与夜面城市灯光。
-5. **天空盒与星空** — 无背景环境，太空是纯清屏色。
-6. **地形夸张的运行时可调** — `exaggerate` 只在构造期设，无运行时接口。
-7. **矢量要素** — 无 billboard / label / polygon / clampToGround。
+3. **天空盒与星空** — 无背景环境，太空是纯清屏色。
+4. **地形夸张的运行时可调** — `exaggerate` 只在构造期设，无运行时接口。
+5. **矢量要素** — 无 billboard / label / polygon / clampToGround。
    `label` 的搜索结果全部来自日志与文档字符串，不是实现。
 
 ### 尚未验证
@@ -878,7 +874,26 @@ python tools/build_android.py --abi arm64-v8a    # 真机
 
 ## 测试与 CI
 
-**598 个测试**：core 11 / math 50（含 4 个拾取视锥与椭球拾取单测）/ formats 98（含 17 个图集单测、9 个全局高程图单测、9 个逐瓦片高程数据单测、6 个地形网格单测、6 个裙边网格单测、**10 个 `tileset.json` 解析单测**）/ streaming 136（含 13 个影像 URL 模板单测、**33 个 3D Tiles 遍历单测**）/ renderer 28 + 3 影像集成 + 7 离屏集成 + 8 多瓦片绘制（含 2 个 GPU ID 拾取测试）/ scene 37 / engine 99（含 13 个 TerrainProvider / 射线求交单测、3 个 provider 缓存单测、2 个拾取会话测试）+ 1 doctest / platform 28（含 5 个瓦片磁盘缓存单测）。
+**801 个测试**：core 11 / math 50（含 4 个拾取视锥与椭球拾取单测）/ formats 98（含 17 个图集单测、9 个全局高程图单测、9 个逐瓦片高程数据单测、6 个地形网格单测、6 个裙边网格单测、**10 个 `tileset.json` 解析单测**）/ streaming 136（含 13 个影像 URL 模板单测、**33 个 3D Tiles 遍历单测**）/ renderer 28 + 3 影像集成 + 7 离屏集成 + 8 多瓦片绘制（含 2 个 GPU ID 拾取测试）/ scene 37 / engine 99（含 13 个 TerrainProvider / 射线求交单测、3 个 provider 缓存单测、2 个拾取会话测试）+ 1 doctest / platform 28（含 5 个瓦片磁盘缓存单测）/ **runtime 72**（输入状态机、URL 模板、下载调度、`Runtime` 端到端回路）。
+
+### `earth-runtime`：跨平台 SDK 层
+
+`apps/` 下的三个示例（原生窗口 / Web / Android）**只负责平台相关的事**：拿窗口、
+拿 GPU、把事件翻译成 `InputEvent`。帧推进、拖拽换算、瓦片调度全部在
+`crates/earth-runtime`，它不依赖任何平台库（不依赖 winit / web-sys / jni）。
+
+| 模块 | 职责 | 原先在哪 |
+|---|---|---|
+| `runtime` | `Runtime::update(w,h) → RuntimeFrame` 一帧到底 | 三端各写一遍 |
+| `controller` | 拖拽/捏合状态机（手势重启重置、单帧上限、捏合残留） | `native.rs` 分支里 |
+| `math` | 像素 → 相机量（随视口与距离换算，非固定角速度） | `earth-platform::window`，Web 端无法复用 |
+| `streamer` | 在飞上限、去重、失败重试 | `index.html` 的 `pumpTiles` |
+| `url_template` | `{z}/{x}/{y}` / `{reverseY}` / Cesium 别名 | 复制在 `pumpTiles` 与 `pumpDem` 两处（后者漏了 `{reverseY}`） |
+| `delivered_source` | 被动接收型影像源 | `earth-platform`（零平台依赖，位置错） |
+| `ImageDecoder` | 解码器由调用方注入 | 散落在各端 |
+
+判断标准：**换一个渲染示例、换一个瓦片供应商，这段代码还要不要改？**
+要改的就不该在 SDK 里（所以默认瓦片地址、URL 查询参数、状态栏 UI 都在示例里）。
 
 真实 GPU 相关的测试用「有设备才跑」的条件跳过（`try_ctx()` 返回 `None` 时打印跳过而不是失败），所以无显卡的 CI 也能绿。集成测试覆盖真实绘制、Reverse-Z 遮挡、读回字节序、引擎端到端出图（断言非背景像素数），以及影像上传前后的画面差异、非 256 对齐宽度、纯色纹理确实参与着色、清除影像后恢复初始帧。
 

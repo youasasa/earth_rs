@@ -913,6 +913,118 @@ pub fn fail_tiles3d(uri: &str) {
     });
 }
 
+/// 取下一批应当下载的**影像瓦片**（`"zoom/x/y"` 的 JSON 数组）。
+///
+/// # 与 `pending_tiles` 的区别
+///
+/// `pending_tiles` 问的是「哪些 **Geographic** 瓦片缺影像」，页面拿到的是
+/// 内核坐标，还得自己换算成服务商的 Mercator 层级与行号——那段换算有三层
+/// 约定（层级 +1、行号南北翻转、一张 Geographic 覆盖多张 Mercator），
+/// 写错不报错、只表现为画面错位或缺块。
+///
+/// 这里直接把坐标换算交给 `earth_engine::online_tiles::imagery_requests`，
+/// 页面只需把拿到的 `z/x/y` 塞进模板。这也是把该逻辑从示例搬进引擎的理由：
+/// **示例不该有可错的业务规则**。
+///
+/// 已投递/已在飞的去重仍由 `DeliveredTileSource` 负责，页面不必维护集合。
+#[wasm_bindgen]
+pub fn pending_imagery(max: usize) -> String {
+    EARTH.with(|cell| {
+        let guard = cell.borrow();
+        let Some(app) = guard.as_ref() else {
+            return "[]".to_owned();
+        };
+        let Some(src) = &app.online else {
+            return "[]".to_owned();
+        };
+        let mut out: Vec<String> = Vec::new();
+        for t in app.engine.visible_tiles() {
+            if out.len() >= max {
+                break;
+            }
+            let Ok(list) = earth_engine::online_tiles::imagery_requests(*t, IMAGERY_MAX_ZOOM)
+            else {
+                continue;
+            };
+            for it in list {
+                if out.len() >= max {
+                    break;
+                }
+                if !src.mark_requested(*t) {
+                    continue;
+                }
+                // 把 Geographic 坐标一起带回去：投递时要知道写给哪张。
+                out.push(format!(
+                    "{}/{}/{}/{}/{}/{}",
+                    it.zoom, it.x, it.y, t.level, t.x, t.y
+                ));
+            }
+        }
+        format!("[\"{}\"]", out.join("\",\""))
+    })
+}
+
+/// 影像服务支持的最大层级。
+const IMAGERY_MAX_ZOOM: u8 = 18;
+
+/// 投递一张已下载的影像瓦片（`zoom/x/y` + 原始字节）。
+///
+/// `level` / `gx` / `gy` 是**请求时那张 Geographic 瓦片**的坐标。
+/// 为什么不在这里反查：一张 Mercator 瓦片常被两张乃至四张 Geographic
+/// 瓦片共享，反查需要重建「谁在等这张」的完整映射；而页面本来就拿着
+/// `pending_imagery` 返回的三元组，直接带回来最省事且不会错位。
+///
+/// 返回 `false` 表示坐标非法或解码失败——**必须**让页面知道，否则那张
+/// 瓦片会永远停在「已请求」而不再重试，画面上是一个补不回来的洞。
+#[wasm_bindgen]
+pub fn deliver_imagery(level: u32, gx: u32, gy: u32, bytes: &[u8]) -> bool {
+    use earth_formats::jpeg::decode_image;
+    use earth_streaming::{TileId, TilingScheme};
+
+    let Ok(geo) = TileId::new(TilingScheme::Geographic, level, gx, gy) else {
+        return false;
+    };
+    let image = match decode_image(bytes) {
+        Ok(img) => img,
+        Err(e) => {
+            log::warn!("影像瓦片 {level}/{gx}/{gy} 解码失败：{e}");
+            return false;
+        }
+    };
+    EARTH.with(|cell| {
+        let guard = cell.borrow();
+        let Some(app) = guard.as_ref() else {
+            return false;
+        };
+        let Some(src) = &app.online else {
+            return false;
+        };
+        src.deliver(geo, image);
+        true
+    })
+}
+
+/// 回报一次影像瓦片下载失败。
+///
+/// 不回报的话那张瓦片会永远停在「已请求」，既不重试也不再被请求——
+/// 画面缺一块，且没有任何错误信息。这是本项目反复踩到的同一类坑，
+/// 所以下载失败必须显式回调这里。
+#[wasm_bindgen]
+pub fn fail_imagery(level: u32, gx: u32, gy: u32) {
+    use earth_streaming::{TileId, TilingScheme};
+    let Ok(geo) = TileId::new(TilingScheme::Geographic, level, gx, gy) else {
+        return;
+    };
+    EARTH.with(|cell| {
+        let guard = cell.borrow();
+        if let Some(app) = guard.as_ref()
+            && let Some(src) = &app.online
+        {
+            src.fail(geo);
+        }
+    });
+}
+
 /// 3D Tiles 基准 URL（页面据此把相对 uri 拼成绝对地址）。
 #[wasm_bindgen]
 pub fn tileset_base_url() -> String {

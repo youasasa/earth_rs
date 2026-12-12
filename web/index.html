@@ -105,7 +105,7 @@ window.addEventListener('unhandledrejection', (e) => {
 import init, {
   start_full, render_frame, selftest, shutdown,
   pointer_down, pointer_move, pointer_up, wheel, resize,
-  pending_tiles, deliver_tile, fail_tile, online_stats,
+  pending_imagery, deliver_imagery, fail_imagery, online_stats,
   pending_dem, deliver_dem, fail_dem, dem_url_template, dem_stats,
   load_tileset, pending_tiles3d, deliver_tiles3d, fail_tiles3d,
   tileset_base_url, tiles3d_stats, camera_state,
@@ -222,28 +222,37 @@ function pumpTiles() {
   if (!tileTemplate || inFlight >= MAX_IN_FLIGHT) return;
   let list;
   try {
-    list = JSON.parse(pending_tiles(MAX_IN_FLIGHT - inFlight));
+    list = JSON.parse(pending_imagery(MAX_IN_FLIGHT - inFlight));
   } catch (e) {
+    // 启动期的瞬时报错不该刷满控制台，但必须留下痕迹——
+    // 静默 catch 会让「一张瓦片都不下」变成一个无法定位的现象。
+    console.warn('pending_imagery 调用失败：' + e);
     return;
   }
-  for (const key of list) {
-    const [z, x, y] = key.split('/').map(Number);
-    // 模板支持 {z}/{x}/{y}，也支持 Cesium 风格的 {level}/{column}/{row}。
+  for (const item of list) {
+    // 每项是 `zoom/x/y/level/gx/gy`：
+    //   前三个是服务商的 Mercator 坐标（拼 URL 用）；
+    //   后三个是它要写回的 Geographic 瓦片（投递用）。
+    // 一段 URL 对应哪张内核瓦片由 Rust 侧算好，页面不做任何档位换算
+    // ——这段换算有三层约定（层级 +1、行号南北翻转、覆盖多张），
+    // 写错不报错、只表现为错位或缺块，所以放在 SDK 里只写一次。
+    const [z, x, y, level, gx, gy] = item.split('/').map(Number);
     const url = tileTemplate
       .replace('{z}', z).replace('{level}', z)
       .replace('{x}', x).replace('{column}', x)
       .replace('{y}', y).replace('{row}', y)
-      // TMS 的行号从南往北，XYZ 从北往南；给了 {reverseY} 时换算。
       .replace('{reverseY}', String(2 ** z - 1 - y));
     inFlight++;
     fetch(url, { cache: 'force-cache' })
       .then((r) => (r.ok ? r.arrayBuffer() : Promise.reject(new Error('HTTP ' + r.status))))
       .then((buf) => {
-        deliver_tile(z, x, y, new Uint8Array(buf));
+        // 解码失败返回 false：Rust 侧已经回报失败，这里不用再调 fail。
+        deliver_imagery(level, gx, gy, new Uint8Array(buf));
       })
       .catch(() => {
-        // 失败要显式回报，否则这张瓦片会永远停在"请求中"、再也不重试。
-        fail_tile(z, x, y);
+        // 失败必须显式回报，否则这张瓦片会永远停在「请求中」、
+        // 既不重试也不再被请求——画面缺一块且无任何错误信息。
+        fail_imagery(level, gx, gy);
       })
       .finally(() => {
         inFlight--;
@@ -288,7 +297,9 @@ function diagnose() {
   if (location.protocol === 'file:') {
     return '当前是 file:// 协议打开，浏览器会阻止加载 wasm 模块。\n\n' +
            '请在项目根目录执行：\n' +
-           '    python -m http.server -d web 8080\n' +
+           '    python tools/serve_web.py 8080\n' +
+           '（不要用 python -m http.server：.js 会被发成 text/plain，\n' +
+           '  浏览器严格 MIME 检查会拒绝加载 ES module）\n' +
            '然后访问  http://localhost:8080';
   }
   // 2) 完全没有 WebGPU（老版本 Chrome / Firefox / Safari）。
