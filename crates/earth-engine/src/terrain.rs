@@ -87,6 +87,21 @@ pub trait TerrainProvider: std::fmt::Debug + Send + Sync {
     /// 高程夸张系数，对标 Cesium `Globe.terrainExaggeration`（默认 1.0）。
     fn height_exaggeration(&self) -> f64;
 
+    /// 运行时设置高程夸张系数。
+    ///
+    /// 默认返回 `false`（不支持）——只有真正实现了可变夸张的 provider
+    /// 才覆盖它。这样 `Engine::set_terrain_exaggeration` 能明确告诉
+    /// 调用方「这次调用有没有生效」，而不是静默无效。
+    ///
+    /// # 实现方必须遵守
+    ///
+    /// 改完之后**不要**自己重建网格：网格归 `Engine` 管，由它调
+    /// `invalidate_terrain_meshes()`。provider 只负责提供参数。
+    fn set_height_exaggeration(&self, factor: f64) -> bool {
+        let _ = factor;
+        false
+    }
+
     /// 某层允许的最大几何误差，对标 Cesium
     /// `TerrainProvider.getLevelMaximumGeometricError(level)`。
     fn level_maximum_geometric_error(&self, level: u32) -> f64;

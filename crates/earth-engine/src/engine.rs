@@ -653,6 +653,41 @@ impl Engine {
         self.tile_source.as_deref().map(|s| s.name())
     }
 
+    /// 运行时调整地形夸张系数（对标 Cesium `Globe.terrainExaggeration`）。
+    ///
+    /// # 会自动重建网格
+    ///
+    /// 夸张系数只改顶点高度，已有网格不会自己更新。这里改完立刻调
+    /// `invalidate_terrain_meshes()`——调用方少做这一步的话症状是
+    /// 「调了没反应」，与「地形数据到了但几何是旧的」完全同形。
+    ///
+    /// 返回 `false` 表示当前 provider 不支持运行时调整（例如整个地形
+    /// 还没启用，或用的是不可变的 `ProceduralTerrainProvider`）。
+    pub fn set_terrain_exaggeration(&mut self, factor: f64) -> bool {
+        if !factor.is_finite() || factor <= 0.0 {
+            return false;
+        }
+        let Some(provider) = &self.config.terrain_provider else {
+            return false;
+        };
+        // 只有 `DemTerrainProvider` 提供了运行时接口。用 trait 对象向下
+        // 转型（`Any`）在无 `unsafe` 的约束下代价不小，这里改成让
+        // provider 自己声明「能不能调」更直接：见 `TerrainProvider::set_height_exaggeration`。
+        if !provider.set_height_exaggeration(factor) {
+            return false;
+        }
+        self.invalidate_terrain_meshes();
+        true
+    }
+
+    /// 当前地形夸张系数（没有 provider 时返回 `None`）。
+    pub fn terrain_exaggeration(&self) -> Option<f64> {
+        self.config
+            .terrain_provider
+            .as_ref()
+            .map(|p| p.height_exaggeration())
+    }
+
     /// 清除已交付记录，下一帧重新装配所有可见瓦片。
     ///
     /// viewer 在批量预取完成后调用：新瓦片到达或高清替换时，

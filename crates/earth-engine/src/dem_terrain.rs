@@ -60,7 +60,17 @@ pub struct DemTerrainProvider {
     /// 量化结构（与 raster 一致，单独存一份避免锁内访问）。
     structure: HeightmapStructure,
     skirt_height: f64,
-    height_exaggeration: f64,
+    /// 高程夸张系数。
+    ///
+    /// 用 `AtomicU64`（存 `to_bits`）而不是普通 `f64`：provider 挂在
+    /// `Arc<dyn TerrainProvider>` 后面，`Engine` 拿到的只是共享引用，
+    /// 无法 `&mut`。而「运行时调夸张」是 Cesium `Globe.terrainExaggeration`
+    /// 的标准用法，必须支持。
+    ///
+    /// 精度说明：`f64::to_bits` / `from_bits` 是**逐位无损**的往返，
+    /// 不存在「用整数原子存浮点会丢精度」的问题（那是把浮点当定点存时
+    /// 才会发生的事）。
+    height_exaggeration: std::sync::atomic::AtomicU64,
     /// 每层是否有独立数据的判定（远端不可知，默认全开）。
     available_levels: u32,
     /// 统计：已解码瓦片数。
@@ -97,10 +107,29 @@ impl DemTerrainProvider {
             ready: Mutex::new(HashMap::new()),
             structure,
             skirt_height,
-            height_exaggeration,
+            height_exaggeration: std::sync::atomic::AtomicU64::new(height_exaggeration.to_bits()),
             available_levels,
             decoded: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    /// 运行时调整高程夸张系数（对标 Cesium `Globe.terrainExaggeration`）。
+    ///
+    /// # 调用之后必须重建网格
+    ///
+    /// 夸张系数只影响**顶点位置**，已生成的网格不会自己变。调用方应当
+    /// 在改完之后调 `Engine::invalidate_terrain_meshes()`，否则画面
+    /// 一动不动——这个坑的形状与「地形数据到了但几何是旧的」完全一样。
+    ///
+    /// 非法值（非有限、≤0）被忽略并返回 `false`，而不是写入后再报错：
+    /// 夸大系数来自 UI 滑块，抖出一个 NaN 不该让整个地形失效。
+    pub fn set_height_exaggeration_value(&self, factor: f64) -> bool {
+        if !factor.is_finite() || factor <= 0.0 {
+            return false;
+        }
+        self.height_exaggeration
+            .store(factor.to_bits(), std::sync::atomic::Ordering::Relaxed);
+        true
     }
 
     /// 已缓存瓦片数。
@@ -288,11 +317,18 @@ impl TerrainProvider for DemTerrainProvider {
         //
         // 乘上夸张系数后，裙边与地形起伏始终成固定比例，两种夸张倍数下
         // 都刚好够用，也不会在 `exaggeration=1` 时多画无用几何。
-        self.skirt_height * self.height_exaggeration.max(1.0)
+        self.skirt_height * self.height_exaggeration().max(1.0)
     }
 
     fn height_exaggeration(&self) -> f64 {
-        self.height_exaggeration
+        f64::from_bits(
+            self.height_exaggeration
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
+    fn set_height_exaggeration(&self, factor: f64) -> bool {
+        self.set_height_exaggeration_value(factor)
     }
 
     fn level_maximum_geometric_error(&self, level: u32) -> f64 {
@@ -326,7 +362,7 @@ impl TerrainProvider for DemTerrainProvider {
             h ^= v;
             h = h.wrapping_mul(0x0100_0000_01b3);
         }
-        for f in [self.skirt_height, self.height_exaggeration] {
+        for f in [self.skirt_height, self.height_exaggeration()] {
             h ^= f.to_bits();
             h = h.wrapping_mul(0x0100_0000_01b3);
         }
@@ -379,6 +415,64 @@ pub fn sort_requests(reqs: &mut [DemRequest]) {
 /// `childTileMask`」时有现成的映射。
 pub fn mask_bit_for_child(parent: TileId, child_x: u32, child_y: u32) -> u8 {
     child_tile_bit(parent.x, parent.y, child_x, child_y)
+}
+
+#[cfg(test)]
+mod exaggeration_tests {
+    use super::*;
+    use earth_formats::terrain::HeightmapStructure;
+
+    fn provider() -> DemTerrainProvider {
+        let s = HeightmapStructure::new(0.1, -1000.0).unwrap();
+        let r = TerrainRgbProvider::new("http://h/{z}/{x}/{y}.png", 12, 4, s).unwrap();
+        DemTerrainProvider::new(r, 6, 1000.0, 1.0)
+    }
+
+    /// 运行时改夸张系数必须真的生效（往返无损）。
+    ///
+    /// # 这条测的是 `AtomicU64` 存 `f64::to_bits`
+    ///
+    /// 用整数原子存浮点是常见做法，但把 `f64` 当定点存会丢精度；
+    /// `to_bits`/`from_bits` 才是逐位无损的。这条断言用**不可被
+    /// 定点表示整除**的值（8.25、0.1）来区分两种实现。
+    #[test]
+    fn 运行时改夸张系数生效() {
+        let p = provider();
+        assert_eq!(p.height_exaggeration(), 1.0);
+        assert!(p.set_height_exaggeration(8.25));
+        assert_eq!(p.height_exaggeration(), 8.25);
+        assert!(p.set_height_exaggeration(0.1));
+        assert_eq!(p.height_exaggeration(), 0.1);
+    }
+
+    /// 非法值被拒绝，且**不改变**当前值。
+    ///
+    /// 夸大系数来自 UI 滑块，抖出一个 NaN 不该让整个地形失效。
+    #[test]
+    fn 非法夸张系数被拒绝() {
+        let p = provider();
+        p.set_height_exaggeration(3.0);
+        for bad in [f64::NAN, f64::INFINITY, 0.0, -2.0] {
+            assert!(!p.set_height_exaggeration(bad), "{bad} 应被拒绝");
+            assert_eq!(p.height_exaggeration(), 3.0, "{bad} 不该改变已有值");
+        }
+    }
+
+    /// 裙边高度随夸张系数放大（否则夸张后会露出黑色缝隙）。
+    ///
+    /// 这是一条真实踩过的坑：`exaggerate=8` 时地形起伏放大 8 倍，
+    /// 而裙边仍是 1000 m，相邻瓦片之间会出现竖直黑线。
+    #[test]
+    fn 裙边随夸张放大() {
+        let p = provider();
+        let base = p.skirt_height();
+        assert_eq!(base, 1000.0);
+        p.set_height_exaggeration(8.0);
+        assert_eq!(p.skirt_height(), 8000.0, "夸张 8 倍时裙边也该是 8 倍");
+        // 小于 1 的夸张不缩小裙边（`max(1.0)`）。
+        p.set_height_exaggeration(0.5);
+        assert_eq!(p.skirt_height(), 1000.0);
+    }
 }
 
 #[cfg(test)]
