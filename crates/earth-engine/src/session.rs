@@ -43,6 +43,13 @@ pub struct RenderSession {
     /// 不用 `tile_generation`：两者互不相干，地球瓦片不动而模型到达（或
     /// 反之）是很常见的情形，共用一个版本号会让其中一边永远不刷新。
     model_generation: u64,
+    /// billboard 贴图（`None` = 纯色方片）。
+    ///
+    /// 放在会话而不是渲染器：渲染器每次 `upload_billboards` 都重建纹理，
+    /// 而会话是「谁持有一份应用级资源」的合适位置。
+    billboard_image: Option<earth_formats::imagery::RgbaImage>,
+    /// 上次上传的要素集指纹（见 `billboards_generation`）。
+    billboard_generation: u64,
 }
 
 impl RenderSession {
@@ -65,6 +72,8 @@ impl RenderSession {
             tile_generation: u64::MAX,
             imagery_generation: u64::MAX,
             model_generation: u64::MAX,
+            billboard_image: None,
+            billboard_generation: u64::MAX,
         })
     }
 
@@ -97,6 +106,8 @@ impl RenderSession {
             tile_generation: u64::MAX,
             imagery_generation: u64::MAX,
             model_generation: u64::MAX,
+            billboard_image: None,
+            billboard_generation: u64::MAX,
         })
     }
 
@@ -244,6 +255,67 @@ impl RenderSession {
         Ok(())
     }
 
+    /// 上传本帧的矢量要素（billboard）。
+    ///
+    /// 与 3D Tiles 分开是因为它走独立的一遍 pass（透明混合 + 不写深度），
+    /// 且顶点格式不同（36 字节 vs 32 字节）。
+    ///
+    /// `right` / `up` 由调用方从相机旋转里取：它们必须在**眼空间**里，
+    /// 否则告示牌会随相机转动而扭曲。
+    fn upload_billboards(&mut self, frame: &FrameState) -> Result<(), EngineError> {
+        // # 只在内容变化时重传
+        //
+        // 每帧重建的代价表面看很小（几十个 quad），但它是**对整个
+        // `GlobeRenderer` 的一次设备操作**——而 `sync_tiles` 的早退路径
+        // （模型集没变）本来整帧不碰 GPU 缓冲。曾经每帧无条件传空列表，
+        // 结果把「静态帧零上传」这条优化彻底抵消，连点云的差分测试都
+        // 因为共享的 GPU 状态被扰动而变红。
+        //
+        // 指纹用「数量 + 第一个实例的字节」：要素通常整体刷新（增删一个
+        // 或跟随某个实体），这两项一变就重传；几乎不变的静态场景零开销。
+        let fp = billboards_generation(&frame.billboards);
+        if self.billboard_generation == fp {
+            return Ok(());
+        }
+        self.billboard_generation = fp;
+        if frame.billboards.is_empty() {
+            // 传空 = 关闭。上一帧若有要素，渲染器里仍留着它的 vertex
+            // buffer，不显式清掉就会在原地继续画（「幽灵」要素）。
+            self.renderer.upload_billboards(
+                &self.ctx,
+                &[],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                None,
+            )?;
+            return Ok(());
+        }
+        let draws: Vec<earth_renderer::BillboardDraw> = frame
+            .billboards
+            .iter()
+            .map(|b| earth_renderer::BillboardDraw {
+                center_eye: b.center_eye,
+                half_size: b.half_size,
+                color: b.color,
+            })
+            .collect();
+        // 眼空间的右/上就是单位基：`center_eye` 与 `half_size` 都在眼空间里，
+        // 所以「屏幕对齐」等价于「沿 x/y 轴展开」。
+        self.renderer.upload_billboards(
+            &self.ctx,
+            &draws,
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            self.billboard_image.as_ref(),
+        )?;
+        Ok(())
+    }
+
+    /// 设置 billboard 贴图（`None` = 纯色方片）。
+    pub fn set_billboard_image(&mut self, image: Option<earth_formats::imagery::RgbaImage>) {
+        self.billboard_image = image;
+    }
+
     /// 上传本帧的 3D Tiles 模型。
     ///
     /// 关键点：每个模型的相机相对变换用它**自己的**原点（tile transform 的
@@ -351,6 +423,7 @@ impl RenderSession {
         atmosphere: f32,
     ) -> Result<(), EngineError> {
         self.sync_tiles(engine, frame)?;
+        self.upload_billboards(frame)?;
         self.renderer
             .set_camera_with_atmosphere(&self.ctx, frame.projection, atmosphere);
         self.renderer
@@ -579,6 +652,31 @@ impl RenderSession {
 /// （植被绿、建筑灰），加权平均会把饱和色的点压得比灰色点还暗，看起来
 /// 像亮度分布错了。取最大分量能保持「有色点更亮」的直觉。
 ///
+/// 要素集的指纹。
+///
+/// 数量 + 首尾实例的坐标与尺寸，逐个哈希累加。用 `u64::MAX` 作「从未上传」
+/// 的哨兵：空集与它必然不等，保证第一帧（哪怕没有要素）也会走一次上传，
+/// 把渲染器初始化到确定状态。
+fn billboards_generation(items: &[crate::billboard::BillboardInstance]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64; // FNV-1a 偏移基
+    let mut feed = |v: u64| {
+        h ^= v;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    feed(items.len() as u64);
+    for b in items.iter().take(2).chain(items.iter().rev().take(1)) {
+        for v in b.center_eye {
+            feed(u64::from(v.to_bits()));
+        }
+        for v in b.half_size {
+            feed(u64::from(v.to_bits()));
+        }
+    }
+    // 与哨兵错开：空集的哈希恰好等于 u64::MAX 的概率可以忽略，
+    // 但保险起见显式避开。
+    if h == u64::MAX { h - 1 } else { h }
+}
+
 /// 没带颜色时按白色（1.0）处理——与 pnts 规范里「无 COLOR 属性」的语义
 /// 一致，也避免点云整片发黑。
 fn points_vertex_bytes(pc: &earth_formats::pnts::Pnts) -> Vec<u8> {
@@ -2047,5 +2145,91 @@ mod tests {
         let mut frame = engine.update(320, 240).unwrap();
         frame.visible_models = models.to_vec();
         visible_models_generation(&frame)
+    }
+
+    /// **billboard 真的画出像素**（差分判据 + 变异验证）。
+    ///
+    /// # 判据为什么是差分
+    ///
+    /// 「非背景像素 > N」这类判据在本项目已经抓到两次假的通过：地球本体
+    /// 就贡献几万个像素，把 billboard 的整遍 pass 删掉照样通过。所以先
+    /// 渲染一张不带要素的对照帧，逐像素比。
+    ///
+    /// # 变异验证
+    ///
+    /// 把 `render` 里 billboard pass 的 `pass.draw_indexed(...)` 注释掉，
+    /// 这条会立刻失败。已验证。
+    #[test]
+    fn billboard真的画出像素() {
+        let _gpu = gpu_lock();
+        let Some(mut session) = try_session() else {
+            println!("跳过：无可用 GPU");
+            return;
+        };
+        let mut engine = Engine::new(EngineConfig::desktop()).unwrap();
+        // 北京正下方放一个大的青色方块（纯色占位纹理）。
+        engine.billboards_mut().add(
+            crate::billboard::Billboard::new(116.39, 39.91, 0.0)
+                .with_size_px(120.0)
+                .with_color([0.0, 1.0, 1.0, 1.0]),
+        );
+        session.upload(&engine).unwrap();
+        let frame = engine.update(320, 240).unwrap();
+        assert_eq!(frame.billboards.len(), 1, "要素应可见");
+
+        // 对照：不带要素的同一视角。
+        let mut plain = Engine::new(EngineConfig::desktop()).unwrap();
+        let plain_frame = plain.update(320, 240).unwrap();
+        let mut plain_session = try_session().expect("同一环境下二次创建应也成功");
+        plain_session.upload(&plain).unwrap();
+
+        let with = session.render_offscreen(&engine, &frame).unwrap();
+        let base = plain_session
+            .render_offscreen(&plain, &plain_frame)
+            .unwrap();
+        let diff = with
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(base.as_chunks::<4>().0)
+            .filter(|(a, b)| {
+                (0..3)
+                    .map(|k| (a[k] as i32 - b[k] as i32).abs())
+                    .sum::<i32>()
+                    > 12
+            })
+            .count();
+        assert!(
+            diff > 500,
+            "billboard 应带来与对照帧的明显差异，实际只差 {diff} 像素 / {}",
+            with.len() / 4
+        );
+    }
+
+    /// 要素在**地球背面**时不画（否则会看到一团「幽灵」）。
+    ///
+    /// 若剔除写错（例如拿地心方向当法向），这个要素会在相机正下方
+    /// 直面前景处出现一大块异常色块——差分立刻爆掉。
+    #[test]
+    fn 背面要素不绘制() {
+        let _gpu = gpu_lock();
+        let Some(mut session) = try_session() else {
+            println!("跳过：无可用 GPU");
+            return;
+        };
+        let mut engine = Engine::new(EngineConfig::desktop()).unwrap();
+        // 北京对面（南太平洋附近），相机看不到。
+        engine.billboards_mut().add(
+            crate::billboard::Billboard::new(-63.6, -39.9, 0.0)
+                .with_size_px(400.0)
+                .with_color([1.0, 0.0, 0.0, 1.0]),
+        );
+        session.upload(&engine).unwrap();
+        let frame = engine.update(320, 240).unwrap();
+        assert!(
+            frame.billboards.is_empty(),
+            "背面要素应被剔除，实际留下 {} 个",
+            frame.billboards.len()
+        );
     }
 }

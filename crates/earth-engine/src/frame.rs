@@ -98,6 +98,11 @@ pub struct FrameState {
     /// 没有法线/UV/材质，与三角形模型没有可共享的顶点格式。混在一个
     /// 列表里只会让渲染层到处判断「这个是点还是面」。
     pub visible_point_clouds: Vec<(u32, std::sync::Arc<earth_formats::pnts::Pnts>)>,
+    /// 本帧要画的矢量要素（已换算到眼空间、已剔除）。
+    ///
+    /// 与 3D Tiles / 瓦片都独立：它是一条自己的管线（屏幕对齐 quad + 透明
+    /// 混合 + 不写深度）。为空时渲染层完全跳过那一遍 pass。
+    pub billboards: Vec<crate::billboard::BillboardInstance>,
     /// 本帧 3D Tiles 统计。
     pub tiles3d: crate::engine::Tiles3dStats,
     /// 统计。
@@ -260,6 +265,7 @@ mod tests {
             dirty_atlas_regions: vec![],
             visible_models: vec![],
             visible_point_clouds: vec![],
+            billboards: vec![],
             tiles3d: crate::engine::Tiles3dStats::default(),
             stats: FrameStats::default(),
         };
@@ -333,6 +339,7 @@ mod tests {
             dirty_atlas_regions: vec![],
             visible_models: vec![],
             visible_point_clouds: vec![],
+            billboards: vec![],
             tiles3d: crate::engine::Tiles3dStats::default(),
             stats: s,
         };

@@ -377,6 +377,39 @@ fn vs_point(in: PointIn) -> PointOut {
     return out;
 }
 
+// ---------------------------------------------------------------------------
+// 矢量要素：billboard（屏幕对齐贴图告示牌）
+// ---------------------------------------------------------------------------
+
+struct BillboardIn {
+    @location(0) position: vec3<f32>,
+    @location(1) uv: vec2<f32>,
+    @location(2) color: vec4<f32>,
+};
+
+struct BillboardOut {
+    @builtin(position) clip_position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) color: vec4<f32>,
+};
+
+@vertex
+fn vs_billboard(in: BillboardIn) -> BillboardOut {
+    var out: BillboardOut;
+    out.clip_position = camera.projection * vec4<f32>(in.position, 1.0);
+    out.uv = in.uv;
+    out.color = in.color;
+    return out;
+}
+
+@fragment
+fn fs_billboard(in: BillboardOut) -> @location(0) vec4<f32> {
+    let texel = textureSample(earth_texture, earth_sampler, in.uv);
+    let rgb = texel.rgb * clamp(in.color.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    let a = texel.a * in.color.a;
+    return vec4<f32>(encode_for_target(rgb), a);
+}
+
 @fragment
 fn fs_point(in: PointOut) -> @location(0) vec4<f32> {
     // 点云不叠方向光：pnts 的颜色通常是扫描仪/摄影测量给出的辐射亮度，

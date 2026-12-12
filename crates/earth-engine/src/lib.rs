@@ -68,6 +68,7 @@
 //! 所有公开接口都是安全的：错误通过 [`EngineError`] 显式返回，
 //! 相机退化（正上方视角）用 up 回退处理，避免 NaN 矩阵静默污染画面。
 
+pub mod billboard;
 pub mod config;
 pub mod dem_terrain;
 pub mod engine;
@@ -79,6 +80,7 @@ pub mod terrain;
 pub mod tiles;
 pub mod tiles3d_content;
 
+pub use billboard::{Billboard, BillboardCollection, BillboardInstance};
 pub use config::{EngineConfig, TileLodConfig};
 pub use engine::Engine;
 pub use frame::{FrameState, FrameStats, PickResult};

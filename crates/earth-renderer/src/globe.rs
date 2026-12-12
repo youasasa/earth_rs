@@ -294,6 +294,53 @@ pub struct ModelDraw<'a> {
     pub base_color_texture: Option<earth_formats::glb::GlbTexture>,
 }
 
+/// billboard 顶点（36 字节）。
+///
+/// 布局必须与 `billboard_pipeline` 的 `VertexBufferLayout` 逐项一致：
+/// 步长写错时 GPU 会按错的跨距读顶点，画出来是「图标沿斜线散开」，
+/// 而且**不报任何错**。用 `bytemuck::Pod` + 编译期断言把两者绑在一起。
+#[repr(C)]
+#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct BillboardVertex {
+    position: [f32; 3],
+    uv: [f32; 2],
+    color: [f32; 4],
+}
+
+/// billboard 顶点步长。
+const BILLBOARD_STRIDE: wgpu::BufferAddress = core::mem::size_of::<BillboardVertex>() as u64;
+
+/// 一个 billboard 要素（CPU 侧描述）。
+///
+/// # 为什么是「眼空间中心 + 米制半径」
+///
+/// 两步分开传，是为了让调用方能用自己已有的链路算位置（
+/// `RelativeTransform`），而把「怎么在屏幕上摆成正方形」留给渲染层。
+/// 若调用方直接传四个角点，它就得知道相机右/上向量——那是渲染层的知识。
+#[derive(Debug, Clone, Copy)]
+pub struct BillboardDraw {
+    /// 中心点的**眼空间**坐标（`R·(O−C)`，已含相机相对变换）。
+    ///
+    /// 用 f32 而不是 f64：这个量是「相对相机」的，量级在米级，
+    /// f32 精度完全够（这正是 RTC 的意义，见 `RelativeTransform`）。
+    pub center_eye: [f32; 3],
+    /// 半宽 / 半高，**米**。
+    ///
+    /// 调用方若想要「屏幕上恒定像素大小」，应在此处按相机距离换算成米
+    /// （`range × tan(fov/2) × pixels / viewport`）。渲染层不做这件事：
+    /// 同样的 billboard 在缩小时该变大还是不变，取决于业务语义。
+    pub half_size: [f32; 2],
+    /// 颜色与透明度（线性空间）。
+    pub color: [f32; 4],
+}
+
+/// billboard 在 GPU 上的缓冲。
+struct GpuBillboards {
+    vertex_buffer: wgpu::Buffer,
+    index_buffer: wgpu::Buffer,
+    index_count: u32,
+}
+
 /// FXAA 后处理所需的一组资源。
 ///
 /// 主场景渲染到 `texture`，随后一条全屏 pass 采样它并写到真正的目标。
@@ -595,6 +642,22 @@ pub struct GlobeRenderer {
     /// group 2 在这条管线里不是地球影像，而是**当前模型的贴图**——所以
     /// 绘制前必须把 group 2 换成贴图绑定组，画完再换回影像。
     model_textured_pipeline: wgpu::RenderPipeline,
+    /// 矢量要素（billboard）管线。
+    ///
+    /// 顶点是「中心 + 屏幕空间偏移 + UV + 颜色」（40 字节），按屏幕对齐
+    /// quad 摆位。透明混合开启，且**不写深度**——告示牌之间不该互相遮挡
+    /// （重叠的 POI 图标应当叠加显示，而不是被先画的那个裁掉一半）。
+    billboard_pipeline: wgpu::RenderPipeline,
+    /// billboard 的贴图。所有 billboard 共用一张（项目里没有多图集需求）。
+    billboard_texture: Option<ModelTexture>,
+    /// 本帧要画的 billboard 批次（`upload_billboards` 写入）。
+    billboards: Option<GpuBillboards>,
+    /// billboard 的 1×1 白色占位纹理。
+    ///
+    /// 没有贴图时也要绑一个 group 2，否则管线里 `textureSample` 会读到
+    /// 上一批（地球影像 / 模型贴图）的内容——表现为「图标上印着地球的
+    /// 一角」。占位纹理还兼作「纯色告示牌」的贴图。
+    billboard_placeholder: Option<ModelTexture>,
     /// 每个带贴图基元一份的纹理与绑定组，按 `draw` 顺序下标。
     ///
     /// 每帧 `upload_all` 整体重建：贴图来自 `ModelDraw`（每帧构造），
@@ -1055,6 +1118,88 @@ impl GlobeRenderer {
             cache: None,
         });
 
+        // 矢量要素（billboard）管线。
+        //
+        // 深度：**测试但不写**。测试是为了被地形/建筑正确遮挡；不写是
+        // 为了让互相重叠的告示牌都画出来——写深度的话，先画的图标会把
+        // 后画的整块裁掉，重叠处出现「缺角」。
+        let billboard_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("billboard pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_billboard"),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    // position(12) + uv(8) + color(16) = 36 字节。
+                    // 用 `Vertex` 结构体的 `STRIDE` 常量而不是写字面量：
+                    // 布局与结构体不一致时 GPU 会按错误步长跨越顶点，
+                    // 画出来是「图标沿一条斜线散开」，且不报任何错。
+                    array_stride: BILLBOARD_STRIDE,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &[
+                        wgpu::VertexAttribute {
+                            offset: 0,
+                            shader_location: 0,
+                            format: wgpu::VertexFormat::Float32x3,
+                        },
+                        wgpu::VertexAttribute {
+                            offset: 12,
+                            shader_location: 1,
+                            format: wgpu::VertexFormat::Float32x2,
+                        },
+                        wgpu::VertexAttribute {
+                            offset: 20,
+                            shader_location: 2,
+                            format: wgpu::VertexFormat::Float32x4,
+                        },
+                    ],
+                })],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_billboard"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: color_format,
+                    // 预乘 alpha：片元输出 `rgb*a, a`，混合用 ONE + 1-SRC_ALPHA。
+                    // 用非预乘（SRC_ALPHA + 1-SRC_ALPHA）在边缘会出现一圈
+                    // 偏亮的过渡，因为贴图的透明像素 RGB 也在参与插值。
+                    blend: Some(wgpu::BlendState {
+                        color: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::One,
+                            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                        alpha: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::One,
+                            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                    }),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                front_face: wgpu::FrontFace::Ccw,
+                // 两面都画：quad 的方向取决于相机相对偏移向量的朝向，
+                // 剔除掉一半会在相机转到某侧时图标消失。
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::Greater),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
         // 带贴图的模型管线：与 `model_pipeline` 只差片元入口。
         //
         // 为什么必须要一条独立的管线而不是在 `fs_model` 里 `select`：
@@ -1207,6 +1352,10 @@ impl GlobeRenderer {
             water_pipeline,
             model_pipeline,
             point_pipeline,
+            billboard_pipeline,
+            billboard_texture: None,
+            billboards: None,
+            billboard_placeholder: None,
             model_textured_pipeline,
             model_textures: Vec::new(),
             camera_uniform,
@@ -1585,6 +1734,106 @@ impl GlobeRenderer {
         self.tiles = tiles;
         self.total_indices = total_indices;
         Ok(())
+    }
+
+    /// 上传一批 billboard 与它的贴图。
+    ///
+    /// # 为什么要一个显式的 `camera_basis`
+    ///
+    /// 屏幕对齐需要相机右/上向量，而它们不在 camera uniform 里（那个
+    /// 结构只有 P 与 encode_srgb）。在这里**调用方传入**而不是去改
+    /// uniform：改 uniform 结构要同步改 bgl 的 visibility，本项目在这
+    /// 上面栽过三次（漏改就是整幅全黑且零报错）。多传两个 `[f32;3]`
+    /// 的代价可以忽略。
+    ///
+    /// 传空列表等同于关闭 billboard 绘制。
+    pub fn upload_billboards(
+        &mut self,
+        ctx: &RenderContext,
+        items: &[BillboardDraw],
+        right: [f32; 3],
+        up: [f32; 3],
+        texture: Option<&RgbaImage>,
+    ) -> Result<(), RenderError> {
+        if items.is_empty() {
+            self.billboards = None;
+            return Ok(());
+        }
+        let r = glam::Vec3::from_array(right).normalize_or_zero();
+        let u = glam::Vec3::from_array(up).normalize_or_zero();
+        let mut verts = Vec::with_capacity(items.len() * 4);
+        let mut indices = Vec::with_capacity(items.len() * 6);
+        for b in items {
+            let c = glam::Vec3::from_array(b.center_eye);
+            let hw = r * b.half_size[0];
+            let hh = u * b.half_size[1];
+            let base = verts.len() as u32;
+            // 四个角：左下、右下、右上、左上（UV 与之对应）。
+            for (sx, sy, uv) in [
+                (-1.0f32, -1.0f32, [0.0f32, 1.0]),
+                (1.0, -1.0, [1.0, 1.0]),
+                (1.0, 1.0, [1.0, 0.0]),
+                (-1.0, 1.0, [0.0, 0.0]),
+            ] {
+                let p = c + hw * sx + hh * sy;
+                verts.push(BillboardVertex {
+                    position: p.to_array(),
+                    uv,
+                    color: b.color,
+                });
+            }
+            indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        }
+
+        let device = ctx.device();
+        let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("billboard vertices"),
+            contents: bytemuck::cast_slice(&verts),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("billboard indices"),
+            contents: bytemuck::cast_slice(&indices),
+            usage: wgpu::BufferUsages::INDEX,
+        });
+        self.billboards = Some(GpuBillboards {
+            vertex_buffer,
+            index_buffer,
+            index_count: indices.len() as u32,
+        });
+
+        // 贴图：调用方没给就用 1×1 白点（纯色告示牌）。
+        self.billboard_texture = match texture {
+            Some(img) => {
+                let tex = self.create_model_texture(ctx, img)?;
+                let bind_group =
+                    make_imagery_bind_group(ctx, &tex, &self.imagery_bgl, &self.sampler);
+                Some(ModelTexture {
+                    bind_group,
+                    _texture: tex,
+                })
+            }
+            None => {
+                let white = RgbaImage::solid(1, 1, [255, 255, 255, 255])
+                    .map_err(|e| RenderError::Upload(format!("占位纹理构造失败：{e}")))?;
+                let tex = self.create_model_texture(ctx, &white)?;
+                let bind_group =
+                    make_imagery_bind_group(ctx, &tex, &self.imagery_bgl, &self.sampler);
+                self.billboard_placeholder = Some(ModelTexture {
+                    bind_group: bind_group.clone(),
+                    _texture: tex,
+                });
+                None
+            }
+        };
+        Ok(())
+    }
+
+    /// 本帧要画的 billboard 数量（诊断 / 测试用）。
+    pub fn billboard_count(&self) -> usize {
+        self.billboards
+            .as_ref()
+            .map_or(0, |b| b.index_count as usize / 6)
     }
 
     /// 为模型贴图创建纹理并写入像素。
@@ -2040,6 +2289,59 @@ impl GlobeRenderer {
                     pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
                     pass.draw_indexed(0..mesh.index_count, 0, 0..1);
                 }
+            }
+        }
+
+        // --- 矢量要素（billboard）----------------------------------------
+        //
+        // 单独一个 pass：它要开透明混合、且 group 2 绑的是告示牌贴图。
+        // 混在主的 pass 里意味着每帧在影像与贴图之间来回切绑定组，
+        // 而 billboard 通常只有几十个——单独一遍更省心。
+        //
+        // 为什么放在主 pass 之后而不是之前：billboard 需要被地形/建筑
+        // 正确遮挡，而遮挡依赖主 pass 写入的深度。放前面就全都浮在最上层。
+        if let Some(bb) = &self.billboards
+            && bb.index_count > 0
+        {
+            let tex = self
+                .billboard_texture
+                .as_ref()
+                .or(self.billboard_placeholder.as_ref());
+            if let Some(tex) = tex {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("billboard pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: scene_target,
+                        resolve_target: None,
+                        // 不清屏：叠在主场景之上。
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                        depth_slice: None,
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: self.depth_view.as_ref().expect("已检查非空"),
+                        // 深度只读：`store` 让 FXAA 之后若有别的 pass 仍可用。
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(&self.billboard_pipeline);
+                pass.set_bind_group(0, &self.camera_bind_group, &[]);
+                // billboard 不带 per-object 变换（位置已在顶点里），
+                // 但布局要求 group 1 存在——用槽 0（地球本体的单位阵）。
+                pass.set_bind_group(1, &self.object_bind_group, &[0]);
+                pass.set_bind_group(2, &tex.bind_group, &[]);
+                pass.set_vertex_buffer(0, bb.vertex_buffer.slice(..));
+                pass.set_index_buffer(bb.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..bb.index_count, 0, 0..1);
             }
         }
 

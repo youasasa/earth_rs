@@ -155,6 +155,11 @@ pub struct Engine {
     visible_models: Vec<(u32, Arc<TileModel>)>,
     /// 本帧 3D Tiles 需要绘制的点云（与模型并列，走 point-list 管线）。
     visible_point_clouds: Vec<(u32, Arc<earth_formats::pnts::Pnts>)>,
+    /// 矢量要素集合（billboard）。
+    ///
+    /// 不属于场景树的一部分：它不参与剔除（自己做地平线+视锥剔除）、
+    /// 不进命令图（走独立的一遍 pass）。理由见 `billboard` 模块文档。
+    billboards: crate::billboard::BillboardCollection,
     /// 本帧 3D Tiles 的选择统计。
     tiles3d_stats: Tiles3dStats,
 }
@@ -245,6 +250,7 @@ impl Engine {
             tiles3d_models: Tiles3dModelCache::new(),
             visible_models: Vec::new(),
             visible_point_clouds: Vec::new(),
+            billboards: crate::billboard::BillboardCollection::new(),
             tiles3d_stats: Tiles3dStats::default(),
         })
     }
@@ -680,6 +686,23 @@ impl Engine {
         self.tile_delivery.len()
     }
 
+    /// 矢量要素集合（只读）。
+    pub fn billboards(&self) -> &crate::billboard::BillboardCollection {
+        &self.billboards
+    }
+
+    /// 矢量要素集合（可写：`add` / `remove` / `clear`）。
+    ///
+    /// # 改动不触发任何失效
+    ///
+    /// 与 `camera_mut` 一样，这里只改 CPU 侧数据，下一帧 `update` 会重新
+    /// 换算成实例、重新剔除。不做「脏标记」是因为换算成本极低（逐个
+    /// 三角函数 + 一次投影），而脏标记漏清的后果是「要素不动了」——
+    /// 一个很难归因的症状。
+    pub fn billboards_mut(&mut self) -> &mut crate::billboard::BillboardCollection {
+        &mut self.billboards
+    }
+
     /// 流式调度器（只读）。
     pub fn scheduler(&self) -> &Scheduler<TileId> {
         &self.scheduler
@@ -901,6 +924,25 @@ impl Engine {
             1 // 关闭 LOD：单个整球网格，一次 draw call
         };
 
+        // --- 矢量要素：换算 + 剔除 ---
+        //
+        // 放在相机与投影都算完之后，因为它需要 `P`、相机位置与旋转。
+        // 剔除在 CPU 侧做：一万个 POI 通常只有几十个可见，全塞进顶点缓冲
+        // 意味着每个都过一次顶点着色器。
+        let billboards = if self.billboards.is_empty() {
+            Vec::new()
+        } else {
+            let rot = crate::billboard::DMat3Like::from_dmat3(camera.camera_to_ecef);
+            self.billboards.instances(
+                &self.config.ellipsoid,
+                camera.eye,
+                rot,
+                projection,
+                (width, height),
+                earth_math::camera::Camera::cesium_fov(width, height),
+            )
+        };
+
         let stats = FrameStats {
             visible_models: cull.len(),
             visited_nodes: cull.visited,
@@ -928,6 +970,7 @@ impl Engine {
             dirty_atlas_regions,
             visible_models: std::mem::take(&mut self.visible_models),
             visible_point_clouds: std::mem::take(&mut self.visible_point_clouds),
+            billboards,
             tiles3d: self.tiles3d_stats,
             stats,
         })
