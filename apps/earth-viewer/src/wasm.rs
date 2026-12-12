@@ -70,7 +70,25 @@ struct EarthApp {
     online_template: Option<String>,
     /// 已发起的下载数（诊断用）。
     online_started: u64,
-    /// 已下载、尚未拼成 mosaic 的 Mercator 瓦片。
+    /// 待消化的滚轮缩放刻度（累积量）。
+    ///
+    /// # 为什么需要「累积 + 每帧消化」而不是收到就立刻缩放
+    ///
+    /// 浏览器在滚轮**按住持续滚动**（以及触控板双指滑动）时会以约
+    /// 60~120 Hz 连续派发 `wheel` 事件，且每次增量很小
+    /// （`deltaMode = 0` 时常见 ±4~40 px，即 0.04~0.4 格）。早先的实现
+    /// 直接把每个事件换算成倍率并立即施加，有两个问题：
+    ///
+    /// 1. 单次事件被 `clamp(-2, 2)` 截断，快速滚动时大量增量被丢掉；
+    /// 2. 每帧可能有多个事件，屏幕上却是「跳一下」而不是连续运动——
+    ///    因为渲染帧与事件频率不同步。
+    ///
+    /// 现在把增量**累加**到这里，每帧按 Cesium 的衰减曲线消化一部分，
+    /// 剩下的继续留到下一帧。这样：
+    /// - 不丢增量（累积而不是截断）；
+    /// - 按住滚动时是平滑连续的运动，与 Cesium 的 `inertiaZoom` 一致；
+    /// - 松手后残留量继续衰减收敛，有「滑行」感。
+    pending_zoom: earth_runtime::ZoomAccumulator,
     ///
     /// # 为什么需要这一层缓存
     ///
@@ -415,6 +433,7 @@ pub async fn start_full(
             online_started: 0,
             imagery_mosaic_cache: std::collections::HashMap::new(),
             imagery_done: std::collections::HashSet::new(),
+            pending_zoom: earth_runtime::ZoomAccumulator::new(),
             terrain,
             dem_template: dem_tpl.filter(|t| !t.is_empty()),
             dem_loaded: 0,
@@ -508,6 +527,8 @@ pub fn render_frame() -> bool {
 
 impl EarthApp {
     fn render_one(&mut self) -> Result<(), String> {
+        // 先消化滚轮累积量，再选瓦片——相机的 range 决定 LOD。
+        self.apply_zoom();
         let frame = self
             .engine
             .update(self.size.0, self.size.1)
@@ -627,10 +648,15 @@ impl EarthApp {
         self.engine.camera_mut().rotate(dh, dp);
     }
 
-    /// 滚轮：`ticks` 为正表示放大。
-    fn zoom(&mut self, ticks: f64) {
-        let factor = earth_platform::window::scroll_to_zoom_factor(ticks);
-        self.engine.camera_mut().zoom(factor);
+    /// 消化本帧的滚轮累积量。
+    ///
+    /// 由 `render_one` 在 `engine.update` **之前**调用：相机的 range
+    /// 决定 LOD，先改 range 再选瓦片，本帧就能按新距离细化。
+    fn apply_zoom(&mut self) {
+        let factor = self.pending_zoom.step();
+        if (factor - 1.0).abs() > f64::EPSILON {
+            self.engine.camera_mut().zoom(factor);
+        }
     }
 }
 
@@ -723,9 +749,18 @@ pub fn wheel(delta: f64, delta_mode: i32) {
                 // 页：1 页 ≈ 10 格（页模式下滚动条跨一屏，缩得太猛很难用）。
                 _ => delta * 10.0,
             };
-            // 单次事件不超过 2 格：抵消触控板高频小增量的累积放大，
-            // 同时不影响鼠标一格一格滚的精度。
-            app.zoom(ticks.clamp(-2.0, 2.0));
+            // **只累积，不立刻缩放**。
+            //
+            // 滚轮按住持续滚动、触控板双指滑动都会以 60~120 Hz 派发
+            // 小增量（`deltaMode=0` 时常见 4~40 px，即 0.04~0.4 格）。
+            // 早先每个事件都直接换算并施加，于是：
+            // - 单次量太小，看起来「按住滚轮几乎不动」；
+            // - 若放大增益补偿，几十个事件叠加又会瞬间冲到底。
+            //
+            // 现在攒进 `ZoomAccumulator`，由 `render_one` 每帧消化一部分
+            // 并按 Cesium 的 `inertiaZoom` 曲线衰减。高频与低频事件
+            // 最终滚过同样的距离，而运动中始终平滑。
+            app.pending_zoom.push(ticks);
         }
     });
 }

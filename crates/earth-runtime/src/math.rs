@@ -78,6 +78,108 @@ pub fn scroll_to_zoom_factor(ticks: f64) -> f64 {
     ZOOM_BASE.powf(-ticks)
 }
 
+/// 滚轮缩放的惯性衰减系数（对标 Cesium `ScreenSpaceCameraController.inertiaZoom`）。
+///
+/// Cesium 用的是 0.8，时间常数 `tau = (1 - coefficient) * 25 = 5` 秒：
+///
+/// ```text
+/// decay(t) = exp(-tau * t)     // t 单位：秒，自最后一次滚轮事件起
+/// ```
+///
+/// 含义是「滚轮停下后，未消化的增量按 5 秒时间常数逐渐衰减」。
+/// 效果：按住滚轮快速滚动时运动是连续平滑的，松手后有一小段滑行，
+/// 而不是每次都「跳一格再停」。
+pub const ZOOM_INERTIA: f64 = 0.8;
+
+/// 一帧的时间步长（秒）。渲染循环按 60 fps 估算。
+///
+/// 用固定步长而不是真实 dt：`render_one` 在 Web 上拿不到可靠时间戳
+/// （`performance.now()` 需要额外一次 JS 调用，而每帧一次不值得）。
+/// 固定步长的偏差只影响「滑行多久停下」，不影响最终停下的位置——
+/// 因为累积器会在 `remaining` 小于阈值时一次性清零。
+pub const FRAME_DT: f64 = 1.0 / 60.0;
+
+/// 滚轮缩放增量的累积器。
+///
+/// # 为什么需要累积而不是收到就缩放
+///
+/// 浏览器在滚轮**按住持续滚动**和触控板双指滑动时会以 60~120 Hz
+/// 连续派发 `wheel`，且 `deltaMode = 0` 时单次增量常只有 4~40 px
+/// （0.04~0.4 格）。若每个事件都立刻换算成倍率施加：
+///
+/// 1. 单次量太小，看起来「几乎没反应」——这正是「滚轮按住没效果」；
+/// 2. 若为了补偿而放大单次增益，一秒几十个事件又会叠加过头，
+///    瞬间从太空冲到地表。
+///
+/// 正确做法是把增量**攒起来**，每帧只消费其中一部分，剩下的留到
+/// 下一帧并随 Cesium 的衰减曲线缩小。这样高频事件和低频事件最终
+/// 滚过同样的总距离，而运动中始终平滑。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ZoomAccumulator {
+    /// 未消化的刻度（正 = 拉近）。
+    remaining: f64,
+}
+
+impl ZoomAccumulator {
+    /// 新建（初始无待消化量）。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 追加一次滚轮事件的刻度。
+    ///
+    /// 只拒绝非有限值；不再对单次幅度设上限——上限在 [`Self::step`]
+    /// 里按「每帧消化量」施加，那样才既不会瞬间跳太远、又不丢增量。
+    pub fn push(&mut self, ticks: f64) {
+        if ticks.is_finite() {
+            self.remaining += ticks;
+        }
+    }
+
+    /// 当前待消化量（诊断与测试用）。
+    pub fn remaining(&self) -> f64 {
+        self.remaining
+    }
+
+    /// 是否已收敛（没有待消化量）。
+    pub fn is_idle(&self) -> bool {
+        self.remaining.abs() < 1e-6
+    }
+
+    /// 推进一帧，返回**本帧应施加**的缩放倍率（1.0 表示不变）。
+    ///
+    /// # 输出为什么是倍率而不是刻度
+    ///
+    /// 相机接口收的是倍率（`Camera::zoom(factor)`），中间再换算一次
+    /// 只会多一处可能写反的符号。这里直接给倍率。
+    ///
+    /// # 每帧消化量与衰减
+    ///
+    /// - 本帧消化 `min(remaining * (1 - ZOOM_INERTIA) * 25 * dt, remaining)`，
+    ///   即指数逼近：永远不越过目标，且随时间自动变慢；
+    /// - 剩余量小于阈值时直接清零，避免无限逼近导致「永远差一点」。
+    ///
+    /// 参数与 Cesium 的 `decay(t, coefficient) = exp(-(1-c)*25*t)` 同源：
+    /// 每帧消化的比例就是 `1 - decay(dt)` 的一阶近似。
+    pub fn step(&mut self) -> f64 {
+        if self.is_idle() {
+            self.remaining = 0.0;
+            return 1.0;
+        }
+        // 一阶指数逼近：每帧消化 tau * dt 的比例（tau = 5）。
+        let tau = (1.0 - ZOOM_INERTIA) * 25.0;
+        let take = (self.remaining * tau * FRAME_DT).clamp(-1.0, 1.0);
+        self.remaining -= take;
+        if self.remaining.abs() < 1e-4 {
+            // 收尾：把剩下的全部施加，避免无限逼近。
+            let rest = self.remaining;
+            self.remaining = 0.0;
+            return scroll_to_zoom_factor(take + rest);
+        }
+        scroll_to_zoom_factor(take)
+    }
+}
+
 /// 捏合缩放的倍率换算：两指张开＝拉近，收拢＝拉远。
 ///
 /// # 为什么开方
@@ -308,6 +410,103 @@ mod tests {
         assert!(d.x < 0.0, "右拖应让 heading 减小");
         let d = orbit_deltas(800, 600, 1e6, 0.0, 100.0);
         assert!(d.y > 0.0, "下拖应让 pitch 增大");
+    }
+
+    /// **滚轮增量不丢：高频小增量与低频大增量滚过同样的总距离。**
+    ///
+    /// # 这条守的是「滚轮按住没反应」
+    ///
+    /// 早先每个 `wheel` 事件都立刻 `clamp(-2, 2)` 后施加。触控板与
+    /// 滚轮按住时的事件频率约 60~120 Hz、单次 0.04~0.4 格，都会通过
+    /// 钳制；但如果为「补偿太慢」而放大增益，又会让高频事件叠加过头。
+    ///
+    /// 累积器把增量攒起来按帧消化，所以**总刻度守恒**：
+    /// 分 100 次每次 0.01 格，与一次性 1 格，最终滚过的总量相同。
+    #[test]
+    fn 滚轮增量累积不丢失() {
+        let mut many = ZoomAccumulator::new();
+        for _ in 0..100 {
+            many.push(0.01);
+        }
+        assert!(
+            (many.remaining() - 1.0).abs() < 1e-9,
+            "100 × 0.01 应累积成 1.0，实际 {}",
+            many.remaining()
+        );
+
+        let mut once = ZoomAccumulator::new();
+        once.push(1.0);
+        assert!((once.remaining() - many.remaining()).abs() < 1e-9);
+
+        // 把两者都跑到收敛，比较累积的缩放倍率（取对数相加避免浮点误差）。
+        let mut log_many = 0.0;
+        let mut log_once = 0.0;
+        for _ in 0..600 {
+            log_many += many.step().ln();
+            log_once += once.step().ln();
+        }
+        assert!(many.is_idle() && once.is_idle(), "600 帧内必须收敛");
+        assert!(
+            (log_many - log_once).abs() < 1e-6,
+            "高频小增量与一次性大增量应滚过同样距离：{log_many} vs {log_once}"
+        );
+    }
+
+    /// 单帧消化量有上限：不会「一个高频事件簇就把相机甩到地表」。
+    ///
+    /// 阈值 1.0 格：`ZOOM_BASE^1` 约 2 倍，一帧内最多拉近/拉远一倍，
+    /// 视觉上是快但不是瞬移。
+    #[test]
+    fn 单帧消化量有上限() {
+        let mut acc = ZoomAccumulator::new();
+        acc.push(50.0); // 一次性滚 50 格
+        let f = acc.step();
+        assert!(
+            (f - 1.0).abs() < 1e-9 || (1.0 / f).abs() <= ZOOM_BASE + 1e-9,
+            "单帧最多消化 1 格（约 {ZOOM_BASE} 倍），实际倍率 {f}"
+        );
+        assert!(acc.remaining() > 40.0, "剩余量应仍在，不能一次清空");
+    }
+
+    /// 收敛后不再输出变化，且不会「永远差一点」。
+    #[test]
+    fn 滚轮收敛后归零且不再变() {
+        let mut acc = ZoomAccumulator::new();
+        acc.push(3.0);
+        let mut frames = 0;
+        while !acc.is_idle() {
+            acc.step();
+            frames += 1;
+            assert!(frames < 10_000, "必须在有限帧内收敛");
+        }
+        assert_eq!(acc.remaining(), 0.0, "收敛后剩余量必须精确为 0");
+        assert!((acc.step() - 1.0).abs() < 1e-12, "空闲时倍率应为 1.0");
+    }
+
+    /// 方向正确：正刻度拉近（倍率 < 1），负刻度拉远（倍率 > 1）。
+    ///
+    /// 符号写反是「滚轮反向」这类 bug 的唯一来源，而它在截图上完全
+    /// 看不出来（静止画面一样）。
+    #[test]
+    fn 滚轮累积器方向正确() {
+        let mut up = ZoomAccumulator::new();
+        up.push(1.0);
+        assert!(up.step() < 1.0, "向上滚（正刻度）应拉近");
+
+        let mut down = ZoomAccumulator::new();
+        down.push(-1.0);
+        assert!(down.step() > 1.0, "向下滚（负刻度）应拉远");
+    }
+
+    /// 非有限输入被忽略，不污染状态。
+    #[test]
+    fn 滚轮忽略非有限输入() {
+        let mut acc = ZoomAccumulator::new();
+        acc.push(f64::NAN);
+        acc.push(f64::INFINITY);
+        acc.push(f64::NEG_INFINITY);
+        assert_eq!(acc.remaining(), 0.0, "NaN/Inf 不该进入累积器");
+        assert!(acc.is_idle());
     }
 
     /// 倾斜与平移**同灵敏度**（`ORBIT_DAMPING == 1.0`）。

@@ -72,6 +72,7 @@ pub use delivered_source::DeliveredTileSource;
 pub use fetch::{FetchResult, HttpFetcher, MockFetcher, NullFetcher};
 pub use input::{DragKind, InputEvent, MouseButtonKind};
 pub use keyed_streamer::{KeyedStats, KeyedStreamer};
+pub use math::ZoomAccumulator;
 pub use runtime::{
     BuiltinDecoder, ImageDecoder, Runtime, RuntimeConfig, RuntimeError, RuntimeFrame,
 };
