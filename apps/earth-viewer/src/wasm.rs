@@ -1493,6 +1493,33 @@ fn json_escape(s: &str) -> String {
     out
 }
 
+/// 设置机位（对比测试与自动化验证用）。
+///
+/// `pitch_deg` 是**视线与地平面的夹角**：90° = 垂直俯视，0° = 平视。
+/// 与 Cesium 的 `setView({ orientation: { pitch } })` 语义相同
+/// （Cesium 用的是弧度，且 0 = 俯视、-90° = 平视；这里换成更直观的
+/// 屏幕直觉，换算在调用方做）。
+///
+/// 返回 `false` 表示经纬度非法（超出 ±90 / ±180）。
+#[wasm_bindgen]
+pub fn set_view(lon: f64, lat: f64, heading_deg: f64, pitch_deg: f64, range: f64) -> bool {
+    EARTH.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let Some(app) = guard.as_mut() else {
+            return false;
+        };
+        let cam = app.engine.camera_mut();
+        if cam.set_center_degrees(lon, lat).is_err() {
+            return false;
+        }
+        cam.heading = heading_deg.to_radians();
+        // pitch 是「视线与地平面的夹角」：90° = 垂直俯视。
+        cam.pitch = pitch_deg.to_radians();
+        cam.range = range;
+        true
+    })
+}
+
 /// 相机状态（诊断与自动化验证用）。
 ///
 /// 返回 JSON：视线中心经纬度（度）、方位角、俯仰角、相机距离。

@@ -109,7 +109,7 @@ import init, {
   pending_dem, deliver_dem, fail_dem, dem_url_template, dem_stats,
   load_tileset, pending_tiles3d, deliver_tiles3d, fail_tiles3d,
   tileset_base_url, tiles3d_stats, camera_state,
-  set_starfield, set_sun_time, probe_gpu_error,
+  set_starfield, set_sun_time, probe_gpu_error, set_view,
 } from './pkg/earth_viewer_wasm.js';
 
 // ES module 的 import 只在本模块作用域可见，CDP / 控制台拿不到。
@@ -399,6 +399,13 @@ async function boot() {
     //
     // 两者**默认关闭**：星空让背景不再是常量，而按像素差异判定的测试
     // 假定清屏色干净。示例在这里显式打开，测试与默认页面都不受影响。
+    // 固定机位（对比测试用）：?view=lon,lat,heading,pitch,range
+    if (qs.has('view')) {
+      const v = qs.get('view').split(',').map(Number);
+      if (v.length === 5 && v.every(Number.isFinite)) {
+        set_view(v[0], v[1], v[2], v[3], v[4]);
+      }
+    }
     if (qs.get('probe') === '1') {
       console.info('probe → ' + probe_gpu_error());
     }
