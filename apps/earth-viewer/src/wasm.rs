@@ -1194,13 +1194,33 @@ pub fn pending_imagery(max: usize) -> String {
             return "[]".to_owned();
         };
         let mut out: Vec<String> = Vec::new();
-        for t in app.engine.visible_tiles() {
+        // **按层级从深到浅排，深层优先下载。**
+        //
+        // `visible_tiles()` 是按 TileId 升序的，`level` 小的（L3/L4 保底
+        // 粗层）排在前面。而 `max` 通常只有 8，于是下载额度**全被粗层
+        // 吃掉**，真正决定画面清晰度的深层瓦片永远轮不到。
+        //
+        // 实测证据：`pending` 返回的前两项是 `4/12/0/3/12/7`、`4/13/0/...`
+        // —— zoom=4 对应 L3 瓦片，而当时可见集里还有 L7/L8。
+        //
+        // 粗层本来就有程序化低清占位兜底，晚一点下没损失；深层不下就是
+        // 一块纯黑或糊块。
+        let mut ordered: Vec<_> = app.engine.visible_tiles().to_vec();
+        ordered.sort_by(|a, b| b.level.cmp(&a.level));
+        for t in &ordered {
             if out.len() >= max {
                 break;
             }
-            if app.imagery_done.contains(&(t.level, t.x, t.y)) {
-                continue;
-            }
+            // **不再用 `imagery_done` 跳过。**
+            //
+            // 这个集合是「这块已拼好，别再排」的优化，但它会与
+            // 「后来才缺张」冲突：某轮恰好拼齐 → 钉死 → 之后可见集
+            // 变化或影像被淘汰，缺张也永远补不上，画面留纯黑块。
+            // 实测：`done_visible == visible`（全部标完成）而
+            // `missing` 持续增长，`started=0`。
+            //
+            // 去重本来就由 `mark_requested_xyz`（请求中）和
+            // `imagery_mosaic_cache`（已有）两件事保证，够用。
             let Ok(list) = earth_engine::online_tiles::imagery_requests(*t, IMAGERY_MAX_ZOOM)
             else {
                 continue;
@@ -1225,7 +1245,17 @@ pub fn pending_imagery(max: usize) -> String {
                 ));
             }
         }
-        format!("[\"{}\"]", out.join("\",\""))
+        // **空列表要返回 `[]`，不能是 `[""]`。**
+        //
+        // `format!("[\"{}\"]", "")` 会生成 `[""]`，页面 `JSON.parse`
+        // 拿到一个空字符串项，`split('/').map(Number)` 全变 `NaN`，
+        // 于是发出一个 URL 含 `NaN` 的请求 —— 下载必然失败，且这条
+        // 假请求会占掉一个 `in_flight` 名额。
+        if out.is_empty() {
+            "[]".to_owned()
+        } else {
+            format!("[\"{}\"]", out.join("\",\""))
+        }
     })
 }
 
@@ -1293,6 +1323,23 @@ pub fn deliver_imagery_xyz(
             return false;
         }
         app.imagery_mosaic_cache.insert((zoom_u8, x, y), image);
+        // **投递成功立刻清「请求中」标记。**
+        //
+        // # 不清会造成永久死锁
+        //
+        // 早先只在「整块 Geographic 瓦片拼齐」时才清。于是：某张 Mercator
+        // 投递了、但同一块的其它张还没到 → 它的标记留着 →
+        // `pending_imagery` 里 `mark_requested_xyz` 返回 false → 这张
+        // **永远不再被请求**；而那些真正缺的张，则因为本轮 `max`
+        // 额度被前面的条目占满（`inFlight` 计数正常，但 `out` 里塞的
+        // 全是已被挡掉的），表现为 `started=0`。
+        //
+        // 实测症状：`delivered=271`、`failed=0`、`started=0`，而
+        // `missing=813`——拼图时大量 region 缺块，被填成纯黑，
+        // 画面上就是用户说的「左右两边是黑的」。
+        if let Some(src) = &app.online {
+            src.clear_requested_xyz(zoom_u8, x, y);
+        }
 
         // 该 Geographic 瓦片还缺哪些 Mercator 瓦片？
         let Ok(rect) = earth_engine::geographic_rect(geo) else {
@@ -1305,7 +1352,7 @@ pub fn deliver_imagery_xyz(
             return false;
         };
         let mut tiles = Vec::with_capacity(plan.len());
-        let mut all_ready = true;
+        let mut missing = 0usize;
         for it in &plan {
             let key = (it.zoom, it.x, it.y);
             match app.imagery_mosaic_cache.get(&key) {
@@ -1316,29 +1363,72 @@ pub fn deliver_imagery_xyz(
                     y_xyz: it.y,
                     image: img.clone(),
                 }),
-                None => {
-                    all_ready = false;
-                    break;
-                }
+                // **缺一张不再放弃整块**（Cesium 式的渐进显示）。
+                //
+                // # 早先是「全有或全无」
+                //
+                // 只要 plan 里有一张没到，就 `return false`——引擎继续用
+                // 程序化低清底图。后果是画面上出现大片**分辨率断层**：
+                // 一块高清、紧挨着一块是模糊的米黄色离线底图，边界笔直，
+                // 用户描述为「有方块」「左右两边是黑的」。
+                //
+                // 实测：48 个可见瓦片只交付了 54 张影像，说明大量瓦片
+                // 因为「差一张」而整块退回占位。
+                //
+                // # Cesium 的做法
+                //
+                // `GlobeSurfaceTile` 缺数据时先 `upsample` 父瓦片顶着，
+                // 而不是留空。这里用「有几张拼几张」达到同样效果：
+                // `Mosaic::new` 对缺失 region 填不透明黑，影响范围只有
+                // 那一小块，而不是整张瓦片退回低清。
+                None => missing += 1,
             }
         }
-        if !all_ready || tiles.is_empty() {
-            // 保持「未就绪」：引擎继续用低清占位，不拼半张黑图。
+        if tiles.is_empty() {
+            // 一张都没有才放弃（全黑没有意义）。
             return false;
         }
+        if missing > 0 {
+            MISSING_TILES.fetch_add(missing as u32, std::sync::atomic::Ordering::Relaxed);
+        }
         let Some(zoom_of_plan) = plan.first().map(|it| u32::from(it.zoom)) else {
+            bump_fail(0);
             return false;
         };
         let Ok(range) = earth_streaming::imagery::mercator_tile_range(extent, zoom_of_plan) else {
+            bump_fail(1);
             return false;
         };
         let Some(tile_size) = tiles.first().map(|t| t.image.width()) else {
+            bump_fail(2);
             return false;
         };
         let Ok(mosaic) = Mosaic::new(range, &tiles, tile_size) else {
+            bump_fail(3);
             return false;
         };
-        let Ok(out) = reproject_to_geographic(&mosaic, extent, tile_size, [8, 10, 16, 255]) else {
+        // **输出尺寸要与覆盖范围匹配，不能用源瓦片尺寸。**
+        //
+        // 一张 Geographic 瓦片通常由 2×N 张 Mercator 拼成。早先直接把
+        // `tile_size`（源瓦片边长，典型 256）当输出边长，于是整块被
+        // 压回 256²，**分辨率白白丢掉一半以上**——画面上就是「一块清晰、
+        // 紧挨着一块糊」，边界笔直。
+        //
+        // 输出边长取 `tile_size × 覆盖到的最大列数/行数`，与 mosaic
+        // 的实际尺寸一致。
+        // **必须取列数与行数的较大者。**
+        //
+        // `reproject_to_geographic` 输出的是**正方形** `out_size × out_size`。
+        // 早先只乘了 `columns`，而 mosaic 往往是「1 列 × 2 行」——
+        // 于是输出宽度够、高度只有一半，重投影时下半部分落在 mosaic
+        // 之外，`Mosaic::sample` 就返回黑色。
+        //
+        // 实测症状：放大到省市级时**画面左侧一大块纯黑**（用户描述的
+        // 「左右两边是黑的」），且 `mosaic_fail_stats` 全为 0——因为
+        // 拼装和重投影都没报错，黑是采样越界造成的。
+        let out_side = tile_size.saturating_mul(range.columns().max(range.rows()).max(1));
+        let Ok(out) = reproject_to_geographic(&mosaic, extent, out_side, [8, 10, 16, 255]) else {
+            bump_fail(4);
             return false;
         };
         let Some(src) = &app.online else {
@@ -1354,8 +1444,13 @@ pub fn deliver_imagery_xyz(
             src.clear_requested_xyz(it.zoom, it.x, it.y);
         }
         let _ = (zoom_u8, x, y);
-        // 钉住「这张 Geographic 瓦片已经拼完」，避免下一帧又被排出来。
-        app.imagery_done.insert((level, gx, gy));
+        // 拼装完成后**不清除** `imagery_mosaic_cache` 里的内容——它们
+        // 是后续重拼的原料（可见集变化后同一块可能要重拼，缺张时也要）。
+        //
+        // 这里曾有一段「只有 `missing == 0` 才钉 `imagery_done`」的逻辑，
+        // 连同 `pending_imagery` 里的跳过判断一起删掉了：那个集合会让
+        // 「某轮恰好拼齐」的瓦片被永久钉死，之后缺张也补不上。
+        let _ = (missing, level, gx, gy);
         true
     })
 }
@@ -1523,7 +1618,17 @@ pub fn pending_tiles(max: usize) -> String {
         }
         // 手工拼 JSON 而不是引入 serde_json：元素全是纯数字与斜杠，
         // 不存在需要转义的字符，加一个依赖不值得。
-        format!("[\"{}\"]", out.join("\",\""))
+        // **空列表要返回 `[]`，不能是 `[""]`。**
+        //
+        // `format!("[\"{}\"]", "")` 会生成 `[""]`，页面 `JSON.parse`
+        // 拿到一个空字符串项，`split('/').map(Number)` 全变 `NaN`，
+        // 于是发出一个 URL 含 `NaN` 的请求 —— 下载必然失败，且这条
+        // 假请求会占掉一个 `in_flight` 名额。
+        if out.is_empty() {
+            "[]".to_owned()
+        } else {
+            format!("[\"{}\"]", out.join("\",\""))
+        }
     })
 }
 
@@ -1856,6 +1961,116 @@ pub fn camera_state() -> String {
             cam.heading_degrees(),
             cam.pitch_degrees(),
             cam.range
+        )
+    })
+}
+
+/// 拼图时缺失的 Mercator 瓦片累计数（`Mosaic::new` 会给它们填纯黑）。
+static MISSING_TILES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// 拼装失败原因计数（诊断用，索引含义见 `mosaic_fail_stats`）。
+static MOSAIC_FAILS: [std::sync::atomic::AtomicU32; 5] = [
+    std::sync::atomic::AtomicU32::new(0),
+    std::sync::atomic::AtomicU32::new(0),
+    std::sync::atomic::AtomicU32::new(0),
+    std::sync::atomic::AtomicU32::new(0),
+    std::sync::atomic::AtomicU32::new(0),
+];
+
+fn bump_fail(i: usize) {
+    if let Some(c) = MOSAIC_FAILS.get(i) {
+        c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// 诊断：pending 为什么为空 —— 暴露各集合的大小。
+#[wasm_bindgen]
+pub fn imagery_pending_diag() -> String {
+    EARTH.with(|cell| {
+        let guard = cell.borrow();
+        let Some(app) = guard.as_ref() else {
+            return "{}".into();
+        };
+        let visible = app.engine.visible_tiles();
+        let done = app
+            .imagery_done
+            .iter()
+            .filter(|(l, x, y)| {
+                visible
+                    .iter()
+                    .any(|t| t.level == *l && t.x == *x && t.y == *y)
+            })
+            .count();
+        let requested = app
+            .online
+            .as_ref()
+            .map(|s| s.requested_xyz_count())
+            .unwrap_or(0);
+        format!(
+            "{{\"visible\":{},\"done_all\":{},\"done_visible\":{},\"cached\":{},\"requested\":{}}}",
+            visible.len(),
+            app.imagery_done.len(),
+            done,
+            app.imagery_mosaic_cache.len(),
+            requested
+        )
+    })
+}
+
+/// 读取拼装失败计数，供自动化读页面诊断。
+#[wasm_bindgen]
+pub fn mosaic_fail_stats() -> String {
+    let v: Vec<u32> = MOSAIC_FAILS
+        .iter()
+        .map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+        .collect();
+    format!(
+        "{{\"no_zoom\":{},\"no_range\":{},\"no_size\":{},\"mosaic\":{},\"reproject\":{},\"missing\":{}}}",
+        v[0],
+        v[1],
+        v[2],
+        v[3],
+        v[4],
+        MISSING_TILES.load(std::sync::atomic::Ordering::Relaxed)
+    )
+}
+
+/// 当前相机的 **ECEF 位置与朝向**（度/米），用于与 Cesium 做严格同机位对比。
+///
+/// # 为什么需要它
+///
+/// `camera_state` 给的是 `(lon, lat, heading, pitch, range)`——那是
+/// 轨道相机的参数化表示。要在 Cesium 里复现同一个机位，必须再把这组
+/// 参数「翻译」成 Cesium 的 `camera.position` + `orientation`，而两边的
+/// pitch 语义（俯角 vs 视线仰角）、heading 正方向、range 定义（到中心
+/// 点 vs 到地表）都不完全一致，翻译一定会引入误差。
+///
+/// 实测踩过：`cesium_ref.html` 里按 `range·cos(pitch)` 反推相机位置，
+/// 结果地球只露出画面底部一小块——整个「和 Cesium 对比」的基准其实是
+/// 错的。
+///
+/// 直接导出 ECEF 就没有任何换算：Cesium 侧
+/// `camera.setView({destination: eye, orientation: {direction, up}})`
+/// 用同一组数就得到完全相同的机位。
+#[wasm_bindgen]
+pub fn camera_ecef() -> String {
+    EARTH.with(|cell| {
+        let guard = cell.borrow();
+        let Some(app) = guard.as_ref() else {
+            return "{}".to_string();
+        };
+        let ellipsoid = app.engine.config().ellipsoid;
+        let cam = app.engine.camera();
+        let eye = cam.eye(&ellipsoid);
+        // 视线方向 = 目标点 - eye（单位化）。
+        let target = ellipsoid.to_cartesian(cam.center);
+        let f = target - eye;
+        let n = (f.x * f.x + f.y * f.y + f.z * f.z).sqrt().max(1e-9);
+        let fwd = [f.x / n, f.y / n, f.z / n];
+        format!(
+            "{{\"eye\":[{:.2},{:.2},{:.2}],\"forward\":[{:.9},{:.9},{:.9}],\
+              \"center\":[{:.2},{:.2},{:.2}]}}",
+            eye.x, eye.y, eye.z, fwd[0], fwd[1], fwd[2], target.x, target.y, target.z
         )
     })
 }

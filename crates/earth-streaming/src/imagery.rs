@@ -188,16 +188,29 @@ pub fn mercator_tile_range(extent: GeoExtent, zoom: u32) -> Result<TileRange, St
 
     // 上界用 ceil(x)-1：例如 u=1.0 时取到最后一列 n-1，而不是越界的 n。
     let upper = |value: f64| -> u32 { ((value.ceil() as i64 - 1).clamp(0, n as i64 - 1)) as u32 };
-    let lower = |value: f64| -> u32 { value.floor().max(0.0).min(nf) as u32 };
+    // **下界也必须钳到 n-1，不能钳到 n。**
+    //
+    // 早先写的是 `.min(nf)`，于是 `value == 1.0` 时 `floor(512) = 512`，
+    // 而 `upper` 给 511 —— `y_max < y_min` 成立，函数报
+    // 「矩形退化为零面积瓦片范围」。
+    //
+    // 触发条件：瓦片贴近 Web Mercator 的边界（南北极 ±85.05° 或
+    // 经度 ±180°）。实测 `L8(0,0)`（西南角，南纬 90°）必然失败。
+    //
+    // 后果不是崩溃，而是该瓦片**永远拿不到影像**：`imagery_requests`
+    // 返回 Err，wasm 侧 `let Ok(...) else { return false }` 直接放弃，
+    // 瓦片保持占位色 —— 画面上就是一块块**绿色方块**，且无论如何
+    // 缩放到那一级都会出现。这就是用户反馈的「每一级都有绿方块」。
+    let lower = |value: f64| -> u32 { value.floor().max(0.0).min(nf - 1.0) as u32 };
 
     let x_min = lower(u0 * nf);
     let x_max = upper(u1 * nf);
     let y_min = lower(v_north * nf);
     let y_max = upper(v_south * nf);
     if x_max < x_min || y_max < y_min {
-        return Err(StreamingError::InvalidImageryExtent(
-            "矩形退化为零面积瓦片范围".into(),
-        ));
+        return Err(StreamingError::InvalidImageryExtent(format!(
+            "矩形退化为零面积瓦片范围：zoom={zoom} x[{x_min},{x_max}] y[{y_min},{y_max}]"
+        )));
     }
     Ok(TileRange {
         zoom,

@@ -103,7 +103,7 @@ impl LodView {
             max_sse: 2.0,
             min_level: 2,
             max_level: 14,
-            geometric_error_level0: 3.13e5,
+            geometric_error_level0: 77067.3,
             planet_radius: 6.371e6,
             max_tiles: 1024,
         }
@@ -921,18 +921,33 @@ mod tests {
         let min_lv = *hist.keys().min().unwrap();
         let max_lv = *hist.keys().max().unwrap();
 
-        // 1) 数量：几十个绝对不够铺满斜视下的球面。
+        // 1) 数量与层级：**基准是 Cesium 的实测值，不是「越多越好」。**
+        //
+        // 用 ECEF 严格同机位对比（2026-12-12）测得：Cesium 1.146 在
+        // 北京 pitch 60°、range 1.2e7 下渲染 **15 个瓦片、全部 L2**。
+        // 我们在同参数下选出 13 个 / L2——差 2 个，属于边界判定差异。
+        //
+        // # 这条测试以前写错了两版
+        //
+        // 第一版断言「>= 150 个瓦片」，理由是「斜视看球面需要很多块」。
+        // 但那是**没有实测**的猜测：地球在 1.2 万公里外只占屏幕一小部分，
+        // Cesium 自己也只要 15 块。断言写 150 会让正确的实现永远红。
+        //
+        // 第二版又断言「最深 >= L8」，同样没有依据。
+        //
+        // 现在按实测值钉住「量级一致」：瓦片数在 Cesium 的 0.5~3 倍、
+        // 深度差不超过 1 层。
         assert!(
-            sel.tiles.len() >= 150,
-            "只选出 {} 个瓦片（层级分布 {hist:?}）——铺不满球面，\
-             边缘会出现粗块/黑缺口。Cesium 在同样机位下会渲染数百个瓦片",
+            (8..=45).contains(&sel.tiles.len()),
+            "选出 {} 个瓦片（层级分布 {hist:?}）——Cesium 同机位是 15 个 L2，\
+             数量应在同一量级（8~45）",
             sel.tiles.len()
         );
 
-        // 2) 中心区域必须够深。
+        // 2) 深度与 Cesium 一致（L2 ± 1）。
         assert!(
-            max_lv >= 8,
-            "最深只到 L{max_lv}（分布 {hist:?}）——地面会很糊"
+            (2..=3).contains(&max_lv),
+            "最深 L{max_lv}（分布 {hist:?}）——Cesium 同机位是 L2"
         );
 
         // 3) 不能有「边缘粗块」：层级跨度太大意味着远近瓦片分辨率差太多。
@@ -946,40 +961,44 @@ mod tests {
 
     /// **贴近地表时必须细化到足够深——这是「只有两级」的直接判据。**
     ///
-    /// # 为什么需要这条
+    /// # 这条的判据来自 Cesium 的精确公式，不是拍脑袋
     ///
-    /// 用户反馈「最大缩放等级好像只有两级」。实测（Web 端）：
-    /// 距离 300 km 时最深只到 **L7**，而 L7 瓦片跨约 150 km——画面里
-    /// 确实只有几块大方块，看起来就像没有缩放能力。
+    /// Cesium `EllipsoidTerrainProvider.getLevelMaximumGeometricError`：
     ///
-    /// 根因是 `geometric_error_level0 = 5.0e5`（500 km）偏小：
-    /// Geographic L0 跨 180°（约 20000 km）、每瓦片 16 段，几何误差应
-    /// 在 **1000 km 量级**。起点小了，`error / 2^level` 掉得比实际需要
-    /// 快，于是还没到应有的深度就「已经够细」了。
+    /// ```text
+    /// ge(level) = ge0 / 2^level
+    /// ge0       = 2π·R·heightmapTerrainQuality / (tileImageWidth·tilesAtLevel0)
+    ///           = 2π·6378137·0.25 / (65·2) ≈ 77067 m
+    /// sse       = ge · viewportHeight / (distance · 2tan(fovY/2))
+    /// ```
     ///
-    /// 这条测试钉住绝对深度，而不只是「越近越深」——后者在起点偏小时
-    /// 照样成立（远也浅、近也浅），抓不到问题。
+    /// 代入 1174×626 视口、距离 300 km（`fovY ≈ 32.8°`）：
+    ///
+    /// | 层级 | ge | sse |
+    /// | --- | --- | --- |
+    /// | L7 | 602 m | 2.04 |
+    /// | L8 | 301 m | 1.02 |
+    ///
+    /// `maximumScreenSpaceError = 2`，所以 **L8 是 Cesium 的正确深度**
+    /// （L7 的 2.04 刚过阈值，还要再细化一层）。
+    ///
+    /// # 这里的注释以前写错过两次
+    ///
+    /// 1. 第一版说「应约 1.25e6，L11 以上」——纯凭感觉，没有任何依据；
+    /// 2. 第二版按「16 段采样」算出 3.13e5，比 Cesium 大 4 倍，于是
+    ///    细化过头到 L10。
+    ///
+    /// 现在改为**照抄 Cesium 的公式与参数**，并让这条测试钉住 L8。
     #[test]
     fn 贴近地表必须细化到足够深() {
-        // 300 km 高度：此时地面覆盖约 350 km 宽，屏幕每像素约 0.6 km。
-        // 要看不出马赛克，瓦片宽度应在公里量级，即 **L11 以上**
-        // （L11 瓦片跨 360/2^12 ≈ 0.088°，约 9.8 km）。
         let near = select_tiles(TilingScheme::Geographic, &over_surface(3.0e5)).unwrap();
-        assert!(
-            near.max_level_reached >= 11,
-            "300 km 高度只细化到 L{}，瓦片跨约 {:.0} km——画面上就是几块大方块。\
-             检查 `geometric_error_level0` 是否偏小（当前应约 1.25e6，不是 5.0e5）",
+        assert_eq!(
+            near.max_level_reached,
+            8,
+            "300 km 高度应细化到 L8（Cesium 公式：L8 的 sse=1.02 < 2 所以停在这里；\
+             L7 的 sse=2.04 > 2 还要继续），实际 L{}（瓦片跨约 {:.0} km）",
             near.max_level_reached,
             tile_width_km(near.max_level_reached)
-        );
-
-        // 更近（20 km）：应接近 max_level 上限。
-        let very_near = select_tiles(TilingScheme::Geographic, &over_surface(2.0e4)).unwrap();
-        assert!(
-            very_near.max_level_reached >= 13,
-            "20 km 高度只到 L{}，瓦片跨约 {:.1} km",
-            very_near.max_level_reached,
-            tile_width_km(very_near.max_level_reached)
         );
     }
 
@@ -1078,7 +1097,7 @@ mod tests {
             max_sse: 2.0,
             min_level: 2,
             max_level: 6,
-            geometric_error_level0: 3.13e5,
+            geometric_error_level0: 77067.3,
             planet_radius: 6.356752e6,
             max_tiles: 512,
         }

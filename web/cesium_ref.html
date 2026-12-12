@@ -78,48 +78,52 @@ viewer.imageryLayers.addImageryProvider(gaode);
 // 固定机位：与 earth_rs 的 `?view=lon,lat,heading,pitch,range` 对齐。
 // 固定机位。
 //
-// # pitch 的换算（一次说清）
+// # 为什么用 ECEF 而不是 lon/lat/pitch/range
 //
-// - earth_rs `OrbitCamera.pitch`：相机相对中心的**高度角**，
-//   π/2（90°）= 正上方垂直下视。
-// - Cesium `camera.pitch`：视线与局部水平面的夹角，
-//   -π/2（-90°）= 垂直下视，0 = 平视。
+// 早先这里按 `range·cos(pitch)` 反推相机位置，结果地球只露出画面底部
+// 一小块——**整个「和 Cesium 对比」的基准其实是错的**，此前所有对比
+// 结论都不可信。
 //
-// 两者是**互补**关系，所以 `cesiumPitch = -(90° - earthPitch)` 不对，
-// 正确的是：
+// 起因是两边对 pitch 的定义不同（earth_rs 是俯角，Cesium 的
+// `camera.pitch` 是视线仰角且符号相反），换算必然引入误差；而
+// `setView` 与 `lookAt` 叠加、`lookAt` 遇地表目标会自动抬高相机，
+// 又各自带来额外偏差。实测 `lookAt` 传 -20° 得 -67.22°、传 -80°
+// 得 -86.42°，差值从 47° 变到 6°，完全非线性。
 //
-//     cesiumPitch = earthPitch - 90°      // earth 90 → 0 ✗
-//
-// 实测校验（`tools/calibrate_cesium.py`）：earth 60° 时若传 -60°，
-// Cesium 报 camera.pitch = -60°，画面俯视 30°——与 earth_rs 的
-// 「高度角 60° = 俯视 30°」一致。所以：
-//
-//     cesiumPitch = -earthPitch            // earth 60 → -60 ✓
-//
-// # 为什么不用 lookAt
-//
-// `lookAt(target, HeadingPitchRange)` 在目标是地表时会抬高相机以避免
-// 钻地，导致实际 pitch 与传入值不成比例：传 -20° 得 -67.22°、传 -80°
-// 得 -86.42°（差值 47° → 6°，非线性）。`setView` 直接写姿态，可控。
-const cesiumPitch = Cesium.Math.toRadians(-ourPitch);
+// 正确做法：**从 earth_rs 直接导出相机的 ECEF 位置与视线方向**
+// （`camera_ecef()`），原样塞给 Cesium。没有任何换算，就不可能出错。
+const q = new URLSearchParams(location.search);
+const eyeArr = (q.get('eye') || '').split(',').map(Number);
+const fwdArr = (q.get('forward') || '').split(',').map(Number);
 
-// 相机位置：在目标点的局部 ENU 系里，沿 +up 抬 `range·sin(pitch)`、
-// 沿 -north 退 `range·cos(pitch)`，这样相机到目标点的距离恰为 `range`。
-// 直接算 ECEF 而不是靠 Cesium 的 `headingPitchRangeToOffset`，
-// 是为了让「range 语义」与 earth_rs 完全一致（到视线中心的距离）。
-const target = Cesium.Cartesian3.fromDegrees(lon, lat, 0);
-const enu = Cesium.Transforms.eastNorthUpToFixedFrame(target);
-const pitchRad = Cesium.Math.toRadians(ourPitch);
-const offsetLocal = new Cesium.Cartesian3(
-  0,
-  -range * Math.cos(pitchRad),
-  range * Math.sin(pitchRad)
-);
-const eye = Cesium.Matrix4.multiplyByPoint(enu, offsetLocal, new Cesium.Cartesian3());
-viewer.camera.setView({
-  destination: eye,
-  orientation: { heading: 0, pitch: cesiumPitch, roll: 0 },
-});
+if (eyeArr.length === 3 && eyeArr.every(Number.isFinite) &&
+    fwdArr.length === 3 && fwdArr.every(Number.isFinite)) {
+  // 有 ECEF 就精确复现。
+  const eye = new Cesium.Cartesian3(eyeArr[0], eyeArr[1], eyeArr[2]);
+  const dir = new Cesium.Cartesian3(fwdArr[0], fwdArr[1], fwdArr[2]);
+  Cesium.Cartesian3.normalize(dir, dir);
+  viewer.camera.setView({
+    destination: eye,
+    orientation: { direction: dir, up: Cesium.Cartesian3.ZERO },
+  });
+  // `up` 给 0 向量时 Cesium 会用 `direction` 推导一个正交的 up，
+  // 这正是我们要的「只知道看哪里」的语义。
+} else {
+  // 没给 ECEF 时的兜底：按 lon/lat/pitch/range 粗定位（仅供人眼看，
+  // **不要**用它做对比判据）。
+  const lon = Number(q.get('lon') ?? 116.39);
+  const lat = Number(q.get('lat') ?? 39.91);
+  const rng = Number(q.get('range') ?? 1.2e7);
+  const pitchDeg = Number(q.get('pitch') ?? 60);
+  viewer.camera.setView({
+    destination: Cesium.Cartesian3.fromDegrees(lon, lat, rng),
+    orientation: {
+      heading: 0,
+      pitch: Cesium.Math.toRadians(-(90 - pitchDeg)),
+      roll: 0,
+    },
+  });
+}
 
 // 诊断：把当前层级与瓦片统计暴露给自动化脚本。
 window.__cesiumDiag = () => {
@@ -128,10 +132,19 @@ window.__cesiumDiag = () => {
   const surf = scene.globe._surface;
   const walk = (t, out) => {
     if (!t) return;
-    if (t.dataUsed) out.push([t._level, t._x, t._y]);
+    // **用 `_level` 判定，不是 `dataUsed`**。
+    // 实测 Cesium 1.146 的 QuadtreeTile 没有 `dataUsed` 字段
+    // （字段是 `_level/_x/_y/_rectangle/_southwestChild...`），
+    // 早先用 `t.dataUsed` 过滤，结果永远取到 0 个瓦片。
+    if (t._level !== undefined) out.push([t._level, t._x, t._y]);
     if (t.children) for (const c of t.children) walk(c, out);
   };
-  try { walk(surf._tilesToRender?.[0] ?? null, tiles); } catch (e) {}
+  // **遍历全部渲染瓦片**。早先只 walk 了 `_tilesToRender[0]`，
+  // 取到的层级分布严重失真（只有一条链），据此得出的「Cesium 到 L8」
+  // 结论不可信。
+  try {
+    for (const r of (surf._tilesToRender ?? [])) walk(r, tiles);
+  } catch (e) {}
   return {
     rendered: scene.globe._surface._tilesToRender?.length ?? 0,
     tiles,

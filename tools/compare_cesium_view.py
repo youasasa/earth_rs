@@ -84,7 +84,8 @@ CESIUM_TILES_JS = """
     const out = [];
     const walk = (t, d) => {
       if (!t || d > 30) return;
-      if (t._level !== undefined && t.dataUsed) out.push([t._level, t._x, t._y]);
+      // 用 `_level` 判定：Cesium 1.146 的 QuadtreeTile 没有 `dataUsed` 字段。
+      if (t._level !== undefined) out.push([t._level, t._x, t._y]);
       for (const c of (t.children || [])) walk(c, d + 1);
     };
     for (const r of (s._tilesToRender || [])) walk(r, 0);

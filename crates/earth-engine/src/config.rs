@@ -84,7 +84,7 @@ impl TileLodConfig {
             min_level: 2,
             max_level: 14,
             segments: TileSegments::default(),
-            geometric_error_level0: 3.13e5,
+            geometric_error_level0: 77067.3,
             max_tiles: 1024,
             atlas: Some(AtlasConfig::desktop()),
         }
@@ -553,7 +553,7 @@ mod tests {
         // 几何误差基准必须为正的有限数。这里用一个**非正**的值验证拒绝
         // （早先误写成 0，被批量替换脚本改成了合法的 3.13e5，测试失效）。
         let bad_ge = TileLodConfig {
-            geometric_error_level0: 0.0,
+            geometric_error_level0: 77067.3,
             ..TileLodConfig::desktop()
         };
         assert!(bad_ge.validate().is_err());

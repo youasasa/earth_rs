@@ -110,6 +110,7 @@ import init, {
   load_tileset, pending_tiles3d, deliver_tiles3d, fail_tiles3d,
   tileset_base_url, tiles3d_stats, camera_state,
   set_starfield, set_sun_time, probe_gpu_error, set_view, visible_tiles_json,
+  camera_ecef, mosaic_fail_stats, imagery_pending_diag,
 } from './pkg/earth_viewer_wasm.js';
 
 // ES module 的 import 只在本模块作用域可见，CDP / 控制台拿不到。
@@ -126,6 +127,25 @@ window.__earthWheel = wheel;
 // （旋转惯性/俯仰顶格）污染下一个手势。
 window.__earthSetView = (lon, lat, heading, pitch, range) => {
   try { return set_view(lon, lat, heading, pitch, range); } catch (e) { return false; }
+};
+// 相机 ECEF：给 `cesium_ref.html` 做严格同机位对比用（不做任何换算）。
+window.__earthEcef = () => {
+  try { return JSON.parse(camera_ecef()); } catch (e) { return { error: String(e) }; }
+};
+// 在线影像统计（下载/投递/失败/缓存），诊断「低清占位不消失」用。
+window.__earthOnline = () => {
+  try { return JSON.parse(online_stats()); } catch (e) { return { error: String(e) }; }
+};
+// pending_imagery 的**实际返回**：数量与入参 max。
+window.__earthPending = (n) => {
+  try { const l = JSON.parse(pending_imagery(n ?? 8)); return { n: l.length, sample: l.slice(0,3) }; }
+  catch (e) { return { error: String(e) }; }
+};
+window.__earthPendingDiag = () => {
+  try { return JSON.parse(imagery_pending_diag()); } catch (e) { return { error: String(e) }; }
+};
+window.__earthMosaicFails = () => {
+  try { return JSON.parse(mosaic_fail_stats()); } catch (e) { return { error: String(e) }; }
 };
 window.__earthTiles = () => {
   try { return JSON.parse(visible_tiles_json()); } catch (e) { return []; }

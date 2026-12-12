@@ -132,6 +132,22 @@ impl DeliveredTileSource {
         }
     }
 
+    /// 当前「请求中」标记的数量（诊断用）。
+    ///
+    /// 这个数长期不降说明有请求发出去了但既没投递也没失败——标记
+    /// 清不掉，`mark_requested_xyz` 会一直返回 `false`，新请求发不出去。
+    /// 表现为 `started=0` 且画面缺块，无任何报错。
+    pub fn requested_xyz_count(&self) -> usize {
+        self.requested_xyz.lock().map(|r| r.len()).unwrap_or(0)
+    }
+
+    /// 清空全部「请求中」标记（诊断/兜底用）。
+    pub fn clear_all_requested_xyz(&self) {
+        if let Ok(mut r) = self.requested_xyz.lock() {
+            r.clear();
+        }
+    }
+
     /// 已成功交付总数。
     pub fn delivered_count(&self) -> u64 {
         self.delivered.load(Ordering::Relaxed)

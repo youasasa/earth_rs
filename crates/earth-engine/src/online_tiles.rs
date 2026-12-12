@@ -186,6 +186,73 @@ fn bilinear_clamped(img: &RgbaImage, x: f64, y: f64) -> [u8; 4] {
 /// `extent` 是该 Geographic 瓦片的经纬度矩形（弧度）；输出 `out_size`
 /// 边长的正方形图，交给 `TileAtlas::write_slot_image` 自动缩放。
 /// 输出采用与整幅底图一致的约定：**左→右经度递增，上→下纬度递减**。
+/// **`imagery_requests` 与 `mercator_tile_range` 必须给出同一组瓦片。**
+///
+/// # 为什么这条重要
+///
+/// Web 端拼 mosaic 的流程是：
+///
+/// 1. `imagery_requests(geo)` → `plan`，据此**下载**；
+/// 2. `mercator_tile_range(extent)` → `range`，据此**拼图**。
+///
+/// 两者只要有一处不一致，拼出来的大图就有 region 没被填——而
+/// `Mosaic::new` 对缺失瓦片填的是**不透明黑**，画面上就是纯黑方块。
+/// 这个错误不会报任何异常，只会「图上有块黑的」。
+///
+/// 所以两者必须由同一个函数产生。这条测试钉住「张数一致、坐标一致」。
+#[test]
+fn 请求计划与拼图范围必须一致() {
+    use earth_streaming::{mercator_tile_range, zoom_for_geographic_level};
+    // 覆盖低纬到高纬、跨 0° 经线、极区附近，确保边界算法都被走到。
+    let cases = [
+        (2u32, 2u32, 1u32), // 低纬
+        (6, 105, 46),       // 北京
+        (6, 63, 32),        // 跨 0° 经线（西经/东经交界）
+        (8, 0, 0),          // 西南角（经度 -180、极南）
+        (8, 511, 255),      // 东北角（极北）
+        (10, 836, 380),     // 深层级
+    ];
+    for (level, x, y) in cases {
+        let tile = TileId {
+            scheme: earth_streaming::TilingScheme::Geographic,
+            level,
+            x,
+            y,
+        };
+        let rect = crate::tiles::geographic_rect(tile).unwrap();
+        let extent = extent_from_rect(rect).unwrap();
+        let plan = imagery_requests(tile, 18).unwrap();
+        let zoom = plan.first().expect("至少一张").zoom;
+        assert_eq!(
+            u32::from(zoom),
+            zoom_for_geographic_level(level).unwrap(),
+            "L{level} 的 zoom 应为 level+1"
+        );
+        let range = match mercator_tile_range(extent, u32::from(zoom)) {
+            Ok(r) => r,
+            Err(e) => panic!(
+                "L{level}({x},{y}) rect 西{:.3} 东{:.3} 南{:.3} 北{:.3} zoom={zoom} 失败：{e:?}",
+                rect.west.to_degrees(),
+                rect.east.to_degrees(),
+                rect.south.to_degrees(),
+                rect.north.to_degrees()
+            ),
+        };
+        let mut from_plan: Vec<(u32, u32)> = plan.iter().map(|t| (t.x, t.y)).collect();
+        let mut from_range: Vec<(u32, u32)> = range.xyz_pairs().collect();
+        from_plan.sort_unstable();
+        from_range.sort_unstable();
+        assert_eq!(
+            from_plan,
+            from_range,
+            "L{level}({x},{y}) 的请求计划与拼图范围不一致——\
+             拼图会出现未填充的纯黑 region（plan {} 张 / range {} 张）",
+            from_plan.len(),
+            from_range.len()
+        );
+    }
+}
+
 pub fn reproject_to_geographic(
     mosaic: &Mosaic,
     extent: GeoExtent,
