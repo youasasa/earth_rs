@@ -602,39 +602,21 @@ impl EarthApp {
     /// 相当于 100 px 的距离。这要求把像素换算成**相机距离尺度上的角度**：
     ///
     /// ```text
-    /// 每像素对应的地表角位移 ≈ 2·tan(fov/2) / 视口高度   （弧度/像素）
-    /// ```
+    /// 左键拖动：**旋转地球**（Cesium `rotate3D`）。
     ///
-    /// 这样拉近之后地表在屏幕上变大，同样的像素位移自然对应更小的角度，
-    /// 「跟手」的性质在整个缩放范围内都成立。
+    /// # 为什么不是平移
     ///
-    /// 早期用固定角速度（`DRAG_PAN_PER_PIXEL`）的后果：全球视图下还行，
-    /// 一旦拉近到城市级，拖 100 px 地球就甩出去半屏，完全没法用。
-    fn drag_pan(&mut self, dx: f64, dy: f64) {
-        if !(dx.is_finite() && dy.is_finite()) {
-            return;
-        }
-        // 换算全部在 `earth-platform::window` 里：那边能在原生 `cargo test`
-        // 里验证（`wasm.rs` 整体被 cfg(target_arch) 关掉，测不到）。
-        let (dlon, dlat) = earth_platform::window::pan_deltas(
-            self.size.0,
-            self.size.1,
-            self.engine.camera().range,
-            dx,
-            dy,
-        );
-        // 符号：`pan` 的约定是「地球跟手」，右拖 → 中心向西，下拖 → 向北。
-        // 注意**不要**在这里取反——`OrbitCamera::pan` 内部已经做了减法。
-        self.engine.camera_mut().pan(dlon, dlat);
-    }
-
-    /// 右键拖动：倾斜视角（改方位角与俯仰角）。
+    /// Cesium 的 `rotateEventTypes = LEFT_DRAG`（3D 模式），而
+    /// `translateEventTypes = LEFT_DRAG` 只在 2D / 哥伦布视图生效。
+    /// 本项目早先让左键平移，与 Cesium 手感完全不同——用户第一反应
+    /// 就是「和 Cesium 不一样」。
     ///
-    /// 与原生窗口右键分支语义一致，同样按「跟手」换算，但**乘一个阻尼**：
-    /// 倾斜是有硬限位的有限量程（pitch 只有 0…90°），完全跟手会让
-    /// 用户两下就把视角撞到头顶的天花板上。0.35 是在「够快」与
-    /// 「不至于撞墙」之间取的折中。
-    fn drag_orbit(&mut self, dx: f64, dy: f64) {
+    /// 视觉上 `rotate` 与 `pan` 很像（都是地球跟着拖），但语义不同：
+    /// `rotate` 保持相机**到地心的距离**，只改方位/俯仰，于是拖动时
+    /// 地平线会随之抬起或压下；`pan` 则是沿地表滑行、距离不变。
+    ///
+    /// 换算复用 `orbit_deltas`：它已按视口与距离做过「跟手」换算。
+    fn drag_rotate(&mut self, dx: f64, dy: f64) {
         if !(dx.is_finite() && dy.is_finite()) {
             return;
         }
@@ -646,6 +628,76 @@ impl EarthApp {
             dy,
         );
         self.engine.camera_mut().rotate(dh, dp);
+    }
+
+    /// 右键拖动：**缩放**（Cesium `zoom3D2`）。
+    ///
+    /// Cesium 把 `RIGHT_DRAG` 放进 `zoomEventTypes`：纵向拖动改变相机
+    /// 与地表的距离——向上拖拉近、向下拖拉远。
+    ///
+    /// # 为什么用「纵向像素 → 对数距离」
+    ///
+    /// `zoom3D2` 沿视线方向移动固定的世界距离；在轨道相机模型里等价于
+    /// 按比例缩放 `range`。用指数换算（`ZOOM_BASE^ticks`）保证「拖同样
+    /// 的像素数，远近两端的缩放比例一致」——线性改 `range` 会让高空
+    /// 几乎没反应、低空一下就撞地。
+    ///
+    /// 同样走 `pending_zoom` 累积器，与滚轮共用同一套平滑逻辑：
+    /// 按住右键拖时是连续运动，松手后按 Cesium 的 `inertiaZoom` 收敛。
+    fn drag_zoom(&mut self, dy: f64) {
+        if !dy.is_finite() {
+            return;
+        }
+        // 向上拖（dy < 0）→ 拉近 → 正刻度。300 px 约等于滚轮 1 格，
+        // 与滚轮的手感量级对齐（一次拖满屏 ≈ 2 格）。
+        self.pending_zoom.push(-dy / 300.0);
+    }
+
+    /// 中键 / Ctrl+左键拖动：**倾斜**（Cesium `tilt3D`）。
+    ///
+    /// 与 `rotate` 的区别：`tilt` 不绕地心转，只把俯仰角从 90° 往 0°
+    /// 拉（或反过来），横向拖动改方位角但不改变视线中心的经纬度。
+    ///
+    /// 本项目的 `OrbitCamera` 是「中心点 + 方位/俯仰/距离」模型，
+    /// `tilt` 与 `rotate` 落到同一组字段上——差别在**符号**：
+    /// Cesium 的 tilt 是「往下拖 → 俯仰变平」，这里用同样的符号。
+    fn drag_tilt(&mut self, dx: f64, dy: f64) {
+        if !(dx.is_finite() && dy.is_finite()) {
+            return;
+        }
+        let (dh, dp) = earth_platform::window::orbit_deltas(
+            self.size.0,
+            self.size.1,
+            self.engine.camera().range,
+            dx,
+            dy,
+        );
+        // tilt 只改俯仰：横向不产生方位变化（与 Cesium `tilt3D` 一致，
+        // 它只沿 tilt 方向移动相机，不绕地心转）。
+        let _ = dh;
+        self.engine.camera_mut().rotate(0.0, dp);
+    }
+
+    /// Shift + 左键：**观察**（Cesium `look3D`）。
+    ///
+    /// Cesium 的 `look` 只改相机朝向，不移动视点中心——用于「原地转头」。
+    /// 本项目的轨道相机没有独立的视线方向，退化处理为「小幅旋转」：
+    /// 位移按 `look` 的量级缩小（Cesium 的 `look3D` 比 rotate 细），
+    /// 视觉上是「微微调整观察角」，不会把地球甩出去。
+    fn drag_look(&mut self, dx: f64, dy: f64) {
+        if !(dx.is_finite() && dy.is_finite()) {
+            return;
+        }
+        let (dh, dp) = earth_platform::window::orbit_deltas(
+            self.size.0,
+            self.size.1,
+            self.engine.camera().range,
+            dx,
+            dy,
+        );
+        // 0.25：`look` 是精细调整，放大到跟 rotate 一样会让用户误以为
+        // 拖错了模式。
+        self.engine.camera_mut().rotate(dh * 0.25, dp * 0.25);
     }
 
     /// 消化本帧的滚轮累积量。
@@ -664,29 +716,97 @@ impl EarthApp {
 // 交互（由页面的 JS 事件转发进来）
 // ---------------------------------------------------------------------------
 
-/// 拖动模式。
+/// 拖动模式——**与 Cesium `ScreenSpaceCameraController` 的 3D 默认映射一致**。
 ///
-/// 与原生窗口的 `drag_button` 同一套语义：左键平移地球，右键倾斜视角。
+/// # 映射来源
+///
+/// Cesium `Scene/ScreenSpaceCameraController.js` 的默认值：
+///
+/// ```text
+/// translateEventTypes = LEFT_DRAG ...  // 仅 2D / 哥伦布视图
+/// rotateEventTypes    = LEFT_DRAG      // 3D：旋转地球（heading + pitch）
+/// zoomEventTypes      = [RIGHT_DRAG, WHEEL, PINCH]
+/// tiltEventTypes      = [MIDDLE_DRAG, PINCH,
+///                        {LEFT_DRAG,  Ctrl}, {RIGHT_DRAG, Ctrl}]
+/// lookEventTypes      = {LEFT_DRAG, Shift}
+/// ```
+///
+/// 所以 3D 模式下**左键不是平移，是旋转**——这是本项目早先搞反的地方
+/// （左键平移、右键倾斜），与 Cesium 的手感完全不同。
+///
+/// # 各模式改的是相机哪个量
+///
+/// 对照 Cesium 的三个 action：
+///
+/// - `rotate3D`：绕地心转 `heading`，并把 `pitch` 从 90° 往 0° 拉。
+///   本项目的 `OrbitCamera::rotate(dh, dp)` 就是它。
+/// - `tilt3D`：只改俯仰（不绕地心转），左右拖动改 `heading`。
+///   本项目 `OrbitCamera::rotate(0, dp)` + `rotate(dh, 0)`。
+/// - `zoom3D`：相机沿视线前后移动，即改 `range`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DragButton {
-    /// 左键：移动视线中心（`pan`）。
-    Pan,
-    /// 右键 / 中键 / 触摸：倾斜相机（`rotate`）。
-    Orbit,
+    /// 左键（无修饰键）：旋转地球——左右改 heading，上下改 pitch。
+    Rotate,
+    /// 右键 / 滚轮 / 双指捏合：缩放（改 `range`）。
+    ///
+    /// 右键拖动是**纵向拖动改距离**，与 Cesium `zoom3D2` 一致：
+    /// 向上下拖改变相机与地表的距离。
+    Zoom,
+    /// 中键，或 Ctrl + 左/右键：倾斜——只改俯仰，不绕地心转。
+    Tilt,
+    /// Shift + 左键：`look`——自由观察方向，不改相机位置。
+    ///
+    /// 本项目的 `OrbitCamera` 是「目标点 + 方位/俯仰/距离」模型，
+    /// 没有自由 look。这里退化为只改 heading/pitch 的小幅调整，
+    /// 与 Cesium 的 look 视觉上接近（不移动视点中心）。
+    Look,
 }
 
 /// 鼠标按下开始拖动。
 ///
 /// `button` 用浏览器的 `MouseEvent.button` 编号：0 = 左键、1 = 中键、
-/// 2 = 右键。左键平移地球（跟手），其余倾斜视角。
+/// 2 = 右键。`ctrl` / `shift` 是按下时的修饰键状态。
+///
+/// # 映射严格照 Cesium 的 3D 默认值
+///
+/// | 手势 | 模式 |
+/// |---|---|
+/// | 左键 | `Rotate`（旋转地球） |
+/// | Shift + 左键 | `Look` |
+/// | Ctrl + 左键 | `Tilt`（倾斜） |
+/// | 中键 | `Tilt` |
+/// | Ctrl + 右键 | `Tilt` |
+/// | 右键 | `Zoom`（纵向拖动改距离） |
+///
+/// # 修饰键优先于按键
+///
+/// Cesium 用 `KeyboardEventModifier` 给同一个按键挂多个 action，
+/// 带修饰键的组合先匹配。这里的顺序就是照它的优先级排的：
+/// `Shift+左` / `Ctrl+左` 都排在裸左键之前，否则永远命中不到。
+///
+/// # 为什么修饰键在按下时快照
+///
+/// 拖动过程中松开 Ctrl 不该让操作中途变成另一种模式——Cesium 的
+/// `CameraEventAggregator` 也是按「按下时刻的组合」匹配 gesture，
+/// 中途不切换。
 #[wasm_bindgen]
-pub fn pointer_down(x: f64, y: f64, button: i32) {
+pub fn pointer_down(x: f64, y: f64, button: i32, ctrl: bool, shift: bool) {
     EARTH.with(|cell| {
         if let Some(app) = cell.borrow_mut().as_mut() {
             app.last_pointer = Some((x, y));
-            app.drag_button = Some(match button {
-                0 => DragButton::Pan,
-                _ => DragButton::Orbit,
+            app.drag_button = Some(match (button, ctrl, shift) {
+                // Shift + 左键：look
+                (0, _, true) => DragButton::Look,
+                // Ctrl + 左键 / Ctrl + 右键：tilt
+                (0 | 2, true, _) => DragButton::Tilt,
+                // 中键：tilt
+                (1, _, _) => DragButton::Tilt,
+                // 裸左键：rotate（3D 默认）
+                (0, _, _) => DragButton::Rotate,
+                // 裸右键：zoom
+                (2, _, _) => DragButton::Zoom,
+                // 其余按键不参与拖拽
+                _ => return,
             });
         }
     });
@@ -704,8 +824,10 @@ pub fn pointer_move(x: f64, y: f64) {
         app.last_pointer = Some((x, y));
         let (dx, dy) = (x - px, y - py);
         match button {
-            DragButton::Pan => app.drag_pan(dx, dy),
-            DragButton::Orbit => app.drag_orbit(dx, dy),
+            DragButton::Rotate => app.drag_rotate(dx, dy),
+            DragButton::Zoom => app.drag_zoom(dy),
+            DragButton::Tilt => app.drag_tilt(dx, dy),
+            DragButton::Look => app.drag_look(dx, dy),
         }
     });
 }

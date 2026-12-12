@@ -39,23 +39,60 @@ pub enum DragKind {
     Orbit,
     /// 平移地球（移动视线中心，看到不同大陆）。
     ///
-    /// 对应 VSG 的**中键/右键**，以及**触摸单指拖拽**
-    /// （手指往右划，地球就往右走）。
+    /// **触摸单指拖拽**用它（手指往右划，地球就往右走）。
+    ///
+    /// 鼠标上它对应 Cesium 的 `translateEventTypes`，而那组绑定
+    /// **只在 2D / 哥伦布视图生效**——3D 地球没有鼠标平移。
     Pan,
+    /// 缩放（沿视线前后移动，改相机到地表的距离）。
+    ///
+    /// Cesium `zoomEventTypes` 里的 `RIGHT_DRAG` / `WHEEL` / `PINCH`。
+    /// 纵向拖动改距离。
+    Zoom,
+    /// 倾斜（只改俯仰角，不绕地心转）。
+    ///
+    /// Cesium `tiltEventTypes` 里的 `MIDDLE_DRAG` / `Ctrl+LEFT` / `Ctrl+RIGHT`。
+    Tilt,
+    /// 自由观察（只改朝向，不移动视点中心）。
+    ///
+    /// Cesium `lookEventTypes` 的 `Shift+LEFT`。
+    Look,
 }
 
 impl DragKind {
-    /// 鼠标按键到拖拽语义的映射，按 **VSG 的默认惯例**。
+    /// 鼠标按键到拖拽语义的映射，按 **Cesium `ScreenSpaceCameraController`
+    /// 的 3D 默认值**。
     ///
-    /// 平台层可以直接用（各平台都只有「左中右」三个概念），但它放在
-    /// SDK 里是为了让三端行为一致——否则一端改了映射，另一端不会跟着变。
+    /// # 为什么改掉了原来的 VSG 惯例
+    ///
+    /// 早先这里是照 VSG 的「左键 Orbit、中键/右键 Pan」。但本项目定位是
+    /// **行为学 Cesium**（结构才学 VSG），而 Cesium 的 3D 默认是：
+    ///
+    /// ```text
+    /// rotateEventTypes = [LEFT_DRAG]
+    /// zoomEventTypes   = [RIGHT_DRAG, WHEEL, PINCH]
+    /// tiltEventTypes   = [MIDDLE_DRAG, PINCH, Ctrl+LEFT, Ctrl+RIGHT]
+    /// lookEventTypes   = [Shift+LEFT]
+    /// ```
+    ///
+    /// 两者的**右键行为直接冲突**（VSG 是平移，Cesium 是缩放），而右键
+    /// 是最常用的操作之一。既然对标 Cesium，就应该以 Cesium 为准。
+    ///
+    /// 注意：Cesium 的 `translateEventTypes = LEFT_DRAG` **只在 2D /
+    /// 哥伦布视图生效**，3D 下左键是 rotate。所以这里没有 Pan 分支——
+    /// 三维地球不需要「平移」，拖动地球本质就是旋转。
     ///
     /// 触摸不要用这个函数：触摸只有「手指」，语义由 [`Self::for_touch`]
     /// 决定。
     pub fn for_mouse_button(button: MouseButtonKind) -> Option<Self> {
         match button {
+            // Cesium 3D：左键 = 旋转地球。
             MouseButtonKind::Left => Some(Self::Orbit),
-            MouseButtonKind::Middle | MouseButtonKind::Right => Some(Self::Pan),
+            // Cesium 3D：右键 = 缩放（这里是「纵向拖动改距离」，
+            // 由 `InputController` 区分纵向分量）。
+            MouseButtonKind::Right => Some(Self::Zoom),
+            // Cesium 3D：中键 = 倾斜（改俯仰）。
+            MouseButtonKind::Middle => Some(Self::Tilt),
             MouseButtonKind::Other => None,
         }
     }
@@ -128,24 +165,59 @@ mod tests {
 
     /// 鼠标映射必须是 VSG 惯例：左键转视角、中/右键平移。
     ///
-    /// 这条曾经是反的（左键平移、右键倾斜）。改回 VSG 是因为它是本项目
-    /// 在结构上的对标对象。
+    /// **鼠标映射必须与 Cesium `ScreenSpaceCameraController` 的 3D 默认
+    /// 值逐条一致。**
+    ///
+    /// # 这条守护的是一次方向性错误
+    ///
+    /// 早先这里照 VSG 的「左键 Orbit、中键/右键 Pan」，理由是「结构上
+    /// 对标 VSG」。但本项目是**结构学 VSG、行为学 Cesium**——操作手感
+    /// 属于行为，应该跟着 Cesium 走。用户第一反应就是「和 Cesium 不
+    /// 一样」，说明这个取舍错了。
+    ///
+    /// Cesium 的 3D 默认（`Scene/ScreenSpaceCameraController.js`）：
+    ///
+    /// ```text
+    /// rotateEventTypes = [LEFT_DRAG]
+    /// zoomEventTypes   = [RIGHT_DRAG, WHEEL, PINCH]
+    /// tiltEventTypes   = [MIDDLE_DRAG, PINCH, Ctrl+LEFT, Ctrl+RIGHT]
+    /// lookEventTypes   = [Shift+LEFT]
+    /// ```
+    ///
+    /// 注意 **3D 下没有鼠标平移**：`translateEventTypes = LEFT_DRAG`
+    /// 只在 2D / 哥伦布视图生效。所以这里不该出现 `Pan`。
     #[test]
-    fn 鼠标映射遵循vsg惯例() {
+    fn 鼠标映射遵循cesium默认() {
         assert_eq!(
             DragKind::for_mouse_button(MouseButtonKind::Left),
-            Some(DragKind::Orbit)
+            Some(DragKind::Orbit),
+            "Cesium 3D：左键 = rotate（旋转地球）"
         );
         assert_eq!(
             DragKind::for_mouse_button(MouseButtonKind::Middle),
-            Some(DragKind::Pan)
+            Some(DragKind::Tilt),
+            "Cesium 3D：中键 = tilt（改俯仰）"
         );
         assert_eq!(
             DragKind::for_mouse_button(MouseButtonKind::Right),
-            Some(DragKind::Pan)
+            Some(DragKind::Zoom),
+            "Cesium 3D：右键 = zoom（纵向拖动改距离）—— 不是平移"
         );
         // 其余按键不参与拖拽，必须返回 None 而不是猜一个。
         assert_eq!(DragKind::for_mouse_button(MouseButtonKind::Other), None);
+
+        // 3D 地球不该有鼠标平移：Cesium 的 translate 只给 2D/哥伦布。
+        for b in [
+            MouseButtonKind::Left,
+            MouseButtonKind::Middle,
+            MouseButtonKind::Right,
+        ] {
+            assert_ne!(
+                DragKind::for_mouse_button(b),
+                Some(DragKind::Pan),
+                "{b:?} 不该映射到 Pan：3D 下 Cesium 没有鼠标平移"
+            );
+        }
     }
 
     /// 触摸单指是平移（拖着地球走），不是左键的 Orbit。

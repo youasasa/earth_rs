@@ -125,6 +125,44 @@ impl InputController {
                         )),
                         ..Default::default()
                     },
+                    // 右键拖动 = 缩放（Cesium `zoom3D2`）。
+                    //
+                    // 只用**纵向**分量：Cesium 的 `zoom3D2` 也是沿视线
+                    // 移动，横向拖动没有意义。`300 px ≈ 1 格`，与滚轮
+                    // 一次的量级对齐（拖满一屏约 2 格）。
+                    // 纵向为 0（纯横向拖动）时不产生操作：
+                    // 否则会得到一个 `zoom: Some(1.0)` 的空操作，
+                    // 让「有没有交互」的判断失真（也被测试抓过）。
+                    DragKind::Zoom if dy == 0.0 => CameraDelta::default(),
+                    DragKind::Zoom => CameraDelta {
+                        zoom: Some(super::math::scroll_to_zoom_factor(-dy / 300.0)),
+                        ..Default::default()
+                    },
+                    // 中键 / Ctrl+拖动 = 倾斜（Cesium `tilt3D`）。
+                    //
+                    // 只改俯仰，不绕地心转——所以横向分量丢弃。
+                    // 同 Zoom：纵向为 0 时不产生操作，避免空的
+                    // `rotate: Some((0, 0))` 污染「有没有交互」的判断。
+                    DragKind::Tilt if dy == 0.0 => CameraDelta::default(),
+                    DragKind::Tilt => {
+                        let d =
+                            super::math::orbit_deltas(ctx.width, ctx.height, ctx.range, 0.0, dy);
+                        CameraDelta {
+                            rotate: Some(DVec2::new(0.0, d.y)),
+                            ..Default::default()
+                        }
+                    }
+                    // Shift+左键 = look（Cesium `look3D`）。
+                    //
+                    // 本项目没有独立的视线方向，退化为小幅旋转：
+                    // 0.25 让它在视觉上比 rotate 细，符合 look 的定位。
+                    DragKind::Look => {
+                        let d = super::math::orbit_deltas(ctx.width, ctx.height, ctx.range, dx, dy);
+                        CameraDelta {
+                            rotate: Some(DVec2::new(d.x * 0.25, d.y * 0.25)),
+                            ..Default::default()
+                        }
+                    }
                 }
             }
             InputEvent::DragEnd => {
@@ -410,6 +448,83 @@ mod tests {
         assert!(
             c.handle(InputEvent::drag_move(300.0, 300.0), ctx())
                 .is_noop()
+        );
+    }
+
+    /// **右键拖动（`Zoom`）只吃纵向分量，且方向正确。**
+    ///
+    /// # 为什么必须只吃纵向
+    ///
+    /// Cesium 的 `zoom3D2` 是「相机沿视线前后移动」，横向拖动没有对应
+    /// 的物理意义。若把 dx 也算进去，斜着拖就会出现「缩放+旋转」混合，
+    /// 手感非常怪。
+    ///
+    /// # 方向
+    ///
+    /// 向上拖（dy < 0）→ 拉近 → 倍率 < 1。`zoom3D2` 里向上拖也是靠近。
+    #[test]
+    fn 右键拖动只缩放且方向正确() {
+        let mut c = InputController::new();
+        c.handle(InputEvent::drag_start(DragKind::Zoom, 100.0, 300.0), ctx());
+        let d = c.handle(InputEvent::drag_move(100.0, 200.0), ctx());
+        let f = d.zoom.expect("右键纵向拖动应产生 zoom");
+        assert!(f < 1.0, "向上拖应拉近（倍率 < 1），实际 {f}");
+        assert!(d.rotate.is_none(), "Zoom 不该产生旋转");
+        assert!(d.pan.is_none(), "Zoom 不该产生平移");
+
+        // 纯横向拖动：不产生任何操作（横向对缩放无意义）。
+        let mut c = InputController::new();
+        c.handle(InputEvent::drag_start(DragKind::Zoom, 100.0, 300.0), ctx());
+        let d = c.handle(InputEvent::drag_move(300.0, 300.0), ctx());
+        assert!(d.zoom.is_none(), "纯横向拖动不该缩放，实际 {:?}", d.zoom);
+    }
+
+    /// **中键拖动（`Tilt`）只改俯仰，不产生方位变化。**
+    ///
+    /// Cesium 的 `tilt3D` 沿 tilt 方向移动相机，不绕地心转。若横向拖动
+    /// 也改 heading，就和 `Rotate` 没区别了——用户分辨不出这两种模式。
+    #[test]
+    fn 中键拖动只改俯仰() {
+        let mut c = InputController::new();
+        c.handle(InputEvent::drag_start(DragKind::Tilt, 100.0, 300.0), ctx());
+        let d = c.handle(InputEvent::drag_move(180.0, 250.0), ctx());
+        let r = d.rotate.expect("Tilt 应产生旋转量");
+        assert_eq!(r.x, 0.0, "Tilt 不该改 heading（方位角）");
+        assert!(r.y != 0.0, "Tilt 应改 pitch（俯仰角）");
+
+        // 纯横向拖动：完全不产生操作。
+        let mut c = InputController::new();
+        c.handle(InputEvent::drag_start(DragKind::Tilt, 100.0, 300.0), ctx());
+        let d = c.handle(InputEvent::drag_move(200.0, 300.0), ctx());
+        assert!(d.is_noop(), "Tilt 纯横向拖动不该有任何效果，实际 {d:?}");
+    }
+
+    /// **`Look` 比 `Orbit` 细**（Cesium 的 look 是精细观察调整）。
+    #[test]
+    fn look比orbit细() {
+        let mut a = InputController::new();
+        a.handle(InputEvent::drag_start(DragKind::Orbit, 0.0, 0.0), ctx());
+        let orbit = a
+            .handle(InputEvent::drag_move(100.0, 100.0), ctx())
+            .rotate
+            .expect("Orbit 应产生旋转");
+
+        let mut b = InputController::new();
+        b.handle(InputEvent::drag_start(DragKind::Look, 0.0, 0.0), ctx());
+        let look = b
+            .handle(InputEvent::drag_move(100.0, 100.0), ctx())
+            .rotate
+            .expect("Look 应产生旋转");
+
+        assert!(
+            look.x.abs() < orbit.x.abs() && look.y.abs() < orbit.y.abs(),
+            "Look 应比 Orbit 细：look={look:?} orbit={orbit:?}"
+        );
+        // 幅度比固定为 0.25，防止有人「顺手调大」时忘了它是精细模式。
+        let ratio = look.x / orbit.x;
+        assert!(
+            (ratio - 0.25).abs() < 1e-12,
+            "Look/Orbit 幅度比应为 0.25，实际 {ratio}"
         );
     }
 

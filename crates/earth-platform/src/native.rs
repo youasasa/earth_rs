@@ -632,16 +632,43 @@ mod tests {
         assert_eq!(rt.camera().center.longitude, lon0, "左键不该移动 center");
         rt.input(InputEvent::DragEnd, view);
 
-        // --- 中键（Pan）---
+        // --- 中键（Tilt）---
+        //
+        // Cesium 的 `tiltEventTypes = [MIDDLE_DRAG, ...]`：中键**改俯仰**，
+        // 不绕地心转、也不移动视线中心。早先这里是 Pan（VSG 惯例），
+        // 与 Cesium 不一致，已按准则「行为学 Cesium」改掉。
         let h1 = rt.camera().heading;
+        let lon1 = rt.camera().center.longitude;
+        let p1 = rt.camera().pitch;
         let kind =
             DragKind::for_mouse_button(mouse_kind(MouseButton::Middle)).expect("中键应可拖拽");
         rt.input(InputEvent::drag_start(kind, 100.0, 100.0), view);
-        rt.input(InputEvent::drag_move(160.0, 100.0), view);
-        assert_ne!(rt.camera().center.longitude, lon0, "中键拖拽应移动视线中心");
+        rt.input(InputEvent::drag_move(100.0, 160.0), view);
+        assert!(
+            (rt.camera().pitch - p1).abs() > 1e-12,
+            "中键纵向拖拽应改变 pitch（倾斜）"
+        );
         assert!(
             (rt.camera().heading - h1).abs() < 1e-12,
-            "中键不该改 heading"
+            "中键不该改 heading（tilt 不绕地心转）"
+        );
+        assert_eq!(rt.camera().center.longitude, lon1, "中键不该移动视线中心");
+        rt.input(InputEvent::DragEnd, view);
+
+        // --- 右键（Zoom）---
+        //
+        // Cesium 的 `zoomEventTypes = [RIGHT_DRAG, WHEEL, PINCH]`：
+        // 右键纵向拖动改变相机到地表的距离。
+        let r1 = rt.camera().range;
+        let kind =
+            DragKind::for_mouse_button(mouse_kind(MouseButton::Right)).expect("右键应可拖拽");
+        rt.input(InputEvent::drag_start(kind, 100.0, 300.0), view);
+        rt.input(InputEvent::drag_move(100.0, 200.0), view);
+        assert!(
+            rt.camera().range < r1,
+            "右键向上拖应拉近（range 变小）：{} → {}",
+            r1,
+            rt.camera().range
         );
     }
 

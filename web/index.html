@@ -648,7 +648,10 @@ stage.addEventListener('pointerdown', (e) => {
   activePointer = e.pointerId;
   canvas.style.cursor = e.button === 0 ? CURSOR_PAN : CURSOR_ORBIT;
   // 第三个参数是 MouseEvent.button：0 = 左（平移），2 = 右（倾斜）。
-  pointer_down(e.clientX, e.clientY, e.button);
+  // 修饰键在**按下时刻**快照。拖动过程中松开 Ctrl/Shift 不该让操作
+  // 中途变成另一种模式——Cesium 的 CameraEventAggregator 也按按下时刻
+  // 的组合匹配 gesture。
+  pointer_down(e.clientX, e.clientY, e.button, e.ctrlKey, e.shiftKey);
 });
 
 stage.addEventListener('pointermove', (e) => {
