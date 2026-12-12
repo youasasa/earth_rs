@@ -346,6 +346,20 @@ impl RenderSession {
         self.night_applied = false;
     }
 
+    /// 开关星空背景（**默认关**，由示例显式打开）。
+    ///
+    /// 默认关的理由：星空让背景不再是常量，而按像素差异判定的用例
+    /// （点云、贴图、大气、夜间灯光）都假定清屏色干净。
+    /// 见 `GlobeRenderer::set_starfield_enabled`。
+    pub fn set_starfield_enabled(&mut self, enabled: bool) {
+        self.renderer.set_starfield_enabled(enabled);
+    }
+
+    /// 星空是否启用。
+    pub fn starfield_enabled(&self) -> bool {
+        self.renderer.starfield_enabled()
+    }
+
     /// 是否已上传夜间灯光（诊断）。
     pub fn night_lights_enabled(&self) -> bool {
         self.renderer.night_lights_enabled()

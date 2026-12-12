@@ -511,6 +511,7 @@ dependencies = [
  "log",
  "pollster",
  "thiserror 2.0.21",
+ "wasm-bindgen-futures",
  "web-sys",
  "wgpu",
 ]

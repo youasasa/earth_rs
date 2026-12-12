@@ -109,6 +109,7 @@ import init, {
   pending_dem, deliver_dem, fail_dem, dem_url_template, dem_stats,
   load_tileset, pending_tiles3d, deliver_tiles3d, fail_tiles3d,
   tileset_base_url, tiles3d_stats, camera_state,
+  set_starfield, set_sun_time, probe_gpu_error,
 } from './pkg/earth_viewer_wasm.js';
 
 // ES module 的 import 只在本模块作用域可见，CDP / 控制台拿不到。
@@ -391,6 +392,23 @@ async function boot() {
     // 决定的（珠峰 8848 m 相对于 6371 km 半径是 0.14%）。
     const exag = qs.has('exaggerate') ? parseFloat(qs.get('exaggerate')) : null;
     const text = await start_full('earth', w, h, imagery, tileTemplate, demUrl, zoom, exag);
+    // --- 星空与昼夜（可选参数）---------------------------------------------
+    //
+    //   ?stars=1            打开星空背景
+    //   ?sun=<unix秒>       启用真实太阳位置（昼夜分界 + 夜面城市灯光）
+    //
+    // 两者**默认关闭**：星空让背景不再是常量，而按像素差异判定的测试
+    // 假定清屏色干净。示例在这里显式打开，测试与默认页面都不受影响。
+    if (qs.get('probe') === '1') {
+      console.info('probe → ' + probe_gpu_error());
+    }
+    if (qs.get('stars') === '1') {
+      set_starfield(true);
+    }
+    if (qs.has('sun')) {
+      const t = parseFloat(qs.get('sun'));
+      if (Number.isFinite(t)) set_sun_time(t);
+    }
     demTpl = dem_url_template() || null;
     // 3D Tiles（可选）：?tileset=<url> 指向 tileset.json。
     // 加载失败不阻断渲染——地球照常显示，只是没有模型。

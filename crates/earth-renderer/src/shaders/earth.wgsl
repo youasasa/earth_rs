@@ -42,6 +42,15 @@ struct Camera {
     // `R·A·p + R·(O−C)`），同一空间点积省一次矩阵乘法，也避免两个空间
     // 混用——那种错的表现是「分界线对了但明暗反了」。
     sun: vec4<f32>,
+    // x = far plane 对应的 NDC 深度（Reverse-Z 下是 1e-6 附近的极小正数）。
+    //
+    // 由**星空着色器**使用：把全屏 quad 推到最远处，等价于 Cesium
+    // `SkyBoxVS.glsl` 里的 `czm_entireFrustum.y * position`。
+    // 地球着色器不读它，但字段**必须存在**——Rust 侧的 `CameraUniform`
+    // 含有它，缓冲按 112 字节绑定；这里少一个字段就是 96 字节，
+    // Web 后端会判「尺寸不匹配」并让整条 `earth pipeline` 失效
+    // （原生 wgpu 对「buffer 比着色器大」较宽容，所以只在 Web 上炸）。
+    star_depth: vec4<f32>,
 };
 
 /// 昼夜分界的软化宽度（`dot(n, sun)` 从 0 到该值之间做渐变）。

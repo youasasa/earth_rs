@@ -225,6 +225,44 @@ impl RenderContext {
             .ok();
     }
 
+    /// **在错误作用域内执行一段 GPU 操作，把校验错误变成 `Err`。**
+    ///
+    /// # 为什么必须有这个函数
+    ///
+    /// wgpu 的默认行为是：**校验失败只调用一次 `on_uncaptured_error`，
+    /// 然后相关操作静默失效**。而本项目的 `install_error_handler` 只是
+    /// `log::error!`，测试环境与很多应用入口都没装 logger——于是
+    /// 「着色器编译失败」表现为**整屏输出 `[0,0,0,0]` 且零输出**。
+    ///
+    /// 这个坑实际踩过：做星空背景时，把 `earth.wgsl` 里的
+    /// `encode_for_target` 搬到独立着色器模块里用，但没搬
+    /// `@group(0) @binding(0) var<uniform> camera` 那行声明。
+    /// naga 报 `no definition in scope for identifier: camera`，
+    /// 而画面只是全黑，没有任何可见报错，排查了整整四轮。
+    ///
+    /// 用 `push_error_scope` + `pop_error_scope` 能把错误**变成返回值**，
+    /// 调用方不必依赖日志是否被配置。
+    ///
+    /// # 用法
+    ///
+    /// ```ignore
+    /// let module = ctx.in_scope("创建星空的着色器", |scope| {
+    ///     ctx.device().create_shader_module(desc)
+    /// })?;
+    /// ```
+    ///
+    /// 注意 `pop` 是异步的（要等 GPU 侧的编译结果），所以这里阻塞等待。
+    /// 只适合初始化路径，**不要**放进渲染循环。
+    pub fn check<T>(&self, what: &str, f: impl FnOnce(&Self) -> T) -> Result<T, RenderError> {
+        let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let out = f(self);
+        let err = pollster_block(scope.pop());
+        match err {
+            Some(e) => Err(RenderError::validation(what, format!("{e}"))),
+            None => Ok(out),
+        }
+    }
+
     /// 校验设备是否真的还活着。
     ///
     /// 用于 device-lost 恢复：返回 `false` 时调用方应重建整个上下文。
@@ -277,6 +315,125 @@ impl RenderContext {
 fn create_instance() -> wgpu::Instance {
     wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle())
 }
+
+/// 阻塞等待一个 error scope 的结果（用于创建期的校验收尾）。
+///
+/// # 为什么需要这个而不用 `pollster::block_on` 直接写
+///
+/// `pollster` 在 `wasm32` 上不可用（`block_on` 会把浏览器主线程卡死，
+/// 而 wasm-pack 编 Web 目标时甚至没有它的实现）。所以两处调用点
+/// （`GlobeRenderer::new_with_format` 与 `render` 的诊断作用域）
+/// 必须走这个分平台封装：
+///
+/// - **原生**：`pollster::block_on`，阻塞到 GPU 侧编译/校验完成。
+///   初始化路径本来就要等，没有副作用。
+/// - **Web**：直接返回 `None`（不等待、不报错）。代价是 Web 上
+///   「着色器写错」退回到旧行为（静默失效）；收益是不卡死页面。
+///
+/// Web 上的补偿手段是 `GlobeRenderer::selftest` / 浏览器控制台里
+/// `on_uncaptured_error` 的输出——那条路径本来就往 `console.error` 打。
+/// 真正的防线是 **原生测试**：着色器与 uniform 布局的一致性都在原生
+/// 跑 `cargo test`，不依赖 Web 运行时。
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn wait_error_scope(scope: wgpu::ErrorScopeGuard) -> Option<wgpu::Error> {
+    pollster::block_on(scope.pop())
+}
+
+/// Web 上**推送并立即弹出**，异步把结果打到 console。
+///
+/// # 关键：`pop` 立即生效，future 不必 await
+///
+/// wgpu 的文档写明「The pop takes effect immediately; the future does not
+/// need to be awaited before doing work that is outside of this error scope」。
+/// 所以 Web 上可以：
+///
+/// 1. `push_error_scope`（同步）
+/// 2. 做创建操作（同步）
+/// 3. `pop`（同步生效），把返回的 future 交给 `spawn_local` 异步读
+///
+/// 不阻塞主线程，也不会有「作用域一直挂着吞掉后续错误」的问题。
+///
+/// 这是 Web 上唯一能看见创建期校验错误的路径。实测踩过：不加这段时
+/// 整幅画面全黑（在线瓦片下载了 5347 张、`frames` 一直在涨），
+/// 控制台只有一串 `Invalid RenderPipeline "earth pipeline"
+/// is invalid due to a previous error`，而**首个错误完全不可见**。
+
+/// 弹出作用域并异步报告（Web 专用）。
+#[cfg(target_arch = "wasm32")]
+pub fn pop_and_report(scope: wgpu::ErrorScopeGuard, what: &'static str) {
+    wasm_bindgen_futures::spawn_local(async move {
+        if let Some(e) = scope.pop().await {
+            web_sys::console::error_1(&format!("[{what}] 校验失败：{e}").into());
+        }
+    });
+}
+
+/// 原生上 `pop_and_report` 不做任何事（原生走同步的 `wait_error_scope`）。
+#[cfg(not(target_arch = "wasm32"))]
+pub fn pop_and_report(_scope: wgpu::ErrorScopeGuard, _what: &'static str) {}
+
+/// Web 上的旧说明（保留以解释为什么曾经不 push）。
+///
+/// # 为什么这里返回的不是「等待」而是「根本没有作用域」
+///
+/// `push_error_scope` / `pop_error_scope` 必须成对。在 wasm 上不能
+/// `block_on` 等 `pop`，如果只 push 不 pop，那个作用域会**一直挂着**，
+/// 把后续所有错误都吸进去、永不上报——于是真正的原因看不见，只能看到
+/// 一串「is invalid due to a previous error」。
+///
+/// 实测踩过：Web 上加了 push 但 pop 返回 `None`，页面报
+/// `[Invalid RenderPipeline "earth pipeline"] is invalid due to a previous error`，
+/// 而真正的首个错误（着色器/布局不匹配）完全不可见。
+///
+/// 所以 wasm 上**不调用 push**（见 [`should_check_validation`]），
+/// 让错误照常走 `on_uncaptured_error` —— 那条路本来就往
+/// `console.error` 打，浏览器里看得到。
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn wait_error_scope(_scope: wgpu::ErrorScopeGuard) -> Option<wgpu::Error> {
+    None
+}
+
+/// **Web 专用：异步检查一个着色器模块的编译信息并打到控制台。**
+///
+/// # 为什么需要它
+///
+/// Web 上不能 `block_on` 等 `pop_error_scope`，而 wgpu 在 Web 后端
+/// 对着色器编译失败的表现极其隐蔽：管线句柄拿到了，但标记为
+/// `Invalid RenderPipeline ... due to a previous error`，
+/// 而**首个错误本身不出现**（被 `RenderPipelineDescriptor` 的连锁校验
+/// 覆盖成了"因为之前的错误"）。
+///
+/// 这个函数直接把 naga 的原始消息（行号 + 原因）打到 console，
+/// 是 Web 上唯一能看见真实原因的路径。
+///
+/// 原生上它什么也不做（原生有 `push_error_scope` 那条更好的路）。
+#[cfg(target_arch = "wasm32")]
+pub fn report_shader_errors(module: &wgpu::ShaderModule, label: &'static str) {
+    let module = module.clone();
+    wasm_bindgen_futures::spawn_local(async move {
+        let info = module.get_compilation_info().await;
+        for m in &info.messages {
+            let text = format!("[着色器 {label}] {:?}: {}", m.message_type, m.message);
+            web_sys::console::error_1(&text.into());
+        }
+    });
+}
+
+/// 当前平台是否应该在创建期推送校验作用域。
+///
+/// 原生：是（能 `block_on` 等结果，把错误变成 `Err`）。
+/// Web：否（不能阻塞；推了不 pop 会吞掉所有后续错误，比不推更糟）。
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const CHECK_VALIDATION: bool = true;
+
+/// Web 上也做创建期校验：push 之后**立即 pop**，结果异步打 console。
+///
+/// 这一点很重要——曾经为了「避免作用域挂着吞错误」而彻底关掉它，
+/// 结果 Web 端一旦有创建期错误就彻底瞎了（画面全黑 + 只有
+/// 「invalid due to a previous error」）。正确做法不是不校验，
+/// 而是校验后立刻弹出并异步报告。
+#[cfg(target_arch = "wasm32")]
+pub(crate) const CHECK_VALIDATION: bool = true;
 
 /// 阻塞执行一个 future。
 ///

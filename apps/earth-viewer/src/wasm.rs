@@ -1359,6 +1359,80 @@ pub fn resize(width: u32, height: u32) {
     });
 }
 
+/// 开关星空背景。
+///
+/// 默认关：星空让背景不再是常量，而按像素差异判定的测试假定清屏色干净。
+/// 页面在自己想展示时打开即可（`set_starfield(true)`）。
+///
+/// 返回当前是否启用。
+#[wasm_bindgen]
+pub fn set_starfield(enabled: bool) -> bool {
+    EARTH.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let Some(app) = guard.as_mut() else {
+            return false;
+        };
+        app.session.set_starfield_enabled(enabled);
+        app.session.starfield_enabled()
+    })
+}
+
+/// 开关昼夜分界（`unix_seconds = NaN` 表示关闭）。
+///
+/// # 为什么用 NaN 而不是 Option
+///
+/// `wasm_bindgen` 支持 `Option<f64>`，但页面上更自然的是传一个数
+/// 或 `NaN`。NaN 也顺带覆盖了「时间是空值」这种 JS 侧常见情况。
+#[wasm_bindgen]
+pub fn set_sun_time(unix_seconds: f64) -> bool {
+    EARTH.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let Some(app) = guard.as_mut() else {
+            return false;
+        };
+        let t = if unix_seconds.is_finite() {
+            Some(unix_seconds)
+        } else {
+            None
+        };
+        app.session.set_sun_time(t);
+        app.session.sun_time().is_some()
+    })
+}
+
+/// 诊断：主动制造一个校验错误，验证错误报告通路是否工作。
+///
+/// 返回的字符串会出现在页面控制台。用于确认「Web 上能不能看见
+/// wgpu 校验错误」——这个能力本身在排查渲染问题时是刚需。
+#[wasm_bindgen]
+pub fn probe_gpu_error() -> String {
+    EARTH.with(|cell| {
+        let guard = cell.borrow();
+        let Some(app) = guard.as_ref() else {
+            return "no app".to_owned();
+        };
+        let dev = app.session.ctx().device();
+        let scope = dev.push_error_scope(wgpu::ErrorFilter::Validation);
+        // 故意用错误的着色器（引用未声明标识符）
+        let _m = dev.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("probe broken"),
+            source: wgpu::ShaderSource::Wgsl(
+                "@fragment
+fn f() -> @location(0) vec4<f32> { return vec4<f32>(nope, 0.0, 0.0, 1.0); }
+"
+                .into(),
+            ),
+        });
+        wasm_bindgen_futures::spawn_local(async move {
+            match scope.pop().await {
+                Some(e) => web_sys::console::error_1(&format!("PROBE 捕获到：{e}").into()),
+                None => web_sys::console::warn_1(&"PROBE 未捕获（通路不通！）".into()),
+            }
+        });
+        "probe sent".to_owned()
+    })
+}
+
 /// 浏览器端自检：不需要画一帧，只验证 GPU 能力与关键常量。
 ///
 /// 返回 JSON 字符串，页面直接显示。这是 CI 之外**唯一**能验证

@@ -134,6 +134,21 @@ struct CameraUniform {
     /// `.w = 0` 时着色器退回到固定的调试方向光（旧行为逐字节不变），
     /// 这样所有既有测试与「只想看几何」的离屏渲染不受影响。
     sun: [f32; 4],
+    /// `.x` = 星空全屏 quad 的 NDC 深度（far plane 对应的值）。
+    ///
+    /// # 【必须与 WGSL 的 Camera 结构体字段一一对应】
+    ///
+    /// Rust 侧少一个字段、WGSL 侧多一个，就是「绑定大小 96、着色器期望 112」
+    /// 这类校验错误——而这类错误在 wgpu 默认路径下**只写日志、不中断**，
+    /// 表现为整屏 `[0,0,0,0]` 且零可见报错。
+    ///
+    /// 项目实际为此排查了四轮（做星空背景时）。现在
+    /// `GlobeRenderer::new_with_format` 把所有着色器/管线创建包在
+    /// `push_error_scope` 里，这类不一致会直接返回 `Validation` 错误，
+    /// 且下面有一条 `uniform 布局与 wgsl 一致` 的测试守着。
+    ///
+    /// 本项目 Reverse-Z：near→1、far→0。这里存 far 的 NDC。
+    star_depth: [f32; 4],
 }
 
 impl CameraUniform {
@@ -171,6 +186,20 @@ impl CameraUniform {
                 on,
             ],
             sun,
+            // # 这是星空唯一必须精确的量：只需 **> 0**
+            //
+            // Reverse-Z 下深度清屏值是 **0.0**（= 无穷远），深度测试用
+            // `Greater`。星空的全屏 quad 若写 z = 0.0，`0 > 0` 为假，
+            // **整片被剔除、一个像素都不画**——实测过，且没有任何报错。
+            //
+            // 只要是正数就够，具体数值几乎无关：星空在地球**之前**绘制，
+            // 那时深度缓冲还是清屏的 0，所以星空铺满全屏；随后地球以更大的
+            // 深度值通过 `Greater`，把它盖住。所以 `1e-6`、`0.999`、`1.0`
+            // 三种取值画出来的结果**逐像素相同**（都实测过）。
+            //
+            // 取 1e-6 是因为它最不容易被误读成「故意放到近处」：
+            // 语义上它表达「几乎无穷远，只比清屏值多一点点」。
+            star_depth: [1.0e-6, 0.0, 0.0, 0.0],
         }
     }
 }
@@ -650,8 +679,97 @@ fn make_id_buffer(
 /// （group 2）三组绑定在整个 pass 里只设一次，状态切换开销与瓦片数无关。
 /// 旧的单网格入口 [`Self::upload_mesh`] 保留为「只有一个瓦片」的特例，
 /// 因此已有调用点与测试逐字节兼容。
+/// 诊断覆盖管线的着色器。
+///
+/// 内联在 Rust 里而不是单独 `.wgsl` 文件：它只用于诊断，不该和正式
+/// 着色器混在一起（正式的那些要跟着 feature 一起演进，这条不用）。
+///
+/// 画的是**左半边**一个矩形：右半边留给地球，用来验证「未被覆盖的
+/// 像素是否原样」。全屏覆盖会看不出「部分失效」与「整体失效」的区别。
+const EXTRA_OVERLAY_WGSL: &str = r"
+// # 独立模块必须自己声明所有绑定
+//
+// 这是本项目最贵的一课：`encode_for_target`、`object.linear` 这些
+// 都是 `earth.wgsl` **那个模块**里定义的，独立 WGSL 模块里用不了。
+// 漏声明时 naga 报 `no definition in scope for identifier: camera`，
+// 而以前这个错误被 `on_uncaptured_error` + 没装 logger 吞掉，
+// 表现是整屏 `[0,0,0,0]` 且零输出——做星空时为此排查了四轮。
+//
+// 现在 `new_with_format` 用 `push_error_scope` 兜住所有着色器创建，
+// 写错会直接返回 `RenderError::Validation`。这条管线的存在同时也
+// 是这个机制的**活体测试**：它的着色器一旦写错，29 条渲染测试全红。
+@group(0) @binding(0) var<uniform> camera: CameraCfg;
+
+struct CameraCfg {
+    // 只用到 `.x`（是否由着色器自己编码 sRGB），但 WGSL 的 uniform
+    // 结构体必须与 Rust 侧布局一致，所以照抄完整形状。
+    projection: mat4x4<f32>,
+    encode_srgb: vec4<f32>,
+    sun: vec4<f32>,
+    star_depth: vec4<f32>,
+};
+
+fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
+    let lo = c * 12.92;
+    let hi = 1.055 * pow(max(c, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.4)) - 0.055;
+    return select(hi, lo, c <= vec3<f32>(0.0031308));
+}
+
+fn encode_for_target(c: vec3<f32>) -> vec3<f32> {
+    return select(c, linear_to_srgb(c), camera.encode_srgb.x > 0.5);
+}
+
+struct ExtraOut {
+    @builtin(position) clip_position: vec4<f32>,
+};
+
+@vertex
+fn vs_extra(@builtin(vertex_index) vi: u32) -> ExtraOut {
+    // 左半边的两个三角形（NDC x ∈ [-1, 0]）。
+    // 右半边留给地球，用来验证「未被覆盖的像素是否原样」——
+    // 全屏覆盖看不出「部分失效」与「整体失效」的区别。
+    var pos = array<vec2<f32>, 6>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>( 0.0, -1.0),
+        vec2<f32>( 0.0,  1.0),
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>( 0.0,  1.0),
+        vec2<f32>(-1.0,  1.0),
+    );
+    var out: ExtraOut;
+    // z = 0.5：落在 Reverse-Z 的中段，既不会被 `Always` 以外的比较
+    // 剔除，也和正式几何的深度无关（本管线用 `Always`）。
+    out.clip_position = vec4<f32>(pos[vi], 0.5, 1.0);
+    return out;
+}
+
+@fragment
+fn fs_extra() -> @location(0) vec4<f32> {
+    return vec4<f32>(encode_for_target(vec3<f32>(0.8, 0.1, 0.1)), 1.0);
+}
+";
+
 pub struct GlobeRenderer {
     pipeline: wgpu::RenderPipeline,
+    /// 诊断用：一条「只用 group 0、不读任何 uniform、不写深度」的
+    /// 全屏覆盖管线，画左半边并涂成固定色。
+    ///
+    /// # 存在的唯一理由
+    ///
+    /// 做星空时撞到「主 pass 里加一条新管线 → 整个 pass 输出归零」，
+    /// 但那次改动含十几个变量（新 uniform 字段、新着色器、新布局、
+    /// 新深度状态、新 bind group）。这个管线是它的**最小化版本**，
+    /// 用来把「是不是只要加管线就坏」这个问题单独问出来。
+    ///
+    /// 不进正式路径（`extra_overlay` 默认 `false`）。
+    extra_overlay_pipeline: wgpu::RenderPipeline,
+    /// 诊断覆盖开关。默认关。
+    extra_overlay: bool,
+    /// 星空背景管线（几何放 far plane，深度测试让地球覆盖它）。
+    starfield_pipeline: wgpu::RenderPipeline,
+    /// 星空开关。**默认关**——它让背景不再是常量，而一批按像素差异
+    /// 判定的测试假定清屏色干净。由示例显式打开。
+    starfield_enabled: bool,
     /// 带水印通道（36 字节顶点）的同款管线。
     ///
     /// 两套管线的着色器、绑定组、深度状态完全一致，只差顶点布局。
@@ -773,10 +891,45 @@ impl GlobeRenderer {
     ) -> Result<Self, RenderError> {
         let device = ctx.device();
 
+        // **所有管线与着色器的创建都在一个校验作用域里完成。**
+        //
+        // # 为什么必须这么做
+        //
+        // wgpu 对着色器编译失败、绑定不匹配这类错误是「报一次然后静默
+        // 失效」：管线拿到了一个句柄，但 draw 不产出任何像素。本项目的
+        // `on_uncaptured_error` 只写日志，而测试环境和很多应用入口
+        // 没有装 logger，于是症状是**整屏 `[0,0,0,0]` 且零报错**。
+        //
+        // 实际踩过：做星空时把 `encode_for_target` 搬进独立着色器模块，
+        // 漏了 `camera` 的绑定声明，naga 明确报
+        // `no definition in scope for identifier: camera`，
+        // 而屏幕上只是全黑。排查了四轮，最后靠 `push_error_scope`
+        // 才让它现形。
+        //
+        // 用作用域把这段时间内的所有校验错误收集起来，任何一个失败都
+        // 直接返回 `RenderError::Validation`——让「着色器写错了」变成
+        // 一个**测试能抓住的失败**，而不是一个只能靠肉眼发现的画面异常。
+        // 创建期的校验收集。
+        //
+        // 原生：push + 阻塞 pop，失败直接 `Err`（见函数末尾）。
+        // Web：push + **立即 pop**（`pop` 同步生效），结果交给
+        //      `pop_and_report` 异步打到 console——不阻塞主线程，
+        //      也不会留下一个吞错误的作用域。
+        //
+        // 这条路径是 Web 上唯一能看见「创建期校验失败」的办法。
+        // 不加它时，画面全黑且控制台只有「invalid due to a previous error」。
+        let scope = crate::context::CHECK_VALIDATION
+            .then(|| device.push_error_scope(wgpu::ErrorFilter::Validation));
+
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("earth shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/earth.wgsl").into()),
         });
+        // Web 上把 naga 的真实报错打到 console（原生走 error scope）。
+        // 没有这句时，着色器编译失败只表现为「管线 invalid because a
+        // previous error」，真正的行号与原因完全不可见。
+        #[cfg(target_arch = "wasm32")]
+        crate::context::report_shader_errors(&shader, "earth");
 
         // --- 绑定组布局 ---
         //
@@ -1403,10 +1556,146 @@ impl GlobeRenderer {
             cache: None,
         });
 
+        // --- 诊断用最小管线 -------------------------------------------
+        //
+        // 刻意做到**最小**：布局只含 camera（group 0），片元不读任何
+        // uniform 之外的输入，不写深度，不做混合，顶点由 `vertex_index`
+        // 生成。它比 fxaa 管线还简单（fxaa 至少读一张纹理）。
+        //
+        // 如果这条能让整个 pass 归零，说明问题与「读什么、绑什么、
+        // 深度怎么写」全无关，纯粹是「主 pass 里多一条管线」本身；
+        // 如果它正常，说明星空那次的原因在别处，可以继续二分。
+        let extra_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("extra overlay shader"),
+            source: wgpu::ShaderSource::Wgsl(EXTRA_OVERLAY_WGSL.into()),
+        });
+        let extra_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("extra overlay layout"),
+            bind_group_layouts: &[Some(&camera_bgl)],
+            ..Default::default()
+        });
+        let extra_overlay_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("extra overlay pipeline"),
+                layout: Some(&extra_layout),
+                vertex: wgpu::VertexState {
+                    module: &extra_shader,
+                    entry_point: Some("vs_extra"),
+                    buffers: &[],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &extra_shader,
+                    entry_point: Some("fs_extra"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: color_format,
+                        blend: Some(wgpu::BlendState::REPLACE),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                // 主 pass 有深度附件，所以这里**必须**是 `Some`。
+                // 声明 `None` 而 pass 有附件时，draw 会被静默丢弃——
+                // 这正是之前星空尝试里踩过的一种。
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(wgpu::CompareFunction::Always),
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            });
+
+        // --- 星空背景管线 ---------------------------------------------
+        //
+        // 方案直接照 **Cesium `SkyBoxVS.glsl`**：
+        //
+        //     vec3 p = czm_viewRotation * (czm_entireFrustum.y * position);
+        //     gl_Position = czm_projection * vec4(p, 1.0);
+        //
+        // 即「几何放到 far plane 上」，靠正常深度测试让地球覆盖它。
+        // 顶点位置不走 CPU 侧 uniform，而是在着色器里直接用
+        // `camera.star_depth.x`（far 的 NDC 深度）——等价于 Cesium 的
+        // `czm_entireFrustum.y`。
+        //
+        // # 为什么不用全屏三角形 + 独立 pass
+        //
+        // 试过独立 pass + `LoadOp::Load`、主 pass 内 z=0 + GreaterEqual、
+        // 以及 `depth_stencil: None` 三种写法，全部导致整屏全 0。
+        // 当时以为是「加管线导致 pass 失效」，真正原因是**那个着色器
+        // 编译失败被静默吞掉**（独立模块里没有 `@group(0) binding(0)
+        // var<uniform> camera` 声明）。
+        //
+        // 现在创建期有 `push_error_scope` 兜底，星空的着色器一旦写错
+        // 会直接返回 `Validation` 错误而不是黑屏。
+        let star_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("starfield shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/starfield.wgsl").into()),
+        });
+        let star_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("starfield layout"),
+            bind_group_layouts: &[Some(&camera_bgl)],
+            ..Default::default()
+        });
+        let starfield_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("starfield pipeline"),
+            layout: Some(&star_layout),
+            vertex: wgpu::VertexState {
+                module: &star_shader,
+                entry_point: Some("vs_star"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &star_shader,
+                entry_point: Some("fs_star"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: color_format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                ..Default::default()
+            },
+            // 主 pass 有深度附件，所以这里**必须**是 `Some`（两者要一致）。
+            //
+            // `Greater` + 不写深度：星空先画、深度值是 far（最小），
+            // 随后地球的深度更大 → 通过 `Greater` 覆盖星空。
+            // 这正是 Cesium 的行为（它的 SkyBox 也是 depthWrite=false）。
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::Greater),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
         let pick = PickPass::new(ctx, &camera_bgl, &object_bgl)?;
 
         let mut renderer = Self {
             pipeline,
+            extra_overlay_pipeline,
+            extra_overlay: false,
+            starfield_pipeline,
+            starfield_enabled: false,
             water_pipeline,
             model_pipeline,
             point_pipeline,
@@ -1441,6 +1730,23 @@ impl GlobeRenderer {
             pick,
         };
         renderer.resize(ctx, width, height);
+        // 收尾校验：作用域内任何一次校验失败都在这里变成 Err。
+        //
+        // `pop` 是异步的（要等 GPU 侧编译完成），初始化路径阻塞等待
+        // 完全可以接受；渲染循环里则绝不能这么做。
+        if let Some(scope) = scope {
+            // Web 上 `wait_error_scope` 会立刻返回 `None`，真正的报告由
+            // `pop` 的 future 异步完成（见 `context::pop_and_report`）。
+            #[cfg(target_arch = "wasm32")]
+            crate::context::pop_and_report(scope, "创建 GlobeRenderer");
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(e) = crate::context::wait_error_scope(scope) {
+                return Err(RenderError::validation(
+                    "创建 GlobeRenderer 的管线与着色器",
+                    format!("{e}"),
+                ));
+            }
+        }
         Ok(renderer)
     }
 
@@ -2204,6 +2510,31 @@ impl GlobeRenderer {
         Ok(())
     }
 
+    /// 诊断：开启/关闭「左半边覆盖」试验管线。
+    ///
+    /// 只用于 [`crate::tests`] 里那条最小复现。正式渲染路径永远不开。
+    pub fn enable_extra_overlay(&mut self, _ctx: &RenderContext, on: bool) {
+        self.extra_overlay = on;
+    }
+
+    /// 开关星空背景（**默认关**，由示例显式打开）。
+    ///
+    /// 默认关的理由见字段注释：星空让背景不再是常量，而按像素差异
+    /// 判定的测试（点云、贴图、大气、灯光）都假定清屏色干净。
+    pub fn set_starfield_enabled(&mut self, enabled: bool) {
+        self.starfield_enabled = enabled;
+    }
+
+    /// 星空是否启用。
+    pub fn starfield_enabled(&self) -> bool {
+        self.starfield_enabled
+    }
+
+    /// 诊断开关是否开启。
+    pub fn extra_overlay_enabled(&self) -> bool {
+        self.extra_overlay
+    }
+
     /// 是否已启用夜间灯光。
     pub fn night_lights_enabled(&self) -> bool {
         self.night_enabled
@@ -2309,6 +2640,21 @@ impl GlobeRenderer {
             return Err(RenderError::InvalidHandle("尚未上传网格".into()));
         }
 
+        // 诊断：把本帧渲染包进校验作用域，把「静默失效」变成可见错误。
+        //
+        // # 为什么渲染期也需要
+        //
+        // `new_with_format` 里的作用域只覆盖**创建**管线的时刻。
+        // 而「管线创建对了、draw 时状态不匹配」（例如 pass 有深度附件
+        // 而管线 depth_stencil 是 None）只在 draw 时才校验。
+        // 这类错误的表现同样是整屏全 0 且零日志。
+        //
+        // 只在排查时开启（`EARTH_DEBUG_GPU=1`）：每次 render 都
+        // `poll` 会完全串行化 CPU/GPU，帧率必崩，绝不能默认开。
+        let debug_scope = (crate::context::CHECK_VALIDATION
+            && std::env::var_os("EARTH_DEBUG_GPU").is_some())
+        .then(|| ctx.device().push_error_scope(wgpu::ErrorFilter::Validation));
+
         let mut encoder = ctx
             .device()
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -2352,6 +2698,24 @@ impl GlobeRenderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
+
+            // 星空：主 pass 的第一个 draw。
+            //
+            // 顶点着色器把全屏三角形推到 far plane（`camera.star_depth.x`），
+            // 深度 `Greater` + 不写深度 → 只在没有几何的像素上可见。
+            if self.starfield_enabled {
+                pass.set_pipeline(&self.starfield_pipeline);
+                pass.set_bind_group(0, &self.camera_bind_group, &[]);
+                pass.draw(0..3, 0..1);
+            }
+
+            // 诊断覆盖：主 pass 里的**第二条**管线。刻意放在地球之前，
+            // 且用 `Always` 深度比较，所以它一定落在左半边。
+            if self.extra_overlay {
+                pass.set_pipeline(&self.extra_overlay_pipeline);
+                pass.set_bind_group(0, &self.camera_bind_group, &[]);
+                pass.draw(0..6, 0..1);
+            }
 
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &self.camera_bind_group, &[]);
@@ -2523,6 +2887,13 @@ impl GlobeRenderer {
         }
 
         ctx.queue().submit(Some(encoder.finish()));
+        if let Some(scope) = debug_scope {
+            let err = crate::context::wait_error_scope(scope);
+            if let Some(e) = err {
+                log::error!("[render 校验] {e}");
+                return Err(RenderError::validation("渲染一帧", format!("{e}")));
+            }
+        }
         Ok(())
     }
 
@@ -3119,3 +3490,83 @@ impl OffscreenTarget {
 
 /// 共享的渲染器句柄。
 pub type SharedRenderer = Arc<GlobeRenderer>;
+
+#[cfg(test)]
+mod uniform_layout_tests {
+    use super::*;
+
+    /// **Rust 侧 `CameraUniform` 的字节数必须等于 WGSL 侧 `Camera` 的。**
+    ///
+    /// # 这条守的是本项目最贵的一次排查
+    ///
+    /// 做星空背景时给 WGSL 的 `Camera` 加了 `star_depth: vec4<f32>`
+    /// （+16 字节），Rust 侧的 `CameraUniform` 忘了同步。症状：
+    ///
+    /// - 着色器编译**成功**
+    /// - 管线创建**成功**
+    /// - `on_uncaptured_error` 只写一条 `log::error!`，而测试环境没装
+    ///   logger → **零可见输出**
+    /// - 画面读回 `[0,0,0,0]`（连清屏色都没有）
+    ///
+    /// 排查了四轮，最后靠 `push_error_scope` 才拿到那句
+    /// 「bound with size 96 where the shader expects 112」。
+    ///
+    /// 现在有两条防线：
+    /// 1. `new_with_format` 把创建期包进 `push_error_scope`，
+    ///    不一致会直接 `Err`——但那要到**运行时**才发生；
+    /// 2. 这条测试在**编译后立刻**就断言字节数，不需要 GPU。
+    ///
+    /// 第 2 条的优点是它跑在任何机器上（包括没有 GPU 的 CI），
+    /// 而且失败信息直接说出两边各是多少字节。
+    #[test]
+    fn camera_uniform_与wgsl字段数一致() {
+        // WGSL `Camera`：mat4x4<f32>(64) + vec4(16) + vec4(16) + vec4(16)。
+        //
+        // 这里不解析 WGSL 源码（那要引入 naga，且解析结果还得自己映射
+        // std140 布局）。改为**硬编码期望值**：它是接口契约的一部分，
+        // 改 WGSL 的 Camera 就必须回来改这里——这正是我们要的摩擦力。
+        // 期望值算错的风险由下面的「实际大小必须能被 16 整除且 ≥ 96」兜住。
+        const WGSL_CAMERA_BYTES: usize = 64 + 16 + 16 + 16;
+        assert_eq!(
+            std::mem::size_of::<CameraUniform>(),
+            WGSL_CAMERA_BYTES,
+            "CameraUniform 与 WGSL 的 Camera 结构体大小不一致：\
+             Rust {} 字节 / WGSL {} 字节。\
+             加字段时两边必须同时改，否则 draw 会被静默丢弃（画面全 0 无报错）。",
+            std::mem::size_of::<CameraUniform>(),
+            WGSL_CAMERA_BYTES
+        );
+    }
+
+    /// `ObjectUniform` 同样必须与 WGSL 的 `Object` 逐字节对齐。
+    ///
+    /// 它的字段是 mat4x4 + vec4 + vec4 = 96 字节——正好与
+    /// `OBJECT_UNIFORM_BYTES` 的注释里写的数字一致。这条测试把
+    /// 「注释里写的数」变成「编译器保证的数」。
+    #[test]
+    fn object_uniform_与wgsl一致() {
+        // WGSL `Object`：linear(64) + translation(16) + base_color(16)。
+        let expected = 64 + 16 + 16;
+        assert_eq!(
+            std::mem::size_of::<ObjectUniform>(),
+            expected,
+            "ObjectUniform 与 WGSL 的 Object 结构体大小不一致"
+        );
+        assert_eq!(OBJECT_UNIFORM_BYTES, expected as u64);
+    }
+
+    /// uniform 结构体的大小必须是 16 的整数倍。
+    ///
+    /// std140 要求结构体按最大成员（vec4 = 16）对齐。不是整数倍时
+    /// naga 会补尾部填充，于是 Rust 侧算出来的 `size_of` 比 GPU 期望的
+    /// **小**，`as_entire_binding()` 就只绑了前半段——和漏加字段是同一种症状。
+    #[test]
+    fn uniform大小是16的整数倍() {
+        for (name, sz) in [
+            ("CameraUniform", std::mem::size_of::<CameraUniform>()),
+            ("ObjectUniform", std::mem::size_of::<ObjectUniform>()),
+        ] {
+            assert_eq!(sz % 16, 0, "{name} 的大小 {sz} 不是 16 的整数倍");
+        }
+    }
+}

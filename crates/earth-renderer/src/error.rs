@@ -84,6 +84,30 @@ pub enum RenderError {
     /// 引用了已释放或从未创建的资源句柄。
     #[error("无效资源句柄：{0}")]
     InvalidHandle(String),
+
+    /// **wgpu 校验失败**（着色器编译不过、绑定不匹配、附件状态冲突……）。
+    ///
+    /// # 为什么单独成变体
+    ///
+    /// 这类失败在 wgpu 的默认路径下是**静默的**：它只调一次
+    /// `on_uncaptured_error`（本项目的实现是 `log::error!`），
+    /// 随后相关 draw / pipeline 直接失效。没装 logger 的环境里
+    /// 就表现为「画面全黑、零报错」。
+    ///
+    /// 项目里实际踩过：把 `earth.wgsl` 的 `encode_for_target` 搬到独立
+    /// 着色器模块，漏了 `camera` 的绑定声明，naga 报
+    /// `no definition in scope for identifier: camera`，
+    /// 而屏幕只是全黑——排查了四轮才定位。
+    ///
+    /// 把校验错误做成显式变体，调用方（尤其测试）就能把它当失败处理，
+    /// 而不是依赖「有没有人装了 logger」这种环境前提。
+    #[error("{what} 校验失败：{detail}")]
+    Validation {
+        /// 失败的操作描述（例如「创建星空着色器」）。
+        what: String,
+        /// wgpu 的原始错误文本。
+        detail: String,
+    },
 }
 
 impl RenderError {
@@ -92,6 +116,17 @@ impl RenderError {
         Self::Init {
             stage,
             reason: reason.into(),
+        }
+    }
+
+    /// 构造校验错误。
+    ///
+    /// `what` 应说明**在做什么**（不是「出错了」），
+    /// 这样日志里能直接看出是哪一步的着色器/管线。
+    pub fn validation(what: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self::Validation {
+            what: what.into(),
+            detail: detail.into(),
         }
     }
 }
@@ -128,5 +163,28 @@ mod tests {
         };
         assert!(matches!(cap, RenderError::UnsupportedCapability { .. }));
         // 调用方靠这个区分「降级」还是「放弃」
+    }
+
+    /// 校验错误必须同时说清「在做什么」和「wgpu 说了什么」。
+    ///
+    /// # 这条测的是一个真实的排查成本
+    ///
+    /// 着色器编译失败时 wgpu 只给出一句 naga 原文
+    /// （`no definition in scope for identifier: camera`），
+    /// 单看它不知道是哪个着色器、哪一步。加上 `what` 之后
+    /// 日志能直接定位到 `创建星空着色器`。
+    #[test]
+    fn 校验错误带操作描述与原文() {
+        let e = RenderError::validation(
+            "创建星空着色器",
+            "no definition in scope for identifier: `camera`",
+        );
+        let s = e.to_string();
+        assert!(s.contains("创建星空着色器"), "应含操作描述：{s}");
+        assert!(s.contains("`camera`"), "应含 wgpu 原文：{s}");
+        assert!(
+            matches!(e, RenderError::Validation { .. }),
+            "必须是 Validation 变体，调用方靠它区分「可降级」与「代码有 bug」"
+        );
     }
 }
