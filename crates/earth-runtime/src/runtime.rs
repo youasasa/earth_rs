@@ -430,9 +430,29 @@ impl Runtime {
             self.targets.retain(|_, v| !v.is_empty());
         }
 
-        // 按遍历顺序收集（粗层级在前），让画面尽快从占位变成有内容。
+        // **按「离视线中心的远近」排序，而不是按 TileId 顺序。**
+        //
+        // # 不排序的实测后果
+        //
+        // `visible_tiles()` 按 TileId 升序，`x` 小的（美洲、太平洋）排在
+        // 前面。而 `streamer` 每轮只发 `max_in_flight` 个请求，于是下载
+        // 额度**永远被西边的瓦片吃掉**，相机所在的北京一带永远轮不到。
+        //
+        // 诊断证据：可见 59 个瓦片（含 `L3(13,4)` 北京），但投递的全是
+        // `x=0` 那批（美洲）。`delivered` 一直涨，引擎的
+        // `delivered_tile_count()` 恒为 0。
+        //
+        // Cesium 的 `TileReplacementQueue` 也按屏幕空间误差/距离优先，
+        // 这里用同样的思路：视线中心附近的先下。粗层永远优先，保证不空洞。
+        let center = self.engine.camera().center;
+        let mut ordered: Vec<TileId> = visible.clone();
+        ordered.sort_by(|a, b| {
+            a.level
+                .cmp(&b.level)
+                .then_with(|| tile_distance_to(*a, center).total_cmp(&tile_distance_to(*b, center)))
+        });
         let mut order: Vec<TileXyz> = Vec::new();
-        for tile in &visible {
+        for tile in &ordered {
             let Ok(list) =
                 earth_engine::online_tiles::imagery_requests(*tile, self.imagery_max_zoom)
             else {
@@ -482,6 +502,20 @@ impl Runtime {
             cam.zoom(z);
         }
     }
+}
+
+/// 瓦片中心到某经纬度点的球面角距离（只用于请求排序，精度无所谓）。
+fn tile_distance_to(tile: TileId, center: earth_math::ellipsoid::Cartographic) -> f64 {
+    let Ok(rect) = earth_engine::tiles::geographic_rect(tile) else {
+        return f64::INFINITY;
+    };
+    let (lon, lat) = rect.center();
+    // 经纬度平方差：对「谁更近」这个比较足够，且不会因为跨 180° 经线
+    // 出现数值异常（瓦片级别下影响可忽略）。
+    let dlon = (lon - center.longitude).abs();
+    let dlon = dlon.min(std::f64::consts::TAU - dlon);
+    let dlat = lat - center.latitude;
+    dlon * dlon + dlat * dlat
 }
 
 #[cfg(test)]
@@ -770,6 +804,71 @@ mod flow_tests {
         assert!(
             rt.delivered_tiles() > 0,
             "引擎应真正收到瓦片——delivered>0 但引擎为 0 说明投给了不存在的槽"
+        );
+    }
+
+    /// **下载顺序必须优先近处瓦片，而不是按 TileId 顺序。**
+    ///
+    /// # 这条守的是一个「画面只有正中一块清晰」的 bug
+    ///
+    /// `visible_tiles()` 按 TileId 升序，`x` 小的（美洲、太平洋）排前面。
+    /// `streamer` 每轮只发 `max_in_flight` 个请求，于是下载额度被西边的
+    /// 瓦片吃光，相机所在的区域永远轮不到。
+    ///
+    /// 诊断证据：可见 59 个瓦片（含北京 `L3(13,4)`），但投递的全是
+    /// `x=0` 那批；`delivered` 一直涨，`delivered_tile_count()` 恒为 0。
+    ///
+    /// 现在 `pump` 按「粗层优先，同层按到视线中心的距离」排序，这条测
+    /// 直接验证 `tile_distance_to` 的单调性——它是排序的依据。
+    #[test]
+    fn 瓦片距离按离视点远近单调() {
+        use earth_math::ellipsoid::Cartographic;
+        // 北京作为视点中心。
+        let center = Cartographic {
+            longitude: 116.39_f64.to_radians(),
+            latitude: 39.91_f64.to_radians(),
+            height: 0.0,
+        };
+        // L3 的三块瓦片：北京附近 vs 美洲 vs 太平洋。
+        let near = TileId {
+            scheme: earth_streaming::TilingScheme::Geographic,
+            level: 3,
+            x: 13,
+            y: 3,
+        };
+        let mid = TileId {
+            scheme: earth_streaming::TilingScheme::Geographic,
+            level: 3,
+            x: 4,
+            y: 3,
+        };
+        let far = TileId {
+            scheme: earth_streaming::TilingScheme::Geographic,
+            level: 3,
+            x: 0,
+            y: 3,
+        };
+        let d_near = tile_distance_to(near, center);
+        let d_eur = tile_distance_to(mid, center);
+        let d_am = tile_distance_to(far, center);
+        // 北京附近必须最近——这是排序的全部目的。
+        assert!(
+            d_near < d_eur && d_near < d_am,
+            "北京附近瓦片应最近：北京 {d_near} / 欧洲 {d_eur} / 美洲 {d_am}"
+        );
+        // 且要拉开明显差距，否则排序在额度紧张时起不到作用。
+        assert!(
+            d_near * 2.0 < d_eur.min(d_am),
+            "近处与远处的距离差距应显著：北京 {d_near} / 次近 {}",
+            d_eur.min(d_am)
+        );
+        // 注意：**美洲可以比欧洲更近**——从北京向东跨太平洋到美洲
+        // （约 100°）比向西到欧洲（约 80°）在球面上未必更远，取经线
+        // 最短弧之后两者是同一量级。所以不能断言 `d_eur < d_am`。
+        // 这条测试真正要钉的是「近处明显更近」，而不是全球的大小顺序。
+        assert!(
+            d_eur.is_finite() && d_am.is_finite(),
+            "远距离瓦片的距离必须有限：欧洲 {d_eur} / 美洲 {d_am}"
         );
     }
 

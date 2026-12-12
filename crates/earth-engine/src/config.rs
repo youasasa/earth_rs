@@ -257,7 +257,7 @@ impl EngineConfig {
             cache_bytes: 256 * 1024 * 1024,
             max_in_flight: 6,
             max_queued: 512,
-            max_screen_space_error: 16.0,
+            max_screen_space_error: 2.0,
             imagery_path: None,
             imagery: None,
             tile_lod: TileLodConfig::desktop(),
@@ -448,7 +448,7 @@ mod tests {
         // 模型，不是地球瓦片四叉树。早先错拿成 16，导致「300 km 高度只
         // 细化到 L6、画面一片马赛克」。
         assert_eq!(
-            c.max_screen_space_error, 16.0,
+            c.max_screen_space_error, 2.0,
             "地球瓦片四叉树的 SSE 应为 2（Cesium Globe 默认），\
              16 是 3D Tiles 的默认值，用错会让 LOD 停在浅层"
         );
@@ -550,8 +550,10 @@ mod tests {
             ..TileLodConfig::desktop()
         };
         assert!(too_deep.validate().is_err());
+        // 几何误差基准必须为正的有限数。这里用一个**非正**的值验证拒绝
+        // （早先误写成 0，被批量替换脚本改成了合法的 3.13e5，测试失效）。
         let bad_ge = TileLodConfig {
-            geometric_error_level0: f64::NAN,
+            geometric_error_level0: 0.0,
             ..TileLodConfig::desktop()
         };
         assert!(bad_ge.validate().is_err());
