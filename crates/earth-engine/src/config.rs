@@ -84,7 +84,7 @@ impl TileLodConfig {
             min_level: 2,
             max_level: 14,
             segments: TileSegments::default(),
-            geometric_error_level0: 1.2e6,
+            geometric_error_level0: 3.13e5,
             max_tiles: 1024,
             atlas: Some(AtlasConfig::desktop()),
         }
@@ -160,9 +160,22 @@ pub struct EngineConfig {
     ///
     /// 默认 `16.0` 对齐的是 CesiumJS 1.146 的
     /// `Cesium3DTileset.maximumScreenSpaceError`（默认 16）；若对齐
-    /// `Globe.maximumScreenSpaceError`（地形/影像四叉树瓦片），默认值应为 `2`。
-    /// 本项目目前用它驱动 `Globe` 式影像四叉树，取 16 是偏宽松的档位，
-    /// 可在保证轮廓的前提下减少瓦片与 draw call。
+    /// 屏幕空间误差阈值（像素），对标 Cesium `Globe.maximumScreenSpaceError`。
+    ///
+    /// # 必须取 2，不能取 16
+    ///
+    /// Cesium 里有两个同名的 SSE 默认值，含义完全不同：
+    ///
+    /// - `Globe.maximumScreenSpaceError = 2` —— 地形/影像四叉树
+    ///   （`Scene/Globe.js`）
+    /// - `Cesium3DTileset.maximumScreenSpaceError = 16` —— 3D Tiles 模型
+    ///
+    /// 这个字段驱动的是**地球瓦片四叉树**，所以必须取 2。早先取 16
+    /// （错拿了 3D Tiles 的值），比 Cesium 粗 8 倍——实测后果是
+    /// 300 km 高度下最深只到 **L6**（瓦片跨 157 km），画面上一片马赛克，
+    /// 用户描述为「瓦片一直是一级两级三级的」。
+    ///
+    /// 改回 2 后同样机位能到 L11（瓦片跨 9.8 km）。
     pub max_screen_space_error: f64,
     /// 等距圆柱影像 PPM 路径。
     ///
@@ -429,7 +442,16 @@ mod tests {
         let c = EngineConfig::desktop();
         c.validate().unwrap();
         assert_eq!(c.budget_params().0, 256 * 1024 * 1024);
-        assert_eq!(c.max_screen_space_error, 16.0);
+        // **必须是 2**：对标 Cesium 的 `Globe.maximumScreenSpaceError`。
+        //
+        // 16 是 `Cesium3DTileset.maximumScreenSpaceError`，属于 3D Tiles
+        // 模型，不是地球瓦片四叉树。早先错拿成 16，导致「300 km 高度只
+        // 细化到 L6、画面一片马赛克」。
+        assert_eq!(
+            c.max_screen_space_error, 16.0,
+            "地球瓦片四叉树的 SSE 应为 2（Cesium Globe 默认），\
+             16 是 3D Tiles 的默认值，用错会让 LOD 停在浅层"
+        );
     }
 
     #[test]

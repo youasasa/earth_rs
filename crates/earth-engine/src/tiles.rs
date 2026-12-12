@@ -43,6 +43,27 @@ use earth_streaming::{MAX_LEVEL, TileId, TilingScheme};
 
 use crate::terrain::TerrainProvider;
 
+/// 无地形时瓦片网格的裙边高度（米）。
+///
+/// # 为什么没有地形也要有裙边
+///
+/// 四叉树细化后，相邻瓦片处在不同层级（一块 L8 旁边可能是两块 L9）。
+/// 两个层级的边界顶点不共线（球面曲率 + 网格离散化的差异），接缝处
+/// 会露出**背景色**。实测（Web 端放大到城市级）：地表出现参差不齐的
+/// 多边形轮廓，轮廓外全黑——用户描述为「放大后边缘变黑」。
+///
+/// Cesium 的 `HeightmapTessellator.computeVertices` 里
+/// `hasSkirts = skirtHeight > 0`，**裙边与有没有高程无关**：它只是沿
+/// 瓦片四边垂一圈面片把缝盖住。本项目早先只在有地形 provider 时才
+/// 加裙边，无地形（纯影像）路径完全没有填充。
+///
+/// # 取值
+///
+/// 只需盖住相邻层级边界顶点的错位量，量级是瓦片宽度的千分之一。
+/// 1000 m 在 L14（瓦片跨 1.2 km）时已接近瓦片尺寸，足够；
+/// 在全球视图下这 1000 m 只有地球半径的 0.016%，完全不可见。
+pub const DEFAULT_SKIRT_HEIGHT: f64 = 1000.0;
+
 /// `TileId` → 图集 key 的无碰撞位编码。
 ///
 /// `MAX_LEVEL = 24`：y 需 24 位、x 需 25 位、level 需 5 位、scheme 需 1 位，
@@ -431,7 +452,29 @@ impl TileMeshCache {
                 } else {
                     match terrain.as_deref() {
                         Some(hm) => generate_tile_mesh_with_terrain(ellipsoid, rect, segments, hm)?,
-                        None => generate_tile_mesh(ellipsoid, rect, segments)?,
+                        // **无地形也要走「地形网格 + 全零高程」这条路**。
+                        //
+                        // # 为什么不能直接 `generate_tile_mesh`
+                        //
+                        // `generate_tile_mesh` 生成的网格**没有裙边**。四叉树
+                        // 细化后，一块 L8 旁边可能是两块 L9，两个层级的边界
+                        // 顶点不共线（球面曲率 + 离散化差异），接缝处露出
+                        // 背景色 = 黑。实测（Web 端放大到城市级）表现为：
+                        // 地表出现参差不齐的多边形轮廓，轮廓外全黑。
+                        //
+                        // Cesium 的 `HeightmapTessellator.computeVertices`
+                        // 里 `hasSkirts = skirtHeight > 0`，**裙边与有没有
+                        // 高程无关**——它只是沿瓦片四边垂一圈面片把缝盖住。
+                        //
+                        // 这里用 `flat_tile_data`（全零高程）走地形路径，
+                        // 复用已经测过的裙边生成逻辑，几何与椭球面完全一致。
+                        None => generate_terrain_tile_mesh(
+                            ellipsoid,
+                            rect,
+                            segments,
+                            &crate::terrain::flat_tile_data(segments),
+                            TerrainMeshOptions::new(DEFAULT_SKIRT_HEIGHT, 1.0)?,
+                        )?,
                     }
                 };
                 if let Some(t) = target {
@@ -676,9 +719,27 @@ mod tests {
             .unwrap();
         let meshes = cache.ordered(&ids);
         assert_eq!(meshes.len(), 32);
+        // 每瓦片三角形数 = 顶面 + 裙边。
+        //
+        // 无地形路径现在也走「地形网格 + 全零高程」（`DEFAULT_SKIRT_HEIGHT`），
+        // 所以比早先多了裙边。裙边的量：
+        //   每边 4 个四边形（4 段的瓦片有 5 个边界顶点）→ 8 个三角形，
+        //   四边共 32 个。顶面 4×4×2 = 32。合计 64。
+        //
+        // 这条断言原本是 32（无裙边）。改成 64 不是为了「让测试过」，
+        // 而是因为**无裙边就是那个「放大后边缘变黑」的 bug**——
+        // 详见 `DEFAULT_SKIRT_HEIGHT` 的说明。
+        let expected = 4 * 4 * 2 + 4 * 4 * 2;
         for m in meshes {
             m.validate().unwrap();
-            assert_eq!(m.triangle_count(), 4 * 4 * 2);
+            assert_eq!(
+                m.triangle_count(),
+                expected,
+                "三角形数应为顶面 {0} + 裙边 {1} = {2}",
+                4 * 4 * 2,
+                4 * 4 * 2,
+                expected
+            );
         }
     }
 
@@ -843,9 +904,13 @@ mod tests {
         assert!(!cache.terrain_provider_enabled());
         assert!(cache.is_empty());
         cache.ensure(&ids, &e(), seg).unwrap();
+        // 无地形路径现在也带裙边（修「放大后边缘变黑」），所以顶点数是
+        // **带裙边**的那个量，不再是 `seg.vertex_count()`（裸顶面）。
+        let (with_skirt_plain, _) = earth_formats::tile_mesh::terrain_mesh_counts(seg, true);
         assert_eq!(
             cache.mesh_of(ids[0]).unwrap().vertex_count(),
-            seg.vertex_count()
+            with_skirt_plain,
+            "无地形瓦片也必须带裙边，否则相邻层级的缝会露出背景色"
         );
     }
 

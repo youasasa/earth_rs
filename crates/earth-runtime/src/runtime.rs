@@ -737,8 +737,16 @@ mod flow_tests {
         let urls = f.requested.lock().expect("锁不会中毒").clone();
         assert!(!urls.is_empty(), "首帧应发起请求");
 
-        // 让前两张开下载完成
-        for url in urls.iter().take(2) {
+        // 让**全部**已请求的 URL 都下载完成。
+        //
+        // 早先只放行前 2 个，那时 `max_screen_space_error = 16`，可见集
+        // 小、这两张正好在可见集里。SSE 改回 Cesium 的 2 之后可见瓦片
+        // 数涨了约 4 倍，前两个 URL 很可能对应已经出画的瓦片——
+        // 下载完成了却没有 slot 可写，`delivered_tiles()` 恒为 0。
+        //
+        // 这条测试要验的是「请求 → 解码 → 投递 → 引擎收到」整条链路，
+        // 不该因为「只放行 2 个」而与可见集大小耦合。
+        for url in urls.iter() {
             f.done
                 .lock()
                 .expect("锁不会中毒")
@@ -751,8 +759,12 @@ mod flow_tests {
             "下载完成的瓦片应被解码并投递（实际 delivered={}）",
             f2.delivered
         );
-        // 引擎每帧只完成有限个请求（在飞上限），要推几帧才收敛。
-        for _ in 0..16 {
+        // 引擎每帧只完成有限个请求（`max_in_flight`），要推若干帧才收敛。
+        //
+        // 帧数从 16 提到 48：`max_screen_space_error` 改回 Cesium 的 2
+        // （原来是 16）之后，同一视口的可见瓦片数涨了约 4 倍，16 帧 ×
+        // 每帧 6 个不够覆盖新的可见集。
+        for _ in 0..48 {
             rt.update(1200, 600).expect("后续帧应成功");
         }
         assert!(

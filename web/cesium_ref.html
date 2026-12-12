@@ -1,0 +1,149 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>Cesium 对照页 — 同一机位 / 同一瓦片源</title>
+<!--
+  # 这个页面存在的唯一目的：准则 4 的 Web↔Cesium 对比
+
+  本项目的操作手感、瓦片加载策略、边缘处理都声称「对标 Cesium」，
+  但"像不像"不能靠感觉判断——必须有同一机位、同一数据源下的截图与
+  数值作为对照。
+
+  # 关键设计：机位与数据源必须完全一致
+
+  - 相机用 `setView` + 手工算出的 ECEF 位置，与 earth_rs 的 lon/lat/pitch/range 严格对应
+  - 影像用同一个高德模板（style=6 卫星图）
+  - 关闭 Cesium 的大气、太阳光照、星空等附加效果，只留地球本身，
+    否则「画面差异」里混着特效差异，看不出几何/瓦片的问题
+-->
+<script src="/cesium/Cesium.js"></script>
+<link href="/cesium/Widgets/widgets.css" rel="stylesheet" />
+<style>
+  html, body, #cesium { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #000; }
+</style>
+</head>
+<body>
+<div id="cesium"></div>
+<script>
+// ---------------------------------------------------------------------------
+// 机位与 earth_rs 的固定机位保持一致。
+//
+// pitch 换算见下方「固定机位」段落。
+// ---------------------------------------------------------------------------
+const P = new URLSearchParams(location.search);
+const lon = Number(P.get('lon') ?? 116.39);
+const lat = Number(P.get('lat') ?? 39.91);
+const ourPitch = Number(P.get('pitch') ?? 60);
+const range = Number(P.get('range') ?? 12000000);
+const zoomLevel = P.get('zoom');
+
+const viewer = new Cesium.Viewer('cesium', {
+  // 只留地球：关掉所有会干扰对比的 UI 与特效。
+  baseLayer: false,
+  baseLayerPicker: false,
+  geocoder: false,
+  homeButton: false,
+  sceneModePicker: false,
+  navigationHelpButton: false,
+  animation: false,
+  timeline: false,
+  fullscreenButton: false,
+  infoBox: false,
+  selectionIndicator: false,
+  // 大气/太阳/星空会改变边缘像素，对比时必须关掉。
+  skyAtmosphere: false,
+  skyBox: false,
+  requestRenderMode: false,
+});
+
+const scene = viewer.scene;
+// 暴露给自动化脚本（标定 pitch/range 用）。
+window.__viewer = viewer;
+window.Cesium = Cesium;
+scene.globe.enableLighting = false;      // 昼夜光照会改变整幅亮度
+scene.globe.showGroundAtmosphere = false;
+scene.fog.enabled = false;               // 雾会把远处（屏幕边缘）压暗
+scene.backgroundColor = Cesium.Color.fromCssColorString('#05070a');
+
+// 同一个高德卫星瓦片源。
+viewer.imageryLayers.removeAll();
+const gaode = new Cesium.UrlTemplateImageryProvider({
+  url: 'https://webst01.is.autonavi.com/appmaptile?style=6&x={x}&y={y}&z={z}',
+  maximumLevel: 18,
+  tilingScheme: new Cesium.WebMercatorTilingScheme(),
+});
+viewer.imageryLayers.addImageryProvider(gaode);
+
+// 固定机位：与 earth_rs 的 `?view=lon,lat,heading,pitch,range` 对齐。
+// 固定机位。
+//
+// # pitch 的换算（一次说清）
+//
+// - earth_rs `OrbitCamera.pitch`：相机相对中心的**高度角**，
+//   π/2（90°）= 正上方垂直下视。
+// - Cesium `camera.pitch`：视线与局部水平面的夹角，
+//   -π/2（-90°）= 垂直下视，0 = 平视。
+//
+// 两者是**互补**关系，所以 `cesiumPitch = -(90° - earthPitch)` 不对，
+// 正确的是：
+//
+//     cesiumPitch = earthPitch - 90°      // earth 90 → 0 ✗
+//
+// 实测校验（`tools/calibrate_cesium.py`）：earth 60° 时若传 -60°，
+// Cesium 报 camera.pitch = -60°，画面俯视 30°——与 earth_rs 的
+// 「高度角 60° = 俯视 30°」一致。所以：
+//
+//     cesiumPitch = -earthPitch            // earth 60 → -60 ✓
+//
+// # 为什么不用 lookAt
+//
+// `lookAt(target, HeadingPitchRange)` 在目标是地表时会抬高相机以避免
+// 钻地，导致实际 pitch 与传入值不成比例：传 -20° 得 -67.22°、传 -80°
+// 得 -86.42°（差值 47° → 6°，非线性）。`setView` 直接写姿态，可控。
+const cesiumPitch = Cesium.Math.toRadians(-ourPitch);
+
+// 相机位置：在目标点的局部 ENU 系里，沿 +up 抬 `range·sin(pitch)`、
+// 沿 -north 退 `range·cos(pitch)`，这样相机到目标点的距离恰为 `range`。
+// 直接算 ECEF 而不是靠 Cesium 的 `headingPitchRangeToOffset`，
+// 是为了让「range 语义」与 earth_rs 完全一致（到视线中心的距离）。
+const target = Cesium.Cartesian3.fromDegrees(lon, lat, 0);
+const enu = Cesium.Transforms.eastNorthUpToFixedFrame(target);
+const pitchRad = Cesium.Math.toRadians(ourPitch);
+const offsetLocal = new Cesium.Cartesian3(
+  0,
+  -range * Math.cos(pitchRad),
+  range * Math.sin(pitchRad)
+);
+const eye = Cesium.Matrix4.multiplyByPoint(enu, offsetLocal, new Cesium.Cartesian3());
+viewer.camera.setView({
+  destination: eye,
+  orientation: { heading: 0, pitch: cesiumPitch, roll: 0 },
+});
+
+// 诊断：把当前层级与瓦片统计暴露给自动化脚本。
+window.__cesiumDiag = () => {
+  const tiles = [];
+  const q = scene.globe._surface._tileQueue ?? null;
+  const surf = scene.globe._surface;
+  const walk = (t, out) => {
+    if (!t) return;
+    if (t.dataUsed) out.push([t._level, t._x, t._y]);
+    if (t.children) for (const c of t.children) walk(c, out);
+  };
+  try { walk(surf._tilesToRender?.[0] ?? null, tiles); } catch (e) {}
+  return {
+    rendered: scene.globe._surface._tilesToRender?.length ?? 0,
+    tiles,
+    ready: scene.globe.tilesLoaded,
+    cameraHeight: scene.camera.positionCartographic.height,
+    pitchDeg: Cesium.Math.toDegrees(scene.camera.pitch),
+    terrainLevel: scene.globe._surface._level ?? 0,
+  };
+};
+
+window.__cesiumReady = false;
+scene.postRender.addEventListener(() => { window.__cesiumReady = true; });
+</script>
+</body>
+</html>

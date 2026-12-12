@@ -965,12 +965,19 @@ mod tests {
             "每个可见瓦片应各上传一段几何"
         );
         assert!(session.tile_count() > 1, "分块 LOD 应产生多次 draw call");
+        // 索引数 = 瓦片数 × 每瓦片三角形数 × 3。
+        //
+        // **必须按「带裙边」算**：无地形路径现在也生成裙边（修
+        // 「放大后边缘变黑」），`segments.index_count()` 是裸顶面的量，
+        // 会比实际少 4*(lon+lat) 个三角形。
+        let (_, tris) =
+            earth_formats::tile_mesh::terrain_mesh_counts(engine.config().tile_lod.segments, true);
         assert_eq!(
             session.total_index_count(),
-            u64::from(
-                frame.visible_tiles.len() as u32
-                    * engine.config().tile_lod.segments.index_count() as u32
-            )
+            frame.visible_tiles.len() as u64 * tris as u64 * 3,
+            "索引数应为 瓦片数 {} × 每瓦片三角形 {} × 3",
+            frame.visible_tiles.len(),
+            tris
         );
 
         let mut non_bg = 0usize;

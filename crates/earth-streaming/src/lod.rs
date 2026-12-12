@@ -39,7 +39,7 @@
 //! 判定足够，真实椭球只影响米级距离）。这样本模块能在 CI 里被完整
 //! 测试，也能被 Web 后端直接复用。
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::f64::consts::{FRAC_PI_2, PI};
 
 use crate::{
@@ -103,7 +103,7 @@ impl LodView {
             max_sse: 2.0,
             min_level: 2,
             max_level: 14,
-            geometric_error_level0: 1.2e6,
+            geometric_error_level0: 3.13e5,
             planet_radius: 6.371e6,
             max_tiles: 1024,
         }
@@ -227,7 +227,55 @@ pub fn select_tiles(scheme: TilingScheme, view: &LodView) -> Result<LodSelection
     let altitude = (eye_len - view.planet_radius).max(0.0);
     let half_fov = view.vertical_fov * 0.5;
 
-    let mut queue: VecDeque<TileId> = scheme.roots()?.into();
+    // **优先队列（按 SSE 降序），不是 BFS 队列。**
+    //
+    // # 为什么这决定了「边缘有没有黑块」
+    //
+    // 早先用 `VecDeque` 做广度优先：先把一整层铺满，再进下一层。
+    // 预算一旦用尽，被迫停下时**所有瓦片都停在同一层**——实测北京
+    // 斜视机位下是 `{5: 372, 6: 477}`，只有两种层级。于是：
+    //
+    // - 视线中心（本该 L10 才清楚）只有 L6，地面是糊的；
+    // - 远处本该保留 L5 的地方和近处的 L6 混在一起，分辨率差一截，
+    //   画面上就是**深浅不一的矩形块**；
+    // - 屏幕边缘的瓦片因为预算耗尽完全没细分，看起来像**黑缺口**。
+    //
+    // Cesium 的做法是 `QuadtreePrimitive` 用 `TileReplacementQueue` +
+    // 按 `screenSpaceError` 优先：最该细化的先细化，远处保持粗层。
+    // 这样预算落在**视觉收益最大**的地方，层级自然拉开（近深远浅），
+    // 而不是「全体同层、还都很粗」。
+    //
+    // 用 `BinaryHeap` 的 `max-heap` 语义：`f64` 不能直接 `Ord`，
+    // 用 `total_cmp` 包一层，与 `priority.rs` 的做法一致。
+    #[derive(PartialEq)]
+    struct Node {
+        sse: f64,
+        tile: TileId,
+    }
+    impl Eq for Node {}
+    impl Ord for Node {
+        fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+            // SSE 大的优先；相等时按 TileId 定序，保证遍历顺序可复现。
+            self.sse
+                .total_cmp(&other.sse)
+                .then_with(|| other.tile.cmp(&self.tile))
+        }
+    }
+    impl PartialOrd for Node {
+        fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+
+    let mut queue: std::collections::BinaryHeap<Node> = std::collections::BinaryHeap::new();
+    // 根节点的 SSE 取最大值，保证它们最先被处理（根的 sse 尚不可知，
+    // 但根只有 8 个，先后无关紧要）。
+    for root in scheme.roots()? {
+        queue.push(Node {
+            sse: f64::INFINITY,
+            tile: root,
+        });
+    }
     // (瓦片, 该瓦片的 SSE)。先成对收集，最后一起排序，保证 scores 与 tiles 同序。
     let mut collected: Vec<(TileId, f64)> = Vec::new();
     let mut visited = 0usize;
@@ -235,7 +283,12 @@ pub fn select_tiles(scheme: TilingScheme, view: &LodView) -> Result<LodSelection
     let mut culled = 0usize;
     let mut max_level_reached = 0u32;
 
-    while let Some(tile) = queue.pop_front() {
+    while let Some(Node {
+        sse: queued_sse,
+        tile,
+    }) = queue.pop()
+    {
+        let _ = queued_sse;
         visited += 1;
         if visited > MAX_VISITED_NODES {
             return Err(StreamingError::LodNodeBudgetExceeded {
@@ -360,7 +413,17 @@ pub fn select_tiles(scheme: TilingScheme, view: &LodView) -> Result<LodSelection
             && budget_left;
 
         if should_refine {
-            queue.extend(tile.children()?);
+            // 孩子入队时必须带上**它自己的 SSE**，否则优先队列没有依据。
+            // 用父的 sse 推算孩子的：几何误差每层减半，距离几乎不变，
+            // 所以孩子的 SSE ≈ 父的 SSE / 2。精确值在它出队时会重新算，
+            // 这里只用于排序（排序错一点不影响正确性，只影响预算分配顺序）。
+            let child_sse = sse * 0.5;
+            for c in tile.children()? {
+                queue.push(Node {
+                    sse: child_sse,
+                    tile: c,
+                });
+            }
             refined += 1;
         } else {
             max_level_reached = max_level_reached.max(tile.level);
@@ -805,6 +868,82 @@ mod tests {
         );
     }
 
+    /// **地球必须被完整覆盖：瓦片数要够多，层级要够深，且不能有「边缘粗块」。**
+    ///
+    /// # 这条守的是实测看到的两个画面缺陷
+    ///
+    /// 用户反馈（Web 端，北京 pitch 60°、range 1.2e7，高德在线瓦片）：
+    ///
+    /// 1. 地表出现**几块巨大的深色矩形**——层级混杂，深浅不一；
+    /// 2. 地球**上下边缘有黑色缺口**，像被切平了。
+    ///
+    /// 同机位的 Cesium 参考图则是完整、清晰、边缘平滑的。
+    ///
+    /// # 判据
+    ///
+    /// - 瓦片数：覆盖一个球面所需的最少瓦片数。L8 全球 768 个，
+    ///   斜视只看到一部分，但也不该只有几十个（实测只有 42 个）。
+    /// - 层级：视线中心附近必须是深层级（>= 8），否则地面是糊的。
+    /// - **无边缘粗块**：最深层级与最浅层级之差不能超过 3 层。
+    ///   差 5 层意味着「一边是 L10 的清晰块，一边是 L5 的糊块」，
+    ///   视觉上就是那些深色矩形。
+    #[test]
+    fn 斜视俯瞰时瓦片数量与层级都要够() {
+        // 北京，pitch 60°，距离 1.2e7：与用户实际看到的机位一致。
+        let lat = 39.91_f64.to_radians();
+        let lon = 116.39_f64.to_radians();
+        let r = 6.371e6;
+        // 相机在视线中心的 ENU 系里：pitch 60° 表示从地平线抬高 60°，
+        // 所以相机位置 = 中心 + 上方向 * r*sin(60) - 前方向 * r*cos(60)。
+        let range = 1.2e7_f64;
+        let pitch = 60_f64.to_radians();
+        let (sl, cl) = lat.sin_cos();
+        let (so, co) = lon.sin_cos();
+        let center = [r * cl * co, r * cl * so, r * sl];
+        // 上方向（径向）与北方向。
+        let up = [cl * co, cl * so, sl];
+        let north = [-sl * co, -sl * so, cl];
+        let eye = [
+            center[0] + up[0] * range * pitch.sin() - north[0] * range * pitch.cos(),
+            center[1] + up[1] * range * pitch.sin() - north[1] * range * pitch.cos(),
+            center[2] + up[2] * range * pitch.sin() - north[2] * range * pitch.cos(),
+        ];
+        // 视线方向：从 eye 指向 center。
+        let fwd = [center[0] - eye[0], center[1] - eye[1], center[2] - eye[2]];
+        let n = (fwd[0] * fwd[0] + fwd[1] * fwd[1] + fwd[2] * fwd[2]).sqrt();
+        let view = LodView {
+            camera_position: eye,
+            camera_forward: [fwd[0] / n, fwd[1] / n, fwd[2] / n],
+            ..overview()
+        };
+        let sel = select_tiles(TilingScheme::Geographic, &view).unwrap();
+        let hist = sel.level_histogram();
+        let min_lv = *hist.keys().min().unwrap();
+        let max_lv = *hist.keys().max().unwrap();
+
+        // 1) 数量：几十个绝对不够铺满斜视下的球面。
+        assert!(
+            sel.tiles.len() >= 150,
+            "只选出 {} 个瓦片（层级分布 {hist:?}）——铺不满球面，\
+             边缘会出现粗块/黑缺口。Cesium 在同样机位下会渲染数百个瓦片",
+            sel.tiles.len()
+        );
+
+        // 2) 中心区域必须够深。
+        assert!(
+            max_lv >= 8,
+            "最深只到 L{max_lv}（分布 {hist:?}）——地面会很糊"
+        );
+
+        // 3) 不能有「边缘粗块」：层级跨度太大意味着远近瓦片分辨率差太多。
+        assert!(
+            max_lv - min_lv <= 3,
+            "层级跨度 {} 层（L{min_lv}..L{max_lv}，分布 {hist:?}）——\
+             跨度大有 5 层以上时，画面会出现明显深浅不一的矩形块",
+            max_lv - min_lv
+        );
+    }
+
     /// **贴近地表时必须细化到足够深——这是「只有两级」的直接判据。**
     ///
     /// # 为什么需要这条
@@ -939,7 +1078,7 @@ mod tests {
             max_sse: 2.0,
             min_level: 2,
             max_level: 6,
-            geometric_error_level0: 1.2e6,
+            geometric_error_level0: 3.13e5,
             planet_radius: 6.356752e6,
             max_tiles: 512,
         }

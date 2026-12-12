@@ -58,6 +58,12 @@ const TILESET_DEMO: &str = "assets/tileset_demo/tileset.json";
 /// 由 `android-activity` 在 Activity 创建时调用。两者同时存在会让 linker
 /// 出现两个 `main` 符号。
 #[cfg(not(target_os = "android"))]
+/// `window --tiles <模板>` 传入的在线瓦片地址。
+///
+/// 用 `OnceLock` 而不是进程环境变量：见 `dispatch` 里 `window` 分支的
+/// 说明（Windows shell 的 `&` 截断、`unsafe_code = deny`）。
+static CLI_TILES: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
 fn main() {
     if let Err(e) = dispatch() {
         eprintln!("earth-viewer: {e}");
@@ -110,7 +116,30 @@ fn dispatch() -> Result<(), Box<dyn std::error::Error>> {
                 sum[2] as f64 / n as f64
             );
         }
-        Some("window") => run_window_mode()?,
+        Some("window") => {
+            // `window [--tiles <模板>]`
+            //
+            // 有了它才能「开箱即用连在线瓦片」：
+            //   earth-viewer window --tiles "https://webst01.is.autonavi.com/appmaptile?style=6&x={x}&y={y}&z={z}"
+            //
+            // # 为什么不走环境变量
+            //
+            // Windows 的 cmd 把模板里的 `&` 当命令分隔符
+            // （`set URL=...&x={x}&y={y}` 会被截断），PowerShell 又有
+            // `HTTPS_PROXY` / `https_proxy` 视作同一个键的老问题。
+            // 命令行参数不经过 shell 解析，最稳。
+            //
+            // 用 `OnceLock` 而不是 `std::env::set_var`：后者在 Rust 2024
+            // 是 `unsafe`（多线程下改环境不安全），而本项目
+            // `unsafe_code = "deny"`。这里只读一次、之后不变，正合 OnceLock。
+            if let Some(tpl) = args.iter().position(|a| a == "--tiles") {
+                let Some(v) = args.get(tpl + 1) else {
+                    return Err("用法：window --tiles <URL模板>".into());
+                };
+                let _ = CLI_TILES.set(v.clone());
+            }
+            run_window_mode()?
+        }
         Some("pick") => {
             let w = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(1280);
             let h = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(720);
@@ -291,11 +320,15 @@ fn online_source() -> Option<Arc<DiskMosaicTileSource>> {
 /// 解码器只覆盖 PPM 与 PNG。
 fn http_tile_source()
 -> Result<Option<Arc<dyn earth_engine::TileDataSource>>, Box<dyn std::error::Error>> {
-    if std::env::var_os("EARTH_HTTP_FETCH").is_none() {
+    // 命令行 `--tiles` 优先于环境变量：前者不经过 shell 解析，可靠得多。
+    let cli = CLI_TILES.get();
+    if cli.is_none() && std::env::var_os("EARTH_HTTP_FETCH").is_none() {
         return Ok(None);
     }
-    let template = std::env::var("EARTH_TILES_URL")
-        .unwrap_or_else(|_| "http://127.0.0.1:8099/tiles/{z}/{x}/{y}.ppm".to_owned());
+    let template = cli
+        .cloned()
+        .or_else(|| std::env::var("EARTH_TILES_URL").ok())
+        .unwrap_or_else(|| "http://127.0.0.1:8099/tiles/{z}/{x}/{y}.ppm".to_owned());
     // 不再拒绝 https：`DefaultTransport` 内部用 rustls 处理。
     let scheme = if template.starts_with("https://") {
         "HTTPS（rustls）"
@@ -1182,8 +1215,13 @@ fn run_window_mode() -> Result<(), Box<dyn std::error::Error>> {
         .into());
     }
     println!("启动原生窗口：{}", WindowConfig::desktop().title);
+    // 文案必须与 `DragKind::for_mouse_button` 的实际映射一致。
+    // 早先这里写「右键 = 调整方位/俯仰」，那是 VSG 惯例；改成 Cesium
+    // 默认之后右键是缩放，文案没跟着改，用户按提示操作会得到相反的结果。
     println!("  左键拖拽 = 旋转地球（改变视线中心，看到不同大陆）");
-    println!("  右键拖拽 = 调整方位 / 俯仰，滚轮 = 缩放，Esc = 退出");
+    println!("  中键拖拽 = 倾斜（只改俯仰角）");
+    println!("  右键拖拽 = 缩放（纵向拖动改变距离），滚轮 = 缩放");
+    println!("  Ctrl+左/右键 = 倾斜，Shift+左键 = 精细观察，Esc = 退出");
     let engine_config = apply_env_overrides(with_imagery(EngineConfig::desktop()));
     let source = online_source();
     if let Some(src) = &source {
@@ -1194,8 +1232,21 @@ fn run_window_mode() -> Result<(), Box<dyn std::error::Error>> {
         let frame = probe.update(1280, 720)?;
         prefetch_tiles(src, &frame)?;
     }
-    let dyn_source: Option<Arc<dyn earth_engine::TileDataSource>> =
-        source.map(|s| s as Arc<dyn earth_engine::TileDataSource>);
+    // **HTTP 在线瓦片必须单独接一次。**
+    //
+    // 早先这里只挂了磁盘缓存源（`online_source`），`http_tile_source`
+    // 只在 `build_engine` 里被调用——而 `build_engine` 在窗口模式下
+    // **只有 `source` 存在时才走**。于是 `window --tiles <url>` 传进来
+    // 的模板被完全忽略，窗口永远是离线底图，且不报任何错（只是
+    // 没有「在线瓦片：...」那行输出）。
+    //
+    // `render` 模式没这个问题，因为它无条件走 `build_engine`。
+    let http_source = http_tile_source()?;
+    let dyn_source: Option<Arc<dyn earth_engine::TileDataSource>> = match http_source {
+        // 网络源优先于磁盘缓存：`build_engine` 里也是这个优先级。
+        Some(s) => Some(s),
+        None => source.map(|s| s as Arc<dyn earth_engine::TileDataSource>),
+    };
     earth_platform::run_window(WindowConfig::desktop(), engine_config, dyn_source)?;
     Ok(())
 }

@@ -47,3 +47,7 @@ web/earth_equirect.png
 # Android 构建产物（APK、调试密钥、中间文件）
 /android/build/
 **/debug.keystore
+
+# Cesium 是「准则 4 双端对比」用的第三方参照，体积大且不该进仓库。
+# 本地通过 `ln -s` 或 `cp -r` 从 node_modules 引入，见 web/README 的说明。
+web/cesium/

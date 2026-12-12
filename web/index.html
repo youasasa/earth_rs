@@ -121,6 +121,10 @@ window.__earthPointerDown = pointer_down;
 window.__earthPointerMove = pointer_move;
 window.__earthPointerUp = pointer_up;
 window.__earthWheel = wheel;
+// 诊断：当前可见瓦片清单 `[[level,x,y],...]`。
+window.__earthTiles = () => {
+  try { return JSON.parse(visible_tiles_json()); } catch (e) { return []; }
+};
 
 const msg = document.getElementById('msg');
 const fps = document.getElementById('fps');

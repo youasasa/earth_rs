@@ -379,6 +379,73 @@ impl<K: Eq + std::hash::Hash + Clone> Default for RequestQueue<K> {
 mod tests {
     use super::*;
 
+    /// **排队中的条目必须能被 `pop_next` 全部取走。**
+    ///
+    /// # 这条守的是一个实测出现的死锁
+    ///
+    /// Web 端放大到城市级时，`RequestStats` 显示
+    /// `queued: 37, in_flight: 0`，而 `Scheduler::tick()` 每帧派发 0 个
+    /// ——队列里明明有 37 个待发请求，却一个也弹不出来，于是
+    /// **除了最早到达的少数瓦片，其余全部停在「糊」的状态**
+    /// （截图表现为：画面正中一块清晰、周围全是马赛克）。
+    ///
+    /// 根因在 `heap` 是**懒删除**的：`cancel` 只改 `entries` 里的状态，
+    /// 不摘 heap 条目，靠 `req.seq != entry.seq` 跳过过期条目。
+    /// 如果同一个 key 被 cancel 后重新 enqueue，新条目的 seq 一定更大，
+    /// 老条目应当被跳过——但如果「跳过」的判定写错，就会把**有效条目**
+    /// 也跳过，`pop_next` 一路弹空返回 `None`，而 `stats.queued` 仍 > 0。
+    ///
+    /// 这条测试直接钉住「enqueue N 个 → pop N 个」这个最基本的性质。
+    #[test]
+    fn 排队条目必须能全部取出() {
+        let mut q: RequestQueue<u32> = RequestQueue::new();
+        let n: usize = 37;
+        for i in 0..n {
+            q.enqueue(i as u32, p(1.0)).unwrap();
+        }
+        assert_eq!(q.stats().queued, n, "入队后 queued 应等于入队数");
+
+        let mut popped = 0;
+        while q.pop_next().is_some() {
+            popped += 1;
+        }
+        assert_eq!(
+            popped,
+            n,
+            "应能弹出全部 {n} 个排队条目，实际只弹出 {popped} 个\
+             （stats.queued={}）",
+            q.stats().queued
+        );
+        assert_eq!(q.stats().queued, 0);
+        assert_eq!(q.stats().in_flight, n);
+    }
+
+    /// **cancel 后重新 enqueue 同一个 key，新条目仍能被取出。**
+    ///
+    /// 这正是引擎每帧做的：`cancel_not_in(可见集)` + 对可见瓦片
+    /// `request`。相机轻微移动时大量瓦片会被 cancel 又立刻重排，
+    /// 这条路径必须不能把队列搞死。
+    #[test]
+    fn 取消后重新入队仍可取出生效() {
+        let mut q: RequestQueue<u32> = RequestQueue::new();
+        // 先全部入队再取消（模拟「上一帧的瓦片出画」）。
+        let ids: Vec<_> = (0..10).map(|i| q.enqueue(i, p(1.0)).unwrap()).collect();
+        for id in ids {
+            q.cancel(id);
+        }
+        assert_eq!(q.stats().queued, 0, "取消后 queued 应归零");
+
+        // 重新入队同一批 key。
+        for i in 0..10 {
+            q.enqueue(i, p(1.0)).expect("取消后同一 key 应可重新入队");
+        }
+        let mut popped = 0;
+        while q.pop_next().is_some() {
+            popped += 1;
+        }
+        assert_eq!(popped, 10, "重新入队的 10 个都应能弹出，实际 {popped}");
+    }
+
     fn p(score: f64) -> RequestPriority {
         RequestPriority::from_score(score)
     }

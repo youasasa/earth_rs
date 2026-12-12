@@ -882,6 +882,24 @@ impl Engine {
             // 相机一动，上一帧的瓦片大半出画，当场取消。
             self.scheduler.cancel_not_in(&visible_set);
             for (i, &tile) in visible_tiles.iter().enumerate() {
+                // **已交付的瓦片不再请求。**
+                //
+                // # 这是一个会把队列永久卡死的 bug
+                //
+                // `scheduler.complete()` 会从 `active_by_key` 里删掉这个 key，
+                // 于是下一帧 `request()` 会把它当成**新请求**重新入队。
+                // 已交付的瓦片既不需要再下载，又被无限重排，结果是：
+                //
+                // - `created` 每帧 +6（= `max_in_flight`），永远在重复劳动；
+                // - `queued` 恒定在可见瓦片数附近，真正的未交付瓦片挤不进去；
+                // - 实测（Web 端城市级）只有最早那批瓦片拿到了影像，
+                //   画面正中一块清晰、周围全是糊的马赛克。
+                //
+                // 台账 `tile_delivery` 就是「已交付」的记录（它随可见集
+                // 裁剪，出画即忘），所以用它跳过最准确。
+                if self.tile_delivery.contains_key(&tile) {
+                    continue;
+                }
                 let priority = if tile.level <= self.config.tile_lod.min_level {
                     // 粗层瓦片先到，避免细化时地表出现空洞。
                     RequestPriority::critical()
@@ -1387,7 +1405,12 @@ mod tests {
     fn 在线数据源交付真实ppm字节且渐次收敛() {
         let mut e = with_fake(true);
         let mut frames = Vec::new();
-        // max_in_flight=6，一帧只完成 6 个请求，需要几帧才铺满可见集。
+        // `max_in_flight=6`，一帧只完成 6 个请求。
+        //
+        // SSE 改回 Cesium 的 2 之后可见瓦片从 ~11 涨到 43，需要 8 帧。
+        // 这里推 12 帧留余量——**修复重复请求前**这条测试在 40 帧下
+        // 也收敛不了，因为每帧派发的 6 个立刻被重新入队，`queued`
+        // 恒定不降（见 `request` 循环里的 `tile_delivery` 判断）。
         for _ in 0..12 {
             frames.push(e.update(800, 600).unwrap());
         }
