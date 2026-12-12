@@ -100,8 +100,28 @@ struct EarthApp {
     ///
     /// 键是 `(zoom, x, y)`：Mercator 瓦片与目标 Geographic 瓦片无关，
     /// 按网络坐标存最省（同一张可能被多个 Geographic 瓦片复用）。
+    /// 拼图时缺张、暂时投了「带黑」版本的 Geographic 瓦片。
+    ///
+    /// # 为什么必须记住
+    ///
+    /// 为了不让用户对着空瓦片干等，缺张时也会先拼一版投出去（Cesium 的
+    /// `upsample` 思路）。但那样投出去的图里有**纯黑 region**——画面上
+    /// 就是一块黑方块。
+    ///
+    /// 补齐之后必须**重新拼、重新投**。而重新拼的触发点只有
+    /// `deliver_imagery_xyz`（下载完成时）。如果缺的那几张恰好都在
+    /// 别的瓦片的 plan 里、已经从缓存命中，就再也不会触发拼装 ——
+    /// 黑块就永久留在画面上。
+    ///
+    /// 实测：`geo=L6(107,45)` 缺 `7/107/50`，之后它进了缓存（`ck` 里
+    /// 有），但 `pending` 返回 0、再没重拼，黑块留在那里。
+    ///
+    /// 所以记下来，每帧尝试重拼一次；拼完整了就移出。
+    incomplete_geo: std::collections::HashSet<(u32, u32, u32)>,
+    /// **必须是有上限的**：一张 256² RGBA 占 256 KB，全球深层级数百万张，
+    /// 无上限的 `HashMap` 会在漫游中把标签页 OOM 掉。
     imagery_mosaic_cache:
-        std::collections::HashMap<(u8, u32, u32), earth_formats::imagery::RgbaImage>,
+        earth_runtime::LruImageCache<(u8, u32, u32), earth_formats::imagery::RgbaImage>,
     /// 已经拼完 mosaic 并投递过的 Geographic 瓦片。
     ///
     /// # 为什么必须记
@@ -431,7 +451,10 @@ pub async fn start_full(
             online,
             online_template,
             online_started: 0,
-            imagery_mosaic_cache: std::collections::HashMap::new(),
+            incomplete_geo: std::collections::HashSet::new(),
+            imagery_mosaic_cache: earth_runtime::LruImageCache::new(
+                earth_runtime::DEFAULT_IMAGE_CACHE_CAPACITY,
+            ),
             imagery_done: std::collections::HashSet::new(),
             pending_zoom: earth_runtime::ZoomAccumulator::new(),
             terrain,
@@ -1207,6 +1230,40 @@ pub fn pending_imagery(max: usize) -> String {
         // 一块纯黑或糊块。
         let mut ordered: Vec<_> = app.engine.visible_tiles().to_vec();
         ordered.sort_by(|a, b| b.level.cmp(&a.level));
+
+        // **清理「孤儿」请求标记：不属于任何当前可见瓦片的 plan。**
+        //
+        // # 这是 13 fps 的直接原因
+        //
+        // `mark_requested_xyz` 一打标记，只有「该 Geographic 瓦片拼装成功
+        // 时按它的 plan 逐个清」这一条清理路径。可见集一变（相机移动、
+        // LOD 抖动），旧 plan 里的标记就**再也没有代码去清**——成了孤儿。
+        //
+        // 孤儿标记的后果是双重的：
+        //   1. `requested` 计数一直下去不了 → `mark_requested_xyz` 对
+        //      同 key 返回 false → 那张瓦片**永远不再请求**；
+        //   2. `pending` 每轮都被这些 key 挡掉，`out` 为空 → `started=0`，
+        //      画面缺块永远补不上。
+        //
+        // 实测证据：`requested` 恒为 6，key 是 `7/104/46..51`（三条 L6
+        // 瓦片各两张），`failed=0`、`cached` 不涨、`delivered` 却一路
+        // 涨到 583 —— 每帧重拼、每帧缺这 6 张，帧率掉到 13 fps。
+        //
+        // 修法：既然「可见集」是唯一真相，就按可见集重算合法 plan 集合，
+        // 把不在里面的标记全部清掉。
+        let mut legal: std::collections::HashSet<(u8, u32, u32)> = std::collections::HashSet::new();
+        for t in &ordered {
+            if let Ok(list) = earth_engine::online_tiles::imagery_requests(*t, IMAGERY_MAX_ZOOM) {
+                for it in list {
+                    legal.insert((it.zoom, it.x, it.y));
+                }
+            }
+        }
+        for key in src.requested_xyz_keys() {
+            if !legal.contains(&key) {
+                src.clear_requested_xyz(key.0, key.1, key.2);
+            }
+        }
         for t in &ordered {
             if out.len() >= max {
                 break;
@@ -1235,6 +1292,24 @@ pub fn pending_imagery(max: usize) -> String {
                 // 按 Geographic 去重会让内层循环只放出第一张——画面表现
                 // 是「每块瓦片只有一张网络瓦片的内容，其余被拉伸」，
                 // 也就是一块块亮度不同的矩形。
+                // **已在 mosaic 缓存里的瓦片不再请求。**
+                //
+                // # 这是「同一批瓦片被反复下载、帧率掉到 13 fps」的根因
+                //
+                // `mark_requested_xyz` 只记「请求中」，不记「已下载」。
+                // 一张瓦片投递成功后会清标记，于是下一轮 `pending_imagery`
+                // 又把它排出来 → 重复下载 → 重复投递 → 又清标记 →
+                // 永远循环。
+                //
+                // 实测证据：`cached` 与 `requested` 里出现**完全相同的
+                // key**（`7/104/48`、`7/104/49`、`7/104/50`、`7/104/51`），
+                // `inFlight` 轨迹显示同一批 key 反复 `+` / `-`。
+                //
+                // 去重必须同时看两件事：**在飞**（requested_xyz）和
+                // **已有**（imagery_mosaic_cache）。
+                if app.imagery_mosaic_cache.contains((it.zoom, it.x, it.y)) {
+                    continue;
+                }
                 if !src.mark_requested_xyz(it.zoom, it.x, it.y) {
                     continue;
                 }
@@ -1256,6 +1331,95 @@ pub fn pending_imagery(max: usize) -> String {
         } else {
             format!("[\"{}\"]", out.join("\",\""))
         }
+    })
+}
+
+/// 重试那些「上次拼图缺张」的瓦片。
+///
+/// 在 `pump_imagery` 每帧调用一次。缺的张可能已经从别处命中缓存，
+/// 此时 `pending_imagery` 不会再给任何 URL，`deliver_imagery_xyz`
+/// 也就不会被调用——必须由这里主动重拼，否则黑块永久保留。
+///
+/// 返回本次重拼成功（且已完整）的张数。
+#[wasm_bindgen]
+pub fn retry_incomplete_imagery() -> usize {
+    let pending: Vec<(u32, u32, u32)> = EARTH.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .map(|a| a.incomplete_geo.iter().copied().collect())
+            .unwrap_or_default()
+    });
+    let mut done = 0usize;
+    for (level, gx, gy) in pending {
+        // 用缓存里已有的任意一张的 zoom 反推不了，直接遍历该 geo 的 plan：
+        // 只要全部命中就重拼。这里借道 `deliver_imagery_xyz` 的拼装逻辑
+        // 不方便（它需要一个刚下载的 bytes），所以单独走一遍。
+        if repaint_from_cache(level, gx, gy) {
+            done += 1;
+        }
+    }
+    done
+}
+
+/// 只用 `imagery_mosaic_cache` 里已有的瓦片重拼一张 Geographic 瓦片并投递。
+///
+/// 与 `deliver_imagery_xyz` 的区别：这里**没有新下载的图**，纯粹是
+/// 「之前缺的现在已经齐了，重拼一版」。缺张时直接返回 `false`，
+/// 不像 `deliver_imagery_xyz` 那样先投个带黑的版本。
+fn repaint_from_cache(level: u32, gx: u32, gy: u32) -> bool {
+    use earth_engine::{Mosaic, MosaicTile, reproject_to_geographic};
+    use earth_streaming::{TileId, TilingScheme};
+
+    let Ok(geo) = TileId::new(TilingScheme::Geographic, level, gx, gy) else {
+        return false;
+    };
+    EARTH.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let Some(app) = guard.as_mut() else {
+            return false;
+        };
+        let Ok(rect) = earth_engine::geographic_rect(geo) else {
+            return false;
+        };
+        let Ok(extent) = earth_engine::extent_from_rect(rect) else {
+            return false;
+        };
+        let Ok(plan) = earth_engine::online_tiles::imagery_requests(geo, IMAGERY_MAX_ZOOM) else {
+            return false;
+        };
+        let mut tiles = Vec::with_capacity(plan.len());
+        for it in &plan {
+            match app.imagery_mosaic_cache.get((it.zoom, it.x, it.y)) {
+                Some(img) => tiles.push(MosaicTile {
+                    x: it.x,
+                    y_xyz: it.y,
+                    image: img.clone(),
+                }),
+                // 还缺：保持「不完整」状态，下一帧再试。
+                None => return false,
+            }
+        }
+        if tiles.is_empty() {
+            return false;
+        }
+        let zoom_of_plan = u32::from(plan[0].zoom);
+        let Ok(range) = earth_streaming::imagery::mercator_tile_range(extent, zoom_of_plan) else {
+            return false;
+        };
+        let tile_size = tiles[0].image.width();
+        let out_side = tile_size.saturating_mul(range.columns().max(range.rows()).max(1));
+        let Ok(mosaic) = Mosaic::new(range, &tiles, tile_size) else {
+            return false;
+        };
+        let Ok(out) = reproject_to_geographic(&mosaic, extent, out_side, [8, 10, 16, 255]) else {
+            return false;
+        };
+        let Some(src) = &app.online else {
+            return false;
+        };
+        src.deliver(geo, out);
+        app.incomplete_geo.remove(&(level, gx, gy));
+        true
     })
 }
 
@@ -1355,7 +1519,7 @@ pub fn deliver_imagery_xyz(
         let mut missing = 0usize;
         for it in &plan {
             let key = (it.zoom, it.x, it.y);
-            match app.imagery_mosaic_cache.get(&key) {
+            match app.imagery_mosaic_cache.get(key) {
                 Some(img) => tiles.push(MosaicTile {
                     x: it.x,
                     // `ImageryTile.y` 已是网络协议坐标（北→南），
@@ -1388,9 +1552,37 @@ pub fn deliver_imagery_xyz(
             // 一张都没有才放弃（全黑没有意义）。
             return false;
         }
+        // **缺张时不投递**，保持上一版（低清占位或更完整的一版）。
+        //
+        // # 为什么不是「先投一版带黑的」
+        //
+        // 早先缺张也投，理由是「先给点内容，别让用户干等」。但
+        // `Mosaic::new` 给缺失 region 填的是**纯黑**，投出去就是画面上一块
+        // 黑方块——比低清糟得多。逐级缩放实测：**每一级都恒定有 1 张
+        // 不完整瓦片**，也就是每一级都有一块黑。
+        //
+        // 而「不投递」的代价只是这块暂时停留在低清占位（程序化底图），
+        // 补齐后 `retry_incomplete_imagery` 会重拼重投。视觉上从
+        // 「一块黑」变成「一块略糊」，明显更好。
         if missing > 0 {
-            MISSING_TILES.fetch_add(missing as u32, std::sync::atomic::Ordering::Relaxed);
+            app.incomplete_geo.insert((level, gx, gy));
+            if let Ok(mut last) = LAST_MISSING.lock() {
+                let mut absent: Vec<String> = Vec::new();
+                for it in &plan {
+                    if !app.imagery_mosaic_cache.contains((it.zoom, it.x, it.y)) {
+                        absent.push(format!("{}/{}/{}", it.zoom, it.x, it.y));
+                    }
+                }
+                *last = format!(
+                    "geo=L{level}({gx},{gy}) plan={} absent=[{}]",
+                    plan.len(),
+                    absent.join(",")
+                );
+            }
+            return false;
         }
+        app.incomplete_geo.remove(&(level, gx, gy));
+        //
         let Some(zoom_of_plan) = plan.first().map(|it| u32::from(it.zoom)) else {
             bump_fail(0);
             return false;
@@ -1914,7 +2106,10 @@ pub fn set_view(lon: f64, lat: f64, heading_deg: f64, pitch_deg: f64, range: f64
         cam.heading = heading_deg.to_radians();
         // pitch 是「视线与地平面的夹角」：90° = 垂直俯视。
         cam.pitch = pitch_deg.to_radians();
-        cam.range = range;
+        // **用 `set_range` 而不是直接赋值**：后者绕过 `clamp()`，
+        // 非法距离（负数、NaN、超出上下限）会直达渲染层，而且与
+        // 滚轮缩放的行为不一致。详见 `OrbitCamera::set_range`。
+        cam.set_range(range);
         true
     })
 }
@@ -1965,6 +2160,24 @@ pub fn camera_state() -> String {
     })
 }
 
+/// 最近一次拼图缺失的详情（诊断用）。
+static LAST_MISSING: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+/// **当前**仍处于「不完整」状态的 Geographic 瓦片数。
+///
+/// 这是判断「画面上有没有黑块」最可靠的指标：每张不完整的瓦片都会在
+/// `Mosaic::new` 里被填上纯黑 region。它比从截图像素猜准得多——
+/// 实测「大片均匀色块」的检测会把高清农田、水面误判成占位填充。
+#[wasm_bindgen]
+pub fn incomplete_imagery_count() -> usize {
+    EARTH.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .map(|a| a.incomplete_geo.len())
+            .unwrap_or(0)
+    })
+}
+
 /// 拼图时缺失的 Mercator 瓦片累计数（`Mosaic::new` 会给它们填纯黑）。
 static MISSING_TILES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
@@ -2006,13 +2219,32 @@ pub fn imagery_pending_diag() -> String {
             .as_ref()
             .map(|s| s.requested_xyz_count())
             .unwrap_or(0);
+        let keys = app
+            .online
+            .as_ref()
+            .map(|s| s.requested_xyz_keys())
+            .unwrap_or_default();
+        let cached_keys: Vec<String> = app
+            .imagery_mosaic_cache
+            .keys()
+            .map(|(z, x, y)| format!("{z}/{x}/{y}"))
+            .collect();
         format!(
-            "{{\"visible\":{},\"done_all\":{},\"done_visible\":{},\"cached\":{},\"requested\":{}}}",
+            "{{\"visible\":{},\"done_all\":{},\"done_visible\":{},\"cached\":{},\"requested\":{},\"keys\":[{}],\"ck\":\"{}\",\"last_missing\":\"{}\"}}",
             visible.len(),
             app.imagery_done.len(),
             done,
             app.imagery_mosaic_cache.len(),
-            requested
+            requested,
+            keys.iter()
+                .map(|(z, x, y)| format!("\"{z}/{x}/{y}\""))
+                .collect::<Vec<_>>()
+                .join(","),
+            cached_keys.join(" "),
+            LAST_MISSING
+                .lock()
+                .map(|m| m.clone())
+                .unwrap_or_default()
         )
     })
 }

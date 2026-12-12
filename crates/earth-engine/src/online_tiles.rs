@@ -186,6 +186,113 @@ fn bilinear_clamped(img: &RgbaImage, x: f64, y: f64) -> [u8; 4] {
 /// `extent` 是该 Geographic 瓦片的经纬度矩形（弧度）；输出 `out_size`
 /// 边长的正方形图，交给 `TileAtlas::write_slot_image` 自动缩放。
 /// 输出采用与整幅底图一致的约定：**左→右经度递增，上→下纬度递减**。
+/// **任何单块 Geographic 瓦片都不跨 ±180° 经线，且请求范围连续。**
+///
+/// # 这条守的是一类「半块纯黑」
+///
+/// `GeoExtent::new` 要求 `east > west`，**无法表示跨 180° 经线的矩形**
+/// （那样 `west=170°`、`east=-170°`，看起来 `east < west`）。
+///
+/// 好在这在本项目里不是缺陷：Geographic 剖分的列号 `x ∈ [0, 2^(L+1))`
+/// 直接映射到 `west = -π + x·dlon`，**单块瓦片永远不会绕回**。
+/// `GeoExtent` 拿到的永远是合法区间。
+///
+/// 真正要守的是：**每块瓦片算出的 Mercator 列范围必须连续且窄**。
+/// 一旦某块算出 `x_min=0, x_max=61`（横跨半球），就会请求一大堆
+/// 无用瓦片、把下载额度吃光，真正需要的瓦片下不到 → 纯黑块。
+///
+/// 实测踩过：相机在 150°E 时画面上出现两块对称纯黑矩形。
+#[test]
+fn 每块瓦片的请求列范围都是窄且连续的() {
+    use earth_streaming::mercator_tile_range;
+    let mut checked = 0usize;
+    // 覆盖全球、多个层级，重点看经度 ±180° 附近与极区。
+    for level in [2u32, 5, 8] {
+        let n = 1u64 << level;
+        let nx = n * 2;
+        for x in 0..nx {
+            // 只取经度边界附近的列，以及等距抽样。
+            let near_edge = x < 2 || x + 2 >= nx;
+            if !near_edge && x % (nx / 8).max(1) != 0 {
+                continue;
+            }
+            for y in [0, n / 2, n - 1] {
+                let tile = TileId {
+                    scheme: earth_streaming::TilingScheme::Geographic,
+                    level,
+                    x: x as u32,
+                    y: y as u32,
+                };
+                let rect = crate::tiles::geographic_rect(tile).unwrap();
+                let extent = extent_from_rect(rect).unwrap();
+                let plan = imagery_requests(tile, 18).unwrap();
+                let zoom = u32::from(plan.first().expect("至少一张").zoom);
+                let range = mercator_tile_range(extent, zoom).unwrap();
+                let cols = range.x_max - range.x_min + 1;
+                // 一块 Geographic 瓦片的经度跨度是 360/2^(L+1)，
+                // 在 zoom=L+1 下对应 1 列；Mercator 与等距圆柱在经度
+                // 方向上是线性的，所以最多 2 列（边界对齐误差）。
+                assert!(
+                    cols <= 2,
+                    "L{level}({x},{y}) 算出 {cols} 列（x[{},{}]）——\
+                     范围横跨了半球，会请求大量无用瓦片",
+                    range.x_min,
+                    range.x_max
+                );
+                checked += 1;
+            }
+        }
+    }
+    assert!(checked > 20, "抽样过少（{checked}），测试没覆盖到");
+}
+
+/// **已缓存的瓦片绝不能再请求**/// **已缓存的瓦片绝不能再请求** —— 否则会无限重复下载。
+///
+/// # 这条守的是「帧率 58 → 13 fps」
+///
+/// 实测：`imagery_mosaic_cache`（已有）与 `requested_xyz`（在飞）里
+/// 出现**完全相同的 key**（`7/104/48`、`7/104/49`、`7/104/50`、
+/// `7/104/51`），`inFlight` 的加减轨迹显示同一批 key 被反复请求。
+///
+/// 因果链：下载完成 → 投递 → 清「在飞」标记 → 下一轮 `pending_imagery`
+/// 又把它排出来 → 再下载 → 再投递…… 每帧重拼、白白下载、帧率崩到 13。
+///
+/// 判据必须是「在飞 **或** 已有 → 不请求」。
+#[test]
+fn 已缓存的瓦片不再请求() {
+    use std::collections::HashSet;
+    let cached: HashSet<(u8, u32, u32)> = [(7, 104, 48), (7, 104, 49)].into_iter().collect();
+    let inflight: HashSet<(u8, u32, u32)> = [(7, 104, 50)].into_iter().collect();
+    let is_cached = |k: (u8, u32, u32)| cached.contains(&k);
+    let is_flying = |k: (u8, u32, u32)| inflight.contains(&k);
+
+    // 已缓存：不管在不在飞，都不该再请求。
+    for key in &cached {
+        assert!(
+            !needs_imagery_request(*key, &is_cached, &is_flying),
+            "已缓存的 {key:?} 被判定为『需要请求』——会导致无限重复下载"
+        );
+    }
+    // 在飞：不该重复发。
+    for key in &inflight {
+        assert!(
+            !needs_imagery_request(*key, &is_cached, &is_flying),
+            "在飞的 {key:?} 被判定为『需要请求』——会重复发请求"
+        );
+    }
+    // 全新的：应该请求。
+    assert!(
+        needs_imagery_request((7, 104, 51), &is_cached, &is_flying),
+        "既不在缓存也不在飞的瓦片必须请求，否则画面永远缺块"
+    );
+    // 同一 key 同时出现在两边（bug 的实际状态）：仍不该请求。
+    let both = |k: (u8, u32, u32)| k == (7, 104, 48);
+    assert!(
+        !needs_imagery_request((7, 104, 48), &both, &both),
+        "既在缓存又在在飞时也不能请求"
+    );
+}
+
 /// **`imagery_requests` 与 `mercator_tile_range` 必须给出同一组瓦片。**
 ///
 /// # 为什么这条重要
@@ -364,6 +471,35 @@ pub trait TileDataSource: Send + Sync {
 ///
 /// 返回的 `TileXyz` 已是**网络协议坐标**（`y` 为北→南），可直接喂给
 /// 模板展开函数。
+/// 判断一张 Mercator 瓦片**是否还需要请求**。
+///
+/// # 为什么这条规则必须固化成一个函数
+///
+/// 去重需要同时看两件事：**在飞**（已发出、还没回来）和**已有**（已经
+/// 下载并缓存）。只看其中一个都会导致无限循环——这是 Web 端帧率从
+/// 58 掉到 13 fps 的根因：
+///
+/// - 只记「在飞」：投递成功后清标记，下一轮又被排出来 → **重复下载**
+///   → 重复投递 → 又清标记，永不停止。实测同一批 `7/104/48..51`
+///   在 `cached` 和 `requested` 里同时出现，`inFlight` 轨迹显示
+///   反复加减同一个 key。
+/// - 只记「已有」：并发窗口内的重复请求挡不住。
+///
+/// 把它写成纯函数是为了**能原生测试**——`wasm.rs` 整块被
+/// `#![cfg(target_arch = "wasm32")]` 关掉，原生 `cargo test` 跑不到。
+///
+/// 返回 `true` 表示需要发起请求。
+pub fn needs_imagery_request(
+    key: (u8, u32, u32),
+    cached: &dyn Fn((u8, u32, u32)) -> bool,
+    already_requested: &dyn Fn((u8, u32, u32)) -> bool,
+) -> bool {
+    if cached(key) {
+        return false;
+    }
+    !already_requested(key)
+}
+
 pub fn imagery_requests(
     tile: TileId,
     max_zoom: u8,

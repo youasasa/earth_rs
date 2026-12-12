@@ -132,6 +132,14 @@ impl DeliveredTileSource {
         }
     }
 
+    /// 这张 Mercator 瓦片是否已在「请求中」（不发请求、只查询）。
+    pub fn is_requested_xyz(&self, zoom: u8, x: u32, y: u32) -> bool {
+        self.requested_xyz
+            .lock()
+            .map(|r| r.contains_key(&(zoom, x, y)))
+            .unwrap_or(false)
+    }
+
     /// 当前「请求中」标记的数量（诊断用）。
     ///
     /// 这个数长期不降说明有请求发出去了但既没投递也没失败——标记
@@ -139,6 +147,14 @@ impl DeliveredTileSource {
     /// 表现为 `started=0` 且画面缺块，无任何报错。
     pub fn requested_xyz_count(&self) -> usize {
         self.requested_xyz.lock().map(|r| r.len()).unwrap_or(0)
+    }
+
+    /// 当前「请求中」的 key 列表（诊断用）。
+    pub fn requested_xyz_keys(&self) -> Vec<(u8, u32, u32)> {
+        self.requested_xyz
+            .lock()
+            .map(|r| r.keys().copied().collect())
+            .unwrap_or_default()
     }
 
     /// 清空全部「请求中」标记（诊断/兜底用）。

@@ -95,6 +95,27 @@ impl OrbitCamera {
     }
 
     /// 把所有参数钳制到合法区间。
+    /// 设置距离并**立即钳制**到 `[min_range, max_range]`。
+    ///
+    /// # 为什么要这个函数而不是直接赋值 `range`
+    ///
+    /// 早先 `wasm::set_view` 写的是 `cam.range = range;` —— 直接赋值，
+    /// **绕过了 `clamp()`**。于是 `set_view(.., 10.0)` 真的把相机放到
+    /// 离地 10 米，而滚轮缩放同样的距离会被钳到 `min_range`。
+    /// 两条路径行为不一致，且非法距离（负数、NaN）能直达渲染层。
+    ///
+    /// 实测：`?view=116.39,39.91,0,60,10` 得到 `range = 10`，
+    /// 而 `min_range` 是 1000。
+    pub fn set_range(&mut self, range: f64) {
+        self.range = range;
+        self.clamp();
+    }
+
+    /// 当前距离上下限（供 UI / 诊断读取）。
+    pub fn range_limits(&self) -> (f64, f64) {
+        (self.min_range, self.max_range)
+    }
+
     fn clamp(&mut self) {
         if !self.heading.is_finite() {
             self.heading = 0.0;
@@ -261,6 +282,45 @@ impl OrbitCamera {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **`set_range` 必须钳制到 `[min_range, max_range]`。**
+    ///
+    /// 早先 `wasm::set_view` 直接写 `cam.range = range`，绕过了 `clamp()`。
+    /// 后果：`set_view(.., 10.0)` 真把相机放到离地 10 米，而滚轮缩放同样
+    /// 的距离会被钳到 `min_range` —— **同一件事两条路径行为不一致**。
+    ///
+    /// 非法值（NaN / 负 / 0）还会直达渲染层，产生 NaN 矩阵。
+    ///
+    /// 实测：`?view=116.39,39.91,0,60,10` 得到 `range=10`，而
+    /// `min_range` 是 1000。
+    #[test]
+    fn set_range必须钳制到上下限() {
+        let mut cam = OrbitCamera::new(116.39, 39.91, 1.0e6).unwrap();
+        let (lo, hi) = cam.range_limits();
+
+        cam.set_range(10.0);
+        assert_eq!(cam.range, lo, "过近的距离应钳到 min_range");
+
+        cam.set_range(1.0e12);
+        assert_eq!(cam.range, hi, "过远的距离应钳到 max_range");
+
+        cam.set_range(-5.0);
+        assert_eq!(cam.range, lo, "负距离应钳到 min_range");
+
+        cam.set_range(f64::NAN);
+        assert!(cam.range.is_finite(), "NaN 距离必须被替换成有限值");
+
+        cam.set_range(f64::INFINITY);
+        assert!(cam.range.is_finite(), "无穷距离必须被替换成有限值");
+
+        // 合法值必须原样保留（不能钳过头）。
+        cam.set_range(5.0e5);
+        assert!(
+            (cam.range - 5.0e5).abs() < 1.0,
+            "合法距离应原样保留，实际 {}",
+            cam.range
+        );
+    }
 
     fn e() -> Ellipsoid {
         Ellipsoid::WGS84

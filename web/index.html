@@ -111,6 +111,7 @@ import init, {
   tileset_base_url, tiles3d_stats, camera_state,
   set_starfield, set_sun_time, probe_gpu_error, set_view, visible_tiles_json,
   camera_ecef, mosaic_fail_stats, imagery_pending_diag,
+  retry_incomplete_imagery, incomplete_imagery_count,
 } from './pkg/earth_viewer_wasm.js';
 
 // ES module 的 import 只在本模块作用域可见，CDP / 控制台拿不到。
@@ -137,12 +138,17 @@ window.__earthOnline = () => {
   try { return JSON.parse(online_stats()); } catch (e) { return { error: String(e) }; }
 };
 // pending_imagery 的**实际返回**：数量与入参 max。
+// 页面侧调度状态：inFlight 计数（fetch 未结束时 > 0）。
+window.__earthInFlight = () => inFlight;
 window.__earthPending = (n) => {
   try { const l = JSON.parse(pending_imagery(n ?? 8)); return { n: l.length, sample: l.slice(0,3) }; }
   catch (e) { return { error: String(e) }; }
 };
 window.__earthPendingDiag = () => {
   try { return JSON.parse(imagery_pending_diag()); } catch (e) { return { error: String(e) }; }
+};
+window.__earthIncomplete = () => {
+  try { return incomplete_imagery_count(); } catch (e) { return -1; }
 };
 window.__earthMosaicFails = () => {
   try { return JSON.parse(mosaic_fail_stats()); } catch (e) { return { error: String(e) }; }
@@ -169,6 +175,12 @@ let startedAt = 0;
 // 同一量级——再多对带宽收益很小，反而会挤掉本帧的渲染预算。
 let inFlight = 0;
 const MAX_IN_FLIGHT = 8;
+
+// 单张影像瓦片的下载超时（毫秒）。
+//
+// 超时不是「失败」而是一种保护：见 `pumpTiles` 里的说明。
+// 12 秒足够 12~16 KB 的瓦片走完整个往返，而不会被卡死的连接无限占位。
+const IMAGERY_TIMEOUT_MS = 12000;
 let tileTemplate = null;
 // 地形层级**不再由页面指定**：`pending_dem` 直接返回引擎可见集里的
 // 瓦片（那才是 `sync_tiles` 会去查的层级）。自己定一个层级会踩
@@ -264,7 +276,15 @@ function pumpTiles3d() {
 }
 
 function pumpTiles() {
-  if (!tileTemplate || inFlight >= MAX_IN_FLIGHT) return;
+  if (!tileTemplate) return;
+  // 先补那些「上次缺张」的瓦片：缺的那几张可能已经从别处命中缓存，
+  // 此时下面拿不到任何 URL，不主动重拼的话黑块会永久留着。
+  try {
+    retry_incomplete_imagery();
+  } catch (e) {
+    console.warn('retry_incomplete_imagery 失败：' + e);
+  }
+  if (inFlight >= MAX_IN_FLIGHT) return;
   let list;
   try {
     list = JSON.parse(pending_imagery(MAX_IN_FLIGHT - inFlight));
@@ -288,7 +308,27 @@ function pumpTiles() {
       .replace('{y}', y).replace('{row}', y)
       .replace('{reverseY}', String(2 ** z - 1 - y));
     inFlight++;
-    fetch(url, { cache: 'force-cache' })
+    // **必须有超时。**
+    //
+    // # 没有超时会整个下载停摆
+    //
+    // 早先是裸 `fetch(url, {cache:'force-cache'})`，没有超时也没有
+    // `AbortController`。在 headless Chromium 里，个别响应会让
+    // `arrayBuffer()` 永不 resolve。后果是致命的：
+    //
+    // - 每个卡住的请求占用一个 `inFlight` 名额；
+    // - 攒够 `MAX_IN_FLIGHT`（8）个，`pumpTiles` 直接 return；
+    // - Rust 侧那几张的「请求中」标记永远不清 → 再也不重发；
+    // - `pending_imagery` 每轮都被这些 key 挡掉 → `started=0`。
+    //
+    // 实测：`infl=7`、`requested=14`（只增不减）、`started=0`，
+    // 帧率 13 fps，画面缺块永不补齐。而用 curl 直接拉同样的 URL
+    // 全部 200 / 12~16 KB —— **不是服务端的问题**。
+    //
+    // 超时后走 `fail_imagery`，会清标记，下一轮自然重试。
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), IMAGERY_TIMEOUT_MS);
+    fetch(url, { cache: 'force-cache', signal: ctrl.signal })
       .then((r) => (r.ok ? r.arrayBuffer() : Promise.reject(new Error('HTTP ' + r.status))))
       .then((buf) => {
         // 把 Mercator 坐标也传回去：Rust 侧要按 `(zoom,x,y)` 攒齐
@@ -304,6 +344,7 @@ function pumpTiles() {
         fail_imagery(z, x, y, level, gx, gy);
       })
       .finally(() => {
+        clearTimeout(timer);
         inFlight--;
       });
   }

@@ -54,29 +54,40 @@ RANGES = [
 ]
 
 
-def green_ratio(path: Path) -> tuple[float, float]:
-    """量画面里「明显偏绿」的像素占比，以及非背景覆盖率。
+def coverage(path: Path) -> tuple[float, float]:
+    """返回 (非背景覆盖率, 纯黑占比)。
 
-    绿方块的典型颜色是占位色（本项目用绿色系）。判据取
-    `g > r + 20 且 g > b + 20`，与真实卫星影像（灰绿、蓝绿）区分开。
+    # 为什么不再统计「绿块」
+
+    试过两版判据，都不靠谱：
+
+    1. 「偏绿」→ 把河北山区的真实植被报成缺陷（L05~L07 恒报 1.8~3.2%，
+       而那些绿散布在整个画面 bbox，是真实地表）。
+    2. 「大片颜色一致的色块」→ 深层层级的高清农田/水面本来就平坦，
+       L08/L09 报 73%，完全失去区分度。
+
+    结论：**从截图像素反推「是不是占位填充」是不可行的**。真正可靠的
+    指标在引擎里：`incomplete_imagery_count()` —— 有多少张 Geographic
+    瓦片因为缺 Mercator 片而必须填纯黑。那个数直接对应画面上的黑块。
+
+    这里只做最基础的两件事：覆盖率，以及**真黑**（三通道都 < 10，
+    即 `Mosaic::new` 的缺失填充色）占比。
     """
     from PIL import Image
 
     im = Image.open(path).convert("RGB")
     w, h = im.size
     px = im.load()
-    green = 0
-    nonbg = 0
-    total = 0
+    total = nonbg = black = 0
     for y in range(0, h, 2):
         for x in range(0, w, 2):
             r, g, b = px[x, y]
             total += 1
+            if r < 10 and g < 10 and b < 10:
+                black += 1
             if r + g + b > 30:
                 nonbg += 1
-            if g > r + 20 and g > b + 20:
-                green += 1
-    return green / total, nonbg / total
+    return nonbg / total, black / total
 
 
 async def main() -> int:
@@ -138,11 +149,20 @@ async def main() -> int:
             png = OUT / f"z{i:02d}.png"
             shot = await cdp.call("Page.captureScreenshot", {"format": "png"})
             png.write_bytes(base64.b64decode(shot["data"]))
-            gr, cov = green_ratio(png)
-            rows.append((i, rng, len(tiles), levels, gr, cov))
+            cov, blk = coverage(png)
+            # **权威判据**：引擎里仍不完整的瓦片数（每张都会在画面上留黑）。
+            incomplete = int(
+                json.loads(
+                    await cdp.eval_js(
+                        "JSON.stringify(window.__earthIncomplete? window.__earthIncomplete():-1)"
+                    )
+                )
+            )
+            rows.append((i, rng, len(tiles), levels, blk, cov, incomplete))
             print(
                 f"L{i:02d} range={rng:9.0e}  瓦片 {len(tiles):4d}  "
-                f"层级 {levels}  绿 {gr*100:5.2f}%  覆盖 {cov*100:5.1f}%"
+                f"层级 {levels}  真黑 {blk*100:5.2f}%  覆盖 {cov*100:5.1f}%  "
+                f"不完整 {incomplete}"
             )
     finally:
         proc.terminate()
@@ -150,10 +170,12 @@ async def main() -> int:
     # 汇总：哪几级出现明显绿块 / 覆盖不足。
     print("\n[异常级别]")
     bad = False
-    for i, rng, n, lv, gr, cov in rows:
+    for i, rng, n, lv, blk, cov, inc in rows:
         issues = []
-        if gr > 0.01:
-            issues.append(f"绿块 {gr*100:.1f}%")
+        if inc > 0:
+            issues.append(f"缺影像瓦片 {inc} 张（画面有黑块）")
+        if blk > 0.005:
+            issues.append(f"真黑 {blk*100:.2f}%")
         if cov < 0.85:
             issues.append(f"覆盖仅 {cov*100:.1f}%")
         if n == 0:

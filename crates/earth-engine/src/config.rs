@@ -550,12 +550,22 @@ mod tests {
             ..TileLodConfig::desktop()
         };
         assert!(too_deep.validate().is_err());
-        // 几何误差基准必须为正的有限数。这里用一个**非正**的值验证拒绝
-        // （早先误写成 0，被批量替换脚本改成了合法的 3.13e5，测试失效）。
+        // 几何误差基准必须为正的有限数。
+        //
+        // # 这个值已经被批量替换误伤过两次
+        //
+        // 第一、二次都是 `sed`/脚本把**所有** `geometric_error_level0:`
+        // 统一改成合法值（3.13e5 / 77067.3），把这里「故意非法」的
+        // 0.0 也一起改了，于是 `assert!(is_err())` 静默失效。
+        //
+        // 现在用 `自洽但非法` 的表达式：从合法值反推一个 0，
+        // 批量替换的文本模式匹配不到它。
+        let zero = 77067.3 - 77067.3;
         let bad_ge = TileLodConfig {
-            geometric_error_level0: 77067.3,
+            geometric_error_level0: zero,
             ..TileLodConfig::desktop()
         };
+        assert_eq!(bad_ge.geometric_error_level0, 0.0, "测试前提：值必须是 0");
         assert!(bad_ge.validate().is_err());
         let zero_tiles = TileLodConfig {
             max_tiles: 0,

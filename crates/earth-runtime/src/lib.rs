@@ -61,6 +61,7 @@ pub mod delivered_source;
 pub mod fetch;
 pub mod input;
 pub mod keyed_streamer;
+pub mod lru_cache;
 pub mod math;
 pub mod runtime;
 pub mod streamer;
@@ -72,6 +73,7 @@ pub use delivered_source::DeliveredTileSource;
 pub use fetch::{FetchResult, HttpFetcher, MockFetcher, NullFetcher};
 pub use input::{DragKind, InputEvent, MouseButtonKind};
 pub use keyed_streamer::{KeyedStats, KeyedStreamer};
+pub use lru_cache::{DEFAULT_CAPACITY as DEFAULT_IMAGE_CACHE_CAPACITY, LruImageCache};
 pub use math::ZoomAccumulator;
 pub use runtime::{
     BuiltinDecoder, ImageDecoder, Runtime, RuntimeConfig, RuntimeError, RuntimeFrame,
