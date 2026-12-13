@@ -28,14 +28,26 @@ use crate::arena::{Arena, Handle};
 use glam::{DMat4, DVec3};
 
 /// 节点上可挂的东西。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Payload {
     /// 一个几何体（顶点 + 材质）。
     Geometry(Handle),
     /// 一台相机。
     Camera(Handle),
     /// 一盏灯。
-    Light(Handle),
+    ///
+    /// # 为什么内嵌而不是句柄
+    ///
+    /// 对齐 VSG：`vsg::DirectionalLight` 是**节点本身**（`class
+    /// DirectionalLight : public Light`），不是"指向资源池的引用"。
+    ///
+    /// 内嵌的好处：
+    /// - 灯跟着节点走（世界矩阵直接作用于它）
+    /// - 删除节点时灯自然消失，不用管引用计数
+    /// - 子树可以有自己的灯，只影响该子树
+    ///
+    /// `Light` 只有几十字节，内嵌没有内存压力。
+    Light(crate::light::Light),
 }
 
 /// 场景图节点。
@@ -337,17 +349,41 @@ impl Scene {
             .collect()
     }
 
-    /// 只遍历灯节点。
-    pub fn lights(&self) -> Vec<(Handle, DMat4)> {
-        self.traverse_world()
-            .into_iter()
-            .filter(|(h, _)| {
-                matches!(
-                    self.nodes.get(*h).and_then(|n| n.payload),
-                    Some(Payload::Light(_))
-                )
-            })
-            .collect()
+    /// **遍历时收集光源**。
+    ///
+    /// 对齐 VSG `RecordTraversal::apply(const DirectionalLight&)` 等：
+    /// 遍历场景图，把遇到的灯收进 [`crate::light::LightSet`]。
+    ///
+    /// # 与资源池做法的区别
+    ///
+    /// - 灯跟着节点走：`node.visible == false` 的子树里的灯**不生效**
+    /// - 世界矩阵作用于灯（点光/聚光的位置会被变换）
+    /// - 可以按子树打光
+    ///
+    /// # 平行光的处理
+    ///
+    /// 平行光没有位置，只有方向。方向用世界矩阵的**旋转部分**变换
+    /// （平移不影响方向）——所以要用 `transform_vector3` 而不是
+    /// `transform_point3`。
+    pub fn collect_lights(&self) -> crate::light::LightSet {
+        let mut set = crate::light::LightSet::new();
+        let mut stack = vec![(self.root, DMat4::IDENTITY)];
+        while let Some((h, parent_world)) = stack.pop() {
+            let Some(node) = self.nodes.get(h) else {
+                continue;
+            };
+            if !node.visible {
+                continue;
+            }
+            let world = parent_world * node.local_transform;
+            if let Some(Payload::Light(ref l)) = node.payload {
+                set.push(transform_light(l, &world));
+            }
+            for &c in node.children.iter().rev() {
+                stack.push((c, world));
+            }
+        }
+        set
     }
 
     /// 清空（保留根）。
@@ -357,6 +393,71 @@ impl Scene {
             name: "root".into(),
             ..Default::default()
         });
+    }
+}
+
+/// 把光源从局部空间变换到世界空间。
+///
+/// # 为什么方向用 `transform_vector3`
+///
+/// 世界矩阵含平移时，`transform_point3` 会把方向也平移（错的）。方向
+/// 只受**旋转和缩放**影响，要用 `transform_vector3`（忽略平移列）。
+///
+/// 变换完再归一化——缩放会让方向不再是单位向量，而着色器假定它归一化。
+fn transform_light(l: &crate::light::Light, world: &DMat4) -> crate::light::Light {
+    use crate::light::Light;
+    use glam::DVec3;
+    // 方向的变换：用旋转部分。`transform_vector3` 忽略平移列。
+    let dir = |d: [f32; 3]| -> [f32; 3] {
+        let v = world.transform_vector3(DVec3::new(d[0] as f64, d[1] as f64, d[2] as f64));
+        let n = v.normalize_or_zero();
+        [n.x as f32, n.y as f32, n.z as f32]
+    };
+    // 位置的变换：`transform_point3` 含平移。
+    let pos = |p: [f32; 3]| -> [f32; 3] {
+        let v = world.transform_point3(DVec3::new(p[0] as f64, p[1] as f64, p[2] as f64));
+        [v.x as f32, v.y as f32, v.z as f32]
+    };
+    match *l {
+        // 环境光没有空间属性，变换前后一样。
+        Light::Ambient { .. } => *l,
+        Light::Directional {
+            direction,
+            color,
+            intensity,
+        } => Light::Directional {
+            direction: dir(direction),
+            color,
+            intensity,
+        },
+        Light::Point {
+            position,
+            color,
+            intensity,
+            radius,
+        } => Light::Point {
+            position: pos(position),
+            color,
+            intensity,
+            radius,
+        },
+        Light::Spot {
+            position,
+            direction,
+            color,
+            intensity,
+            inner_angle,
+            outer_angle,
+            radius,
+        } => Light::Spot {
+            position: pos(position),
+            direction: dir(direction),
+            color,
+            intensity,
+            inner_angle,
+            outer_angle,
+            radius,
+        },
     }
 }
 

@@ -495,31 +495,45 @@ impl SceneRenderer {
         // 保证数值在 f32 安全范围内；世界坐标直接降 f32 会丢精度。
         let vp = camera.view_projection().as_mat4();
 
-        // 光照：取场景里的第一盏平行光，没有就用默认太阳。
+        // **遍历场景图收集光源**（对齐 VSG `RecordTraversal::apply(Light)`）。
         //
-        // # 为什么不再硬编码在着色器里
+        // # 与旧做法的区别
         //
-        // 早先 `light_dir` 写死在 WGSL 里，`render_core::Light` 是完全
-        // 没接进管线的死数据。而且两边方向语义相反（一个写"传播方向"、
-        // 一个写"指向光源"），恰好互相抵消，看起来是对的。
-        let light = resources
-            .lights()
-            .map(|(_, l)| *l)
-            .find(|l| matches!(l, render_core::Light::Directional { .. }))
-            .unwrap_or_else(render_core::Light::sun);
-        let (sun_dir, sun_color) = match light {
-            render_core::Light::Directional { direction, color } => (direction, color),
-            // 点光暂未支持：退回默认太阳，不报错（避免某个场景没平行光就全黑）。
-            render_core::Light::Point { .. } => {
-                if let render_core::Light::Directional { direction, color } =
-                    render_core::Light::sun()
+        // 旧版从 `resources.lights()`（资源池）里手动找第一盏平行光。
+        // 现在灯是场景图节点：跟着节点走、受 `visible` 影响、方向经世界
+        // 矩阵变换。这才是 VSG 的机制。
+        let mut lights = scene.collect_lights();
+        // 着色器里只有一盏平行光的槽位，截断到 1。
+        lights.truncate(1, 0);
+        let (sun_dir, sun_color) = match lights.first_directional() {
+            Some(render_core::Light::Directional {
+                direction,
+                color,
+                intensity,
+            }) => (*direction, *color * *intensity),
+            // 场景里没灯时用默认太阳，避免整片全黑。
+            _ => {
+                if let render_core::Light::Directional {
+                    direction,
+                    color,
+                    intensity,
+                } = render_core::Light::sun()
                 {
-                    (direction, color)
+                    (direction, color * intensity)
                 } else {
-                    unreachable!()
+                    unreachable!("Light::sun() 必然是 Directional")
                 }
             }
         };
+        // 环境光：从场景的 Ambient 灯取，没有就用默认值。
+        let ambient = lights
+            .ambient
+            .as_ref()
+            .map(|l| {
+                let r = l.radiance();
+                [r[0], r[1], r[2], 1.0]
+            })
+            .unwrap_or([0.16, 0.18, 0.22, 1.0]);
 
         // 先把所有可见几何上传（借用问题：先收集句柄列表）。
         // 注意带着 `world` 矩阵——每个物体的 model 不同。
@@ -582,7 +596,7 @@ impl SceneRenderer {
                     ],
                     sun_direction: [sun_dir[0], sun_dir[1], sun_dir[2], 0.0],
                     sun_color: [sun_color.x, sun_color.y, sun_color.z, sun_color.w],
-                    ambient: [0.16, 0.18, 0.22, 1.0],
+                    ambient,
                     mat_ambient: mat.ambient,
                     mat_diffuse: mat.diffuse,
                     mat_specular: mat.specular,

@@ -18,7 +18,6 @@
 
 use crate::arena::{Arena, Handle};
 use bytemuck::{Pod, Zeroable};
-use glam::Vec4;
 use render_gpu::RawVertex;
 
 /// 几何体。
@@ -145,50 +144,9 @@ pub enum MeshError {
 // 这里只 re-export，保持旧路径可用。
 pub use crate::material::Material;
 
-/// 光源。
-///
-/// 对应 VSG `vsg::DirectionalLight` / `vsg::PointLight`。先做平行光
-/// 和点光两种。
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Light {
-    /// 平行光（太阳）。
-    Directional {
-        /// 光的**传播方向**（归一化，从光源指向被照物）。
-        ///
-        /// # 语义（与 Cesium 一致，不要搞反）
-        ///
-        /// 这是「光往哪走」，不是「光从哪来」。太阳从上方照下来，
-        /// 传播方向就是 `(0, -1, 0)` 一类（**y 为负**）。
-        ///
-        /// 着色器里要算 `dot(法线, L)` 时用 `-direction`（L = 指向光源）。
-        ///
-        /// 早先这里的注释写成「光射来的方向」，与 `sun()` 的实际值
-        /// `[-0.4, -0.8, -0.45]`（朝下）矛盾——注释与实现有一处是错的。
-        /// 现在统一按「传播方向」定义。
-        direction: [f32; 3],
-        /// 颜色（线性）。
-        color: Vec4,
-    },
-    /// 点光。
-    Point {
-        /// 世界位置。
-        position: [f32; 3],
-        /// 颜色 + 强度。
-        color: Vec4,
-        /// 影响半径（米），0 表示无限。
-        radius: f32,
-    },
-}
-
-impl Light {
-    /// 默认太阳光（从斜上方照）。
-    pub fn sun() -> Self {
-        Light::Directional {
-            direction: [-0.4, -0.8, -0.45],
-            color: Vec4::new(1.0, 1.0, 0.98, 1.0),
-        }
-    }
-}
+// 光源已移到 `crate::light`（对齐 VSG `vsg/nodes/Light.h` 及子类）。
+// 光源是**场景图节点**，不是资源池里的数据。
+pub use crate::light::Light;
 
 /// 资源表：几何 + 材质 + 纹理。
 ///
@@ -198,7 +156,6 @@ impl Light {
 pub struct Resources {
     geometries: Arena<Geometry>,
     materials: Arena<Material>,
-    lights: Arena<Light>,
     textures: Arena<TextureMeta>,
 }
 
@@ -230,11 +187,6 @@ impl Resources {
         self.materials.insert(m)
     }
 
-    /// 加入光源。
-    pub fn add_light(&mut self, l: Light) -> Handle {
-        self.lights.insert(l)
-    }
-
     /// 加入纹理元信息。
     pub fn add_texture(&mut self, t: TextureMeta) -> Handle {
         self.textures.insert(t)
@@ -250,11 +202,6 @@ impl Resources {
         self.materials.get(h)
     }
 
-    /// 取光源。
-    pub fn light(&self, h: Handle) -> Option<&Light> {
-        self.lights.get(h)
-    }
-
     /// 遍历所有几何。
     pub fn geometries(&self) -> impl Iterator<Item = (Handle, &Geometry)> {
         self.geometries.iter()
@@ -263,11 +210,6 @@ impl Resources {
     /// 遍历所有材质。
     pub fn materials(&self) -> impl Iterator<Item = (Handle, &Material)> {
         self.materials.iter()
-    }
-
-    /// 遍历所有光源。
-    pub fn lights(&self) -> impl Iterator<Item = (Handle, &Light)> {
-        self.lights.iter()
     }
 
     /// 删除几何。
@@ -301,7 +243,6 @@ impl std::fmt::Debug for Resources {
         f.debug_struct("Resources")
             .field("geometries", &self.geometries.len())
             .field("materials", &self.materials.len())
-            .field("lights", &self.lights.len())
             .field("textures", &self.textures.len())
             .finish()
     }
@@ -509,15 +450,6 @@ mod tests {
         } else {
             panic!("默认应是平行光");
         }
-    }
-
-    /// 光源增删。
-    #[test]
-    fn 光源表() {
-        let mut r = Resources::new();
-        let h = r.add_light(Light::sun());
-        assert!(r.light(h).is_some());
-        assert_eq!(r.lights().count(), 1);
     }
 }
 

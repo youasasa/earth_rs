@@ -274,10 +274,22 @@ impl State {
         let geo = resources
             .add_geometry(cube)
             .map_err(|e| format!("立方体几何非法：{e}"))?;
-        resources.add_light(render_core::Light::sun());
+        // **光源是场景图节点**（对齐 VSG `vsg::DirectionalLight`），
+        // 不再塞进资源池。
+        scene.add(Node {
+            payload: Some(Payload::Light(render_core::Light::sun())),
+            name: "sun".into(),
+            ..Default::default()
+        });
+        scene.add(Node {
+            payload: Some(Payload::Light(render_core::Light::ambient())),
+            name: "ambient".into(),
+            ..Default::default()
+        });
 
         let cube = scene.add(Node {
             payload: Some(Payload::Geometry(geo)),
+            radius: render_core::unit_cube().bounding_radius(),
             name: "cube".into(),
             ..Default::default()
         });
