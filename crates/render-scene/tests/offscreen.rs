@@ -1317,3 +1317,105 @@ fn 不透明先于透明绘制() {
     // 蓝也应该参与（纯红说明远处的蓝立方体没画）。
     assert!(b > 60, "B={b} 太小，不透明的蓝立方体可能没被绘制");
 }
+
+/// **渲染器必须真的走 `Command` 路径**（不是绕过它直接调 wgpu）。
+///
+/// # 这条测试为什么存在
+///
+/// 阶段 A 实现了 `Command` 抽象（7 个变体、7 条单测全过），但**渲染器
+/// 根本没用它**——直接 `pass.set_pipeline(...)` / `pass.draw_indexed(...)`。
+/// 「单测通过」不等于「功能被用上」，这是本项目的第三次同类事故
+/// （前两次：`StateGroup` 被勾成已完成却没实现、BGRA 交换写了两个相同分支）。
+///
+/// # 判据
+///
+/// 画一个立方体，命令列表应严格按这个结构出现：
+///
+/// ```text
+/// BindPipeline
+///   BindDescriptorSet
+///   BindVertexBuffer
+///   BindIndexBuffer
+///   DrawIndexed
+/// ```
+///
+/// 共 5 条，其中 1 条 draw。
+#[test]
+fn 渲染器走command路径() {
+    let Some((device, queue)) = try_device() else {
+        return;
+    };
+    let size = (96u32, 96u32);
+    let (scene, res) = build_scene();
+    let camera = Camera::new(
+        DVec3::new(2.2, 1.6, 3.0),
+        DVec3::ZERO,
+        DVec3::Y,
+        Camera::fov_y_from_horizontal(60f64.to_radians(), size),
+        size,
+    );
+
+    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+    let color = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("cmd-path color"),
+        size: wgpu::Extent3d {
+            width: size.0,
+            height: size.1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let view = color.create_view(&wgpu::TextureViewDescriptor::default());
+
+    let mut renderer = SceneRenderer::new(&device, format, size, 1);
+    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("cmd-path"),
+    });
+    renderer.draw(&mut render_scene::FrameContext {
+        device: &device,
+        queue: &queue,
+        scene: &scene,
+        resources: &res,
+        camera: &camera,
+        target: &view,
+        encoder: &mut enc,
+    });
+    queue.submit([enc.finish()]);
+
+    let cmds = renderer.commands();
+    let names: Vec<&str> = cmds
+        .iter()
+        .map(|c| match c {
+            render_core::command::Command::BindPipeline(_) => "BindPipeline",
+            render_core::command::Command::BindDescriptorSet { .. } => "BindDescriptorSet",
+            render_core::command::Command::BindVertexBuffer(_) => "BindVertexBuffer",
+            render_core::command::Command::BindIndexBuffer(_) => "BindIndexBuffer",
+            render_core::command::Command::DrawIndexed { .. } => "DrawIndexed",
+            render_core::command::Command::Draw { .. } => "Draw",
+            render_core::command::Command::PushConstants { .. } => "PushConstants",
+        })
+        .collect();
+    eprintln!("命令列表 = {names:?}");
+
+    assert!(!cmds.is_empty(), "命令列表为空——渲染器没有走 Command 路径");
+    assert_eq!(
+        names,
+        vec![
+            "BindPipeline",
+            "BindDescriptorSet",
+            "BindVertexBuffer",
+            "BindIndexBuffer",
+            "DrawIndexed"
+        ],
+        "命令列表结构不对；若为空或缺少 DrawIndexed，说明渲染器绕过了 Command"
+    );
+    // 统计必须从命令列表推导（不是录制时另外累加）。
+    assert_eq!(renderer.draw_calls, 1, "draw_calls 应由命令列表推导");
+    assert_eq!(renderer.triangles, 12, "立方体 12 个三角形");
+}

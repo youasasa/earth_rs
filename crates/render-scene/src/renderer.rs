@@ -88,7 +88,14 @@ pub struct SceneRenderer {
     /// 不透明进 `BIN_OPAQUE`（不排序），透明进 `BIN_TRANSPARENT`
     /// （从远到近）。每帧 `clear` 后重新填——桶本身和排序设置保留复用。
     bins: render_core::bins::Bins,
+    /// **本帧的命令列表**（对齐 VSG `vsg::CommandBuffer` 的录制产物）。
+    ///
+    /// 每帧 `clear` 后重新填，容量复用。
+    commands: render_core::command::CommandList,
     /// 统计：本帧绘制调用数。
+    ///
+    /// 由 [`Self::commands`] 推导（`Command::is_draw()` 计数），不是录制
+    /// 过程中累加的——两处口径容易不一致。
     pub draw_calls: u32,
     /// 统计：本帧三角形数。
     pub triangles: u32,
@@ -458,6 +465,7 @@ impl SceneRenderer {
             frame_bgl,
             uploaded: std::collections::HashMap::new(),
             bins: render_core::bins::default_bins(),
+            commands: render_core::command::CommandList::new(),
             transparent_pipeline,
             draw_calls: 0,
             triangles: 0,
@@ -600,6 +608,16 @@ impl SceneRenderer {
     /// 已缓存的网格数。
     pub fn cached_meshes(&self) -> usize {
         self.uploaded.len()
+    }
+
+    /// 本帧生成/回放的命令列表（诊断用）。
+    ///
+    /// 只在 [`Self::draw`] 之后有效。用途：
+    /// - 测试里断言「渲染器真的走了 `Command` 路径」，而不是绕过它
+    ///   直接调 wgpu（阶段 A 一度就是「实现了但没用上」）
+    /// - 排查「画了但看不见」时，先看命令数量对不对
+    pub fn commands(&self) -> &[render_core::command::Command] {
+        self.commands.commands()
     }
 
     /// 画一帧。
@@ -854,24 +872,103 @@ impl SceneRenderer {
             multiview_mask: None,
         });
 
-        // **按批次切换管线**：先不透明、后透明（桶号升序已保证）。
+        // **收集命令**（对齐 VSG 的 `CommandBuffer` 录制流程）。
+        //
+        // VSG 的帧流程是两段式的：
+        //
+        // ```text
+        // 遍历 → 填 bins + 生成 Command 列表
+        //      → 按 bin 顺序逐条 record 到 Vulkan command buffer
+        //      → submit
+        // ```
+        //
+        // 早先这个渲染器是「遍历 → 直接调 wgpu」一体的，`Command` 抽象
+        // （阶段 A）虽然实现了、单测也过了，但**完全没被用上**——等于
+        // 只是"贴了标签"。现在拆成两段。
+        //
+        // # 为什么值得拆
+        //
+        // - 命令列表可以**先记录后回放**（VSG 靠这个做多线程录制）
+        // - `Command::is_draw()` / `CommandList::triangles()` 能直接给出统计，
+        //   不必在录制过程中额外累加
+        // - 将来接 `Commands` 节点（`vsg::Commands`）时不用再改渲染器
+        self.commands.clear();
         for (is_transparent, items) in &batches {
-            pass.set_pipeline(if *is_transparent {
-                &self.transparent_pipeline
-            } else {
-                &self.pipeline
-            });
+            // 管线用句柄区分：0 = 不透明，1 = 透明。
+            self.commands
+                .push(render_core::command::Command::BindPipeline(
+                    Handle::from_index_generation(if *is_transparent { 1 } else { 0 }, 0),
+                ));
             for (handle, _, _) in items {
-                if let Some(mesh) = self.uploaded.get(handle) {
-                    pass.set_bind_group(0, &mesh.bind_group, &[]);
-                    pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
-                    pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                    pass.draw_indexed(0..mesh.index_count, 0, 0..1);
-                    self.draw_calls += 1;
-                    self.triangles += mesh.index_count / 3;
+                if self.uploaded.contains_key(handle) {
+                    // `Command` 里的句柄就是 `Handle`（VSG 存裸指针，
+                    // 我们存索引+世代）。
+                    self.commands
+                        .push(render_core::command::Command::BindDescriptorSet {
+                            slot: 0,
+                            set: *handle,
+                        });
+                    self.commands
+                        .push(render_core::command::Command::BindVertexBuffer(*handle));
+                    self.commands
+                        .push(render_core::command::Command::BindIndexBuffer(*handle));
+                    let index_count = self
+                        .uploaded
+                        .get(handle)
+                        .map(|m| m.index_count)
+                        .unwrap_or(0);
+                    self.commands
+                        .push(render_core::command::Command::DrawIndexed {
+                            index_count,
+                            first_index: 0,
+                            base_vertex: 0,
+                            instances: 1,
+                        });
                 }
             }
         }
+
+        // **回放命令**：`Command` → 具体的 wgpu 调用。
+        //
+        // VSG 里这一步是 `command->record(*commandBuffer)`；这里由渲染器
+        // 解释执行——因为我们的 `Command` 是纯数据，没有虚函数。
+        for cmd in self.commands.commands() {
+            match cmd {
+                render_core::command::Command::BindPipeline(which) => {
+                    pass.set_pipeline(if which.index() == 1 {
+                        &self.transparent_pipeline
+                    } else {
+                        &self.pipeline
+                    });
+                }
+                render_core::command::Command::BindDescriptorSet { set, .. } => {
+                    if let Some(mesh) = self.uploaded.get(set) {
+                        pass.set_bind_group(0, &mesh.bind_group, &[]);
+                    }
+                }
+                render_core::command::Command::BindVertexBuffer(handle) => {
+                    if let Some(mesh) = self.uploaded.get(handle) {
+                        pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+                    }
+                }
+                render_core::command::Command::BindIndexBuffer(handle) => {
+                    if let Some(mesh) = self.uploaded.get(handle) {
+                        pass.set_index_buffer(
+                            mesh.index_buffer.slice(..),
+                            wgpu::IndexFormat::Uint32,
+                        );
+                    }
+                }
+                render_core::command::Command::DrawIndexed { index_count, .. } => {
+                    pass.draw_indexed(0..*index_count, 0, 0..1);
+                }
+                _ => {}
+            }
+        }
+
+        // 统计直接来自命令列表——不在录制过程中累加，避免两处口径不一致。
+        self.draw_calls = self.commands.draw_calls() as u32;
+        self.triangles = self.commands.triangles() as u32;
     }
 }
 
