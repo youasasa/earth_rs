@@ -27,6 +27,7 @@ members = [
     # "crates/geo-source",
     "apps/cube-desktop",
     "apps/cube-web",
+    "apps/cube-android",
 ]
 
 # 部分 workspace.dependencies 是给尚未实现的模块预置的（rustls 等），

@@ -1,0 +1,29 @@
+[package]
+name = "cube-android"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+# Android 上产物是 `.so`，由 `NativeActivity` 加载。
+crate-type = ["cdylib"]
+
+[dependencies]
+render-core = { workspace = true }
+render-gpu = { workspace = true }
+render-wgpu = { workspace = true }
+render-scene = { workspace = true }
+wgpu = { workspace = true }
+glam = { workspace = true }
+log = { workspace = true }
+pollster = { workspace = true }
+
+# Android 上必须启用 `android-native-activity`——winit 靠它把
+# `android_main` 接进 `NativeActivity`。workspace 里 winit 是
+# `default-features = false`，所以只能在这里单独加。
+[target.'cfg(target_os = "android")'.dependencies]
+winit = { workspace = true, features = ["android-native-activity"] }
+
+[lints]
+workspace = true

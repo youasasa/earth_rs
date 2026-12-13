@@ -150,7 +150,7 @@ def build_so(ndk: Path, rust_target: str, release: bool) -> Path:
     env[f"AR_{key}"] = "llvm-ar.exe"
     env[f"CARGO_TARGET_{key.upper()}_LINKER"] = cc.name
 
-    cmd = ["cargo", "build", "-p", "earth-android", "--target", rust_target]
+    cmd = ["cargo", "build", "-p", "cube-android", "--target", rust_target]
     if release:
         cmd.append("--release")
     # 调试用：确认 cc-rs 会看到这些变量。
@@ -159,7 +159,7 @@ def build_so(ndk: Path, rust_target: str, release: bool) -> Path:
     run(cmd, cwd=REPO, env=env)
 
     profile = "release" if release else "debug"
-    so = REPO / "target" / rust_target / profile / "libearth_viewer_android.so"
+    so = REPO / "target" / rust_target / profile / "libcube_android.so"
     if not so.is_file():
         raise SystemExit(f"构建产物缺失：{so}")
     return so

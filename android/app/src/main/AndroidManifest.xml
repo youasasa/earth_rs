@@ -3,7 +3,7 @@
   最小可运行的 NativeActivity APK。
 
   `hasCode="false"` 表示没有 Java/Dex 代码——所有逻辑都在
-  `libearth_viewer_android.so` 里，由系统直接加载并调用
+  `libcube_android.so` 里，由系统直接加载并调用
   `ANativeActivity_onCreate`。
 
   `android:configChanges` 覆盖常见的配置变化（旋转、DPI、键盘、语言），
@@ -27,7 +27,7 @@
             android:theme="@android:style/Theme.NoTitleBar.Fullscreen">
 
             <meta-data android:name="android.app.lib_name"
-                android:value="earth_viewer_android" />
+                android:value="cube_android" />
 
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
