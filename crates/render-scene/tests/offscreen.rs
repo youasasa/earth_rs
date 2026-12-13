@@ -1205,3 +1205,115 @@ fn 透明物体从远到近绘制() {
     // 也应该有红色参与（纯蓝说明近处那个根本没画）。
     assert!(r > 80, "R={r} 太小，近处立方体可能没被绘制");
 }
+
+/// **不透明物体必须先于透明物体画**（不管它们在场景图里的顺序）。
+///
+/// # 为什么这是 bins 的核心用途
+///
+/// VSG 里不透明在 `binNumber = 0`、透明在更大值，`std::set` 按编号排序
+/// 决定了绘制顺序。**如果透明先画，它后面的不透明会把透明"盖掉"**——
+/// 因为透明物体**不写深度**（`transparent_depth.write = false`），
+/// 后画的不透明只要通过深度测试就会覆盖它。
+///
+/// # 场景设计
+///
+/// - 一个**不透明**的蓝立方体在 z = -1（远）
+/// - 一个**半透明**的红立方体在 z = +1（近，挡住蓝）
+///
+/// 正确顺序（先蓝后红）：红按 0.5 混合到蓝上 → 紫
+/// 错误顺序（先红后蓝）：蓝完全不透明地盖住红 → **纯蓝**
+///
+/// 判据看 **B 通道**：正确时蓝被混合后只剩一半左右（约 60–80），
+/// 错误时蓝是满值（约 200+）。
+#[test]
+fn 不透明先于透明绘制() {
+    let Some((device, queue)) = try_device() else {
+        return;
+    };
+    let size = (160u32, 160u32);
+    let camera = Camera::new(
+        DVec3::new(0.0, 0.0, 6.0),
+        DVec3::ZERO,
+        DVec3::Y,
+        Camera::fov_y_from_horizontal(60f64.to_radians(), size),
+        size,
+    );
+
+    let mut scene = Scene::new();
+    let mut res = Resources::new();
+
+    // 先往场景里加**透明**的（故意让它在场景图里靠前，检验是否靠图序画）。
+    let red = res.add_material(Material::Phong(render_core::PhongMaterial {
+        ambient: [0.0; 4],
+        diffuse: [0.9, 0.1, 0.1, 0.5], // 半透明红
+        specular: [0.0; 4],
+        emissive: [0.0; 4],
+        shininess: 1.0,
+        ..Default::default()
+    }));
+    let red_geo = res
+        .add_geometry(Geometry {
+            material: red,
+            ..render_core::unit_cube()
+        })
+        .expect("合法");
+    scene.add(Node {
+        local_transform: glam::DMat4::from_translation(DVec3::new(0.0, 0.0, 1.0)),
+        payload: Some(Payload::Geometry(red_geo)),
+        radius: render_core::unit_cube().bounding_radius(),
+        ..Default::default()
+    });
+
+    // 再加**不透明**的蓝（场景图里靠后）。
+    let blue = res.add_material(Material::Phong(render_core::PhongMaterial {
+        ambient: [0.0; 4],
+        diffuse: [0.1, 0.1, 0.9, 1.0], // 不透明蓝
+        specular: [0.0; 4],
+        emissive: [0.0; 4],
+        shininess: 1.0,
+        ..Default::default()
+    }));
+    let blue_geo = res
+        .add_geometry(Geometry {
+            material: blue,
+            ..render_core::unit_cube()
+        })
+        .expect("合法");
+    scene.add(Node {
+        local_transform: glam::DMat4::from_translation(DVec3::new(0.0, 0.0, -1.0)),
+        payload: Some(Payload::Geometry(blue_geo)),
+        radius: render_core::unit_cube().bounding_radius(),
+        ..Default::default()
+    });
+
+    let px = render_to_buffer(&device, &queue, &scene, &res, &camera, size);
+    let i = ((size.1 / 2 * size.0 + size.0 / 2) * 4) as usize;
+    let (r, g, b) = (px[i], px[i + 1], px[i + 2]);
+    eprintln!("中心像素 = ({r}, {g}, {b})");
+
+    // 实测标定：
+    //
+    // | 桶号配置 | 中心像素 | R | B |
+    // | --- | --- | --- | --- |
+    // | `BIN_OPAQUE=-1` / `+1`（正确）| `(116, 53, 115)` | 116 | 115 |
+    // | 不透明改成 `+200`（顺序反了）| `(53, 53, 151)` | **53** | 151 |
+    //
+    // 差异体现在 **R 通道**：正确时半透明的红按 0.5 混到蓝上，R 有 116；
+    // 顺序反了之后不透明蓝把红完全盖住，R 只剩环境光的 53。
+    //
+    // 判据取 `r >= 85`：正确 116、错误 53，中间留足余量。
+    //
+    // # 这里踩过的坑
+    //
+    // 最初写的是 `b < 180`——**两种顺序都通过**（115 和 151 都小于 180）。
+    // 变异验证时才发现这个断言根本抓不住错误顺序。判据必须
+    // **卡在两个实测值中间**，而不是给一个宽松的上界。
+    assert!(
+        r >= 85,
+        "中心像素 R={r} 太小（完整 ({r},{g},{b})）。\
+         正确顺序（先不透明蓝、后透明红）下 R 应 >= 85；实测 116 正确 / 53 反了。\
+         若 R 偏小说明透明先于不透明绘制，半透明红被不透明蓝完全覆盖"
+    );
+    // 蓝也应该参与（纯红说明远处的蓝立方体没画）。
+    assert!(b > 60, "B={b} 太小，不透明的蓝立方体可能没被绘制");
+}

@@ -331,26 +331,62 @@ impl Bins {
 // 常用桶号
 // ---------------------------------------------------------------------------
 
-/// 不透明物体的桶号（先画，不排序）。
+/// 不透明物体的桶号（**负数**，先画）。
 ///
-/// # 与 VSG 的差异
+/// # 对齐 VSG 的桶号约定
 ///
-/// VSG 的 `Bin::binNumber` 默认 `0`，而 `vsgExamples` 里通常把不透明放
-/// `binNumber = 0`、透明放更大值。这里沿用这个惯例。
-pub const BIN_OPAQUE: i32 = 0;
+/// `src/vsg/app/RecordAndSubmitTask.cpp:354` 定义了桶号 → 排序的默认映射：
+///
+/// ```cpp
+/// Bin::SortOrder sortOrder = (binNumber < 0) ? Bin::ASCENDING
+///                          : ((binNumber == 0) ? Bin::NO_SORT : Bin::DESCENDING);
+/// ```
+///
+/// | `binNumber` | `SortOrder` | 用途 |
+/// | --- | --- | --- |
+/// | **< 0** | `ASCENDING`（近→远）| 不透明：减少 overdraw |
+/// | **= 0** | `NO_SORT` | 保持场景图顺序 |
+/// | **> 0** | `DESCENDING`（远→近）| 透明：alpha 混合要求 |
+///
+/// **不透明用负数而不是 0**，这是有意的：VSG 给「负数」绑定了
+/// `ASCENDING`，不透明物体从近到远画能让 early-z 更早丢弃片元。
+/// 早先我图省事用 `0 + NoSort`，行为上「能画对」但少了这个优化，
+/// 且与 VSG 的约定不一致。
+pub const BIN_OPAQUE: i32 = -1;
 
-/// alpha 混合物体的桶号（后画，从远到近）。
-pub const BIN_TRANSPARENT: i32 = 100;
+/// alpha 混合物体的桶号（**正数**，后画，从远到近）。
+///
+/// 正数在 VSG 的约定里对应 `DESCENDING`，正是混合所需。
+pub const BIN_TRANSPARENT: i32 = 1;
 
 /// 默认的不透明 + 透明两个桶。
 ///
-/// **透明必须 `Descending`**：alpha 混合要求从远到近，否则被遮住的
-/// 透明面会先画，混合结果错误。
+/// 排序方式与 VSG 的 `binNumber` 约定**逐项一致**：
+/// - 不透明 `-1` → `ASCENDING`（近→远，减少 overdraw）
+/// - 透明 `+1` → `DESCENDING`（远→近，alpha 混合必需）
 pub fn default_bins() -> Bins {
     let mut b = Bins::new();
-    b.entry(BIN_OPAQUE, SortOrder::NoSort);
+    b.entry(BIN_OPAQUE, SortOrder::Ascending);
     b.entry(BIN_TRANSPARENT, SortOrder::Descending);
     b
+}
+
+/// 按 VSG 的约定，由桶号推导默认排序方式。
+///
+/// 逐字对应 `RecordAndSubmitTask.cpp:354`。
+///
+/// # 为什么要有这个函数
+///
+/// [`default_bins`] 只建两个桶。场景里若出现别的桶号（未来可能有
+/// 覆盖层、UI 层等），需要同样的兜底规则，不能各自猜。
+pub fn sort_order_for(bin_number: i32) -> SortOrder {
+    if bin_number < 0 {
+        SortOrder::Ascending
+    } else if bin_number == 0 {
+        SortOrder::NoSort
+    } else {
+        SortOrder::Descending
+    }
 }
 
 #[cfg(test)]
@@ -458,6 +494,57 @@ mod tests {
             bins.get_mut(BIN_TRANSPARENT).unwrap().sort_order,
             SortOrder::Descending,
             "排序设置应保留"
+        );
+    }
+
+    /// **桶号 → 排序方式必须与 VSG 的约定一致。**
+    ///
+    /// 对应 `src/vsg/app/RecordAndSubmitTask.cpp:354`：
+    ///
+    /// ```cpp
+    /// Bin::SortOrder sortOrder = (binNumber < 0) ? Bin::ASCENDING
+    ///                          : ((binNumber == 0) ? Bin::NO_SORT : Bin::DESCENDING);
+    /// ```
+    ///
+    /// 任何一条偏了，透明/不透明的绘制顺序就会错。
+    #[test]
+    fn 桶号约定与vsg一致() {
+        assert_eq!(sort_order_for(-100), SortOrder::Ascending);
+        assert_eq!(sort_order_for(-1), SortOrder::Ascending);
+        assert_eq!(sort_order_for(0), SortOrder::NoSort);
+        assert_eq!(sort_order_for(1), SortOrder::Descending);
+        assert_eq!(sort_order_for(999), SortOrder::Descending);
+
+        // 默认两个桶必须符合上面的约定。
+        assert_eq!(
+            sort_order_for(BIN_OPAQUE),
+            SortOrder::Ascending,
+            "不透明应近→远"
+        );
+        assert_eq!(
+            sort_order_for(BIN_TRANSPARENT),
+            SortOrder::Descending,
+            "透明应远→近"
+        );
+        // 用 `black_box` 避免 clippy 把常量比较优化成编译期断言。
+        assert!(
+            std::hint::black_box(BIN_OPAQUE) < std::hint::black_box(BIN_TRANSPARENT),
+            "不透明的桶号必须更小，否则透明会先画"
+        );
+
+        // `default_bins()` 实际建出来的桶，排序方式也要对上。
+        let mut b = default_bins();
+        let mut got: Vec<(i32, SortOrder)> = b
+            .iter_mut()
+            .map(|bin| (bin.bin_number, bin.sort_order))
+            .collect();
+        got.sort();
+        assert_eq!(
+            got,
+            vec![
+                (BIN_OPAQUE, SortOrder::Ascending),
+                (BIN_TRANSPARENT, SortOrder::Descending)
+            ]
         );
     }
 
