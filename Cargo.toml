@@ -73,11 +73,10 @@ wgpu = "31.0.1"
 #
 # `android-native-activity` 让 winit 在 Android 上用 NativeActivity 作为
 # 入口（`android_main`），这是当前 Android 上最成熟的 Rust 窗口方案。
-winit = { version = "0.30.13", default-features = false, features = [
-    "rwh_06",
-    "x11",
-    "android-native-activity",
-] }
+# 注意：winit 的平台后端 feature（x11 / android-native-activity）
+# **不在 workspace 层配置**——虚拟 manifest 不能有 `[dependencies]`，
+# 各 app 要在自己的 Cargo.toml 里按 target 加。
+winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
 pollster = "0.4"
 
 # --- 序列化 ---

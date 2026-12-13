@@ -73,10 +73,9 @@ pub struct SceneRenderer {
     size: (u32, u32),
     /// 通用管线（带深度测试）。
     pipeline: wgpu::RenderPipeline,
-    /// 每帧的相机 uniform。
-    camera_buffer: wgpu::Buffer,
-    /// 相机绑定组。
-    camera_bind_group: wgpu::BindGroup,
+    /// 共享的绑定组布局（每个物体的 bind group 都用它创建）。
+    frame_bgl: wgpu::BindGroupLayout,
+
     /// 已上传的几何缓存（按 `render_core::Handle`）。
     uploaded: std::collections::HashMap<Handle, UploadedMesh>,
     /// 统计：本帧绘制调用数。
@@ -90,34 +89,75 @@ struct UploadedMesh {
     vertex_buffer: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
     index_count: u32,
+    /// **每个物体独立的 uniform**（含它自己的 `model` 矩阵）。
+    ///
+    /// # 为什么不能共用一份
+    ///
+    /// `queue.write_buffer` 在 render pass 记录期间调用时，**写入会被
+    /// 推迟到 submit 之前**——所有 draw 最终读到的是最后写进去的那份。
+    /// 共用一份 buffer 的结果是「所有物体都用最后一个物体的 model 矩阵」，
+    /// 症状是它们全叠在同一个位置。
+    ///
+    /// 正确方案有两种：① 每物体一份 buffer（这里采用，简单且无竞态）；
+    /// ② 一份大 buffer + `dynamic offset`（物体成千上万时更省）。
+    frame_buffer: wgpu::Buffer,
+    /// 与上面 buffer 配套的绑定组。
+    bind_group: wgpu::BindGroup,
 }
 
-/// 相机 uniform（与 WGSL 的 `Camera` 结构逐字节一致）。
+/// 每帧 uniform（与 WGSL 的 `Frame` 结构**逐字节一致**）。
 ///
-/// # 布局
+/// # 布局（WebGPU 的 uniform 对齐规则）
 ///
 /// ```text
-/// mvp:    mat4x4<f32>  64 字节
-/// eye:    vec4<f32>    16 字节（xyz = 位置，w 未用）
-/// color:  vec4<f32>    16 字节（预留：清屏色/环境光）
-/// 总计 96 字节
+/// mvp:            mat4x4<f32>  64 字节  (offset 0)
+/// model:          mat4x4<f32>  64 字节  (offset 64)
+/// eye:            vec4<f32>    16 字节  (offset 128)
+/// sun_direction:  vec4<f32>    16 字节  (offset 144)  xyz = 光的传播方向
+/// sun_color:      vec4<f32>    16 字节  (offset 160)
+/// ambient:        vec4<f32>    16 字节  (offset 176)
+/// 总计 192 字节
 /// ```
+///
+/// # 为什么每个 vec4 都占满 16 字节
+///
+/// WebGPU 的 uniform 里，`vec3<f32>` 的**对齐**是 16 字节但**大小**是 12
+/// 字节。如果 Rust 侧按 12 字节排布，后面的字段会整体错位，表现为
+/// 「光照方向读到一个垃圾值」——而且不报错。
+///
+/// 所以这里一律用 `[f32; 4]` 承载 vec3，第 4 个分量空闲。
+///
+/// # 为什么 model 矩阵也要传
+///
+/// 顶点着色器需要算**世界坐标**（给 `view_dir` 和点光距离用）。
+/// 只传 `mvp` 的话，`in.position` 是物体局部坐标，`eye - 局部坐标`
+/// 得到的视线方向是错的——立方体在原点附近时误差不明显，换成地球
+/// 瓦片（坐标几百万米）就彻底错。
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct CameraUniform {
+struct FrameUniform {
     mvp: [[f32; 4]; 4],
+    model: [[f32; 4]; 4],
     eye: [f32; 4],
-    _reserved: [f32; 4],
+    /// xyz = 光的**传播方向**（从光源指向物体，与 `Light::Directional` 一致）。
+    sun_direction: [f32; 4],
+    /// rgb = 光色，a = 强度。
+    sun_color: [f32; 4],
+    /// rgb = 环境光颜色。
+    ambient: [f32; 4],
 }
 
 const SCENE_WGSL: &str = r#"
-struct Camera {
+struct Frame {
     mvp: mat4x4<f32>,
+    model: mat4x4<f32>,
     eye: vec4<f32>,
-    reserved: vec4<f32>,
+    sun_direction: vec4<f32>,
+    sun_color: vec4<f32>,
+    ambient: vec4<f32>,
 }
 
-@group(0) @binding(0) var<uniform> camera: Camera;
+@group(0) @binding(0) var<uniform> frame: Frame;
 
 struct VsIn {
     @location(0) position: vec3<f32>,
@@ -135,34 +175,54 @@ struct VsOut {
 @vertex
 fn vs_main(in: VsIn) -> VsOut {
     var out: VsOut;
-    out.clip = camera.mvp * vec4<f32>(in.position, 1.0);
-    // 法线这里不做非均匀缩放的逆转置（示例只用均匀变换）。
-    out.normal = in.normal;
+    // **世界坐标**：model 把局部坐标搬到世界，再乘 view-projection。
+    let world = frame.model * vec4<f32>(in.position, 1.0);
+    out.clip = frame.mvp * world;
+    // 法线用 model 的旋转部分变换。这里假设 model 只有旋转+平移
+    // （没有非均匀缩放）——有缩放时要用逆转置矩阵，见渲染文档。
+    out.normal = (frame.model * vec4<f32>(in.normal, 0.0)).xyz;
     out.uv = in.uv;
-    out.world_pos = in.position;
+    out.world_pos = world.xyz;
     return out;
 }
 
-// 简单的半球光 + 一点高光，够看清立方体的六个面。
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let n = normalize(in.normal);
-    // 主光方向（从上方偏左照下来，与 render_core::Light::sun 一致）。
-    let light_dir = normalize(vec3<f32>(-0.4, 0.8, 0.45));
-    let diff = max(dot(n, light_dir), 0.0);
-    // 半球环境光：朝上偏亮、朝下偏暗，避免背面全黑。
-    let hemi = 0.5 + 0.5 * n.y;
-    let ambient = vec3<f32>(0.12, 0.14, 0.18) * hemi;
-    // 面向观察者的边缘提亮，让形状更清楚。
-    let view_dir = normalize(camera.eye.xyz - in.world_pos);
-    let rim = pow(1.0 - max(dot(n, view_dir), 0.0), 3.0) * 0.25;
+
+    // **指向光源的向量** = -传播方向。
+    //
+    // `Light::Directional.direction` 定义的是「光往哪走」（太阳朝下照就
+    // 是 y 为负）。Lambert 需要的是「从表面指向光源」，所以取反。
+    // 搞反的症状：整个物体背面亮、正面黑。
+    let to_light = normalize(-frame.sun_direction.xyz);
+    let ndotl = max(dot(n, to_light), 0.0);
+
+    // 半球环境光：朝上的面受"天光"，朝下的面受"地面反射"。
+    // 这是廉价但有效的近似，避免背光面变成纯黑。
+    let hemi_up = 0.5 + 0.5 * n.y;
+    let sky = frame.ambient.rgb * hemi_up;
+    // 地面反照（暖一点），让底部不是死灰。
+    let ground = vec3<f32>(0.06, 0.05, 0.04) * (1.0 - hemi_up);
+    let ambient = sky + ground;
 
     let base = vec3<f32>(0.85, 0.55, 0.28);
-    let lit = base * (ambient + vec3<f32>(diff) * vec3<f32>(1.0, 0.97, 0.92));
-    // **输出 sRGB 编码**：交换链是非 sRGB 格式时硬件不做编码，
-    // 这里自己补 gamma（1/2.2 近似）。sRGB 格式下这段会被硬件重复
-    // 编码——所以由调用方通过 `srgb_output` 决定是否用这个分支。
-    let color = lit + vec3<f32>(rim);
+
+    // 直射光：颜色 × 强度 × 法线夹角。
+    let direct = frame.sun_color.rgb * frame.sun_color.a * ndotl;
+
+    // **边缘光**：只对受光面叠加，且乘 base color 而不是加到 RGB 上。
+    //
+    // 早先写成 `color = lit + vec3<f32>(rim)`：
+    //   ① 背光面 lit≈0，加 0.25 后变成纯灰 (0.25,0.25,0.25)——
+    //      本该是暗褐色阴影，实际是"灰"
+    //   ② 标量加到三个通道 → 整体去饱和
+    // 现在乘 base 并乘 ndotl，背光面不再被提亮。
+    let view_dir = normalize(frame.eye.xyz - in.world_pos);
+    let fresnel = pow(1.0 - max(dot(n, view_dir), 0.0), 3.0);
+    let rim = base * fresnel * ndotl * 0.35;
+
+    let color = base * (ambient + direct) + rim;
     return vec4<f32>(color, 1.0);
 }
 "#;
@@ -185,9 +245,9 @@ impl SceneRenderer {
         // 想要 4x，但取设备支持的。
         let sample_count = Self::pick_sample_count(max_sample_count, 4);
 
-        // 相机绑定组布局。
-        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("camera bgl"),
+        // 每帧 uniform 的绑定组布局（每个物体各建一份 bind group）。
+        let frame_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("frame bgl"),
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
                 visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
@@ -200,25 +260,9 @@ impl SceneRenderer {
             }],
         });
 
-        let camera_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("camera uniform"),
-            size: std::mem::size_of::<CameraUniform>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
-        let camera_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("camera bind group"),
-            layout: &bind_group_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: camera_buffer.as_entire_binding(),
-            }],
-        });
-
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("scene layout"),
-            bind_group_layouts: &[Some(&bind_group_layout)],
+            bind_group_layouts: &[Some(&frame_bgl)],
             immediate_size: 0,
         });
 
@@ -249,8 +293,7 @@ impl SceneRenderer {
             sample_count,
             size: (0, 0),
             pipeline,
-            camera_buffer,
-            camera_bind_group,
+            frame_bgl,
             uploaded: std::collections::HashMap::new(),
             draw_calls: 0,
             triangles: 0,
@@ -360,10 +403,26 @@ impl SceneRenderer {
                 contents: bytemuck::cast_slice(&geo.indices),
                 usage: wgpu::BufferUsages::INDEX,
             });
+            let frame_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("object frame uniform"),
+                size: std::mem::size_of::<FrameUniform>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("object frame bg"),
+                layout: &self.frame_bgl,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: frame_buffer.as_entire_binding(),
+                }],
+            });
             e.insert(UploadedMesh {
                 vertex_buffer: vbuf,
                 index_buffer: ibuf,
                 index_count: geo.indices.len() as u32,
+                frame_buffer,
+                bind_group,
             });
         }
         self.uploaded.get(&handle)
@@ -398,32 +457,46 @@ impl SceneRenderer {
         self.draw_calls = 0;
         self.triangles = 0;
 
-        // 更新相机 uniform。
         let camera: &render_core::Camera = camera;
-        let mvp = camera.view_projection();
         // f64 矩阵降 f32：**这是有意的**。相机已经用 RTC（相对坐标）
         // 保证数值在 f32 安全范围内；世界坐标直接降 f32 会丢精度。
-        let mvp_f32 = mvp.as_mat4();
-        let uniform = CameraUniform {
-            mvp: mvp_f32.to_cols_array_2d(),
-            eye: [
-                camera.eye.x as f32,
-                camera.eye.y as f32,
-                camera.eye.z as f32,
-                1.0,
-            ],
-            _reserved: [0.0; 4],
+        let vp = camera.view_projection().as_mat4();
+
+        // 光照：取场景里的第一盏平行光，没有就用默认太阳。
+        //
+        // # 为什么不再硬编码在着色器里
+        //
+        // 早先 `light_dir` 写死在 WGSL 里，`render_core::Light` 是完全
+        // 没接进管线的死数据。而且两边方向语义相反（一个写"传播方向"、
+        // 一个写"指向光源"），恰好互相抵消，看起来是对的。
+        let light = resources
+            .lights()
+            .map(|(_, l)| *l)
+            .find(|l| matches!(l, render_core::Light::Directional { .. }))
+            .unwrap_or_else(render_core::Light::sun);
+        let (sun_dir, sun_color) = match light {
+            render_core::Light::Directional { direction, color } => (direction, color),
+            // 点光暂未支持：退回默认太阳，不报错（避免某个场景没平行光就全黑）。
+            render_core::Light::Point { .. } => {
+                if let render_core::Light::Directional { direction, color } =
+                    render_core::Light::sun()
+                {
+                    (direction, color)
+                } else {
+                    unreachable!()
+                }
+            }
         };
-        queue.write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&uniform));
 
         // 先把所有可见几何上传（借用问题：先收集句柄列表）。
+        // 注意带着 `world` 矩阵——每个物体的 model 不同。
         let visible = scene.visible_geometries();
-        let mut draw_list: Vec<(Handle, Handle)> = Vec::with_capacity(visible.len());
-        for (_, geo_handle, _) in &visible {
+        let mut draw_list: Vec<(Handle, [[f32; 4]; 4])> = Vec::with_capacity(visible.len());
+        for (_, geo_handle, world) in &visible {
             if let Some(geo) = resources.geometry(*geo_handle)
                 && self.ensure_uploaded(device, *geo_handle, geo).is_some()
             {
-                draw_list.push((*geo_handle, *geo_handle));
+                draw_list.push((*geo_handle, world.as_mat4().to_cols_array_2d()));
             }
         }
 
@@ -448,6 +521,29 @@ impl SceneRenderer {
             Some((_, msaa_view)) => (msaa_view, Some(target), wgpu::StoreOp::Discard),
             None => (target, None, wgpu::StoreOp::Store),
         };
+
+        // **在 pass 开始之前**把每个物体的 uniform 写好。
+        //
+        // 在 pass 记录期间调 `queue.write_buffer` 是不行的：写入会被推迟
+        // 到 submit 之前，所有 draw 都读到最后一次写入的值。
+        for (handle, model) in &draw_list {
+            if let Some(mesh) = self.uploaded.get(handle) {
+                let uniform = FrameUniform {
+                    mvp: (vp * glam::Mat4::from_cols_array_2d(model)).to_cols_array_2d(),
+                    model: *model,
+                    eye: [
+                        camera.eye.x as f32,
+                        camera.eye.y as f32,
+                        camera.eye.z as f32,
+                        1.0,
+                    ],
+                    sun_direction: [sun_dir[0], sun_dir[1], sun_dir[2], 0.0],
+                    sun_color: [sun_color.x, sun_color.y, sun_color.z, sun_color.w],
+                    ambient: [0.16, 0.18, 0.22, 1.0],
+                };
+                queue.write_buffer(&mesh.frame_buffer, 0, bytemuck::bytes_of(&uniform));
+            }
+        }
 
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("scene pass"),
@@ -481,9 +577,9 @@ impl SceneRenderer {
         });
 
         pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &self.camera_bind_group, &[]);
         for (handle, _) in &draw_list {
             if let Some(mesh) = self.uploaded.get(handle) {
+                pass.set_bind_group(0, &mesh.bind_group, &[]);
                 pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
                 pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..mesh.index_count, 0, 0..1);

@@ -15,11 +15,11 @@ render-wgpu.workspace = true
 wgpu.workspace = true
 bytemuck.workspace = true
 log.workspace = true
+glam.workspace = true
 pollster.workspace = true
 
 [dev-dependencies]
 # 离屏测试要用 pollster 同步等待 GPU 完成。
-glam.workspace = true
 
 [lints]
 workspace = true

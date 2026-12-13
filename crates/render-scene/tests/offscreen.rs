@@ -510,3 +510,144 @@ fn 采样数降级() {
     );
     assert_eq!(r.sample_count(), 1, "要求 3 时应降到 1");
 }
+
+/// **光照修复的验证：底面必须是暗褐色，不能是灰。**
+///
+/// # 修的是什么
+///
+/// 早先的片元着色器写成 `color = lit + vec3<f32>(rim)`，两个问题：
+///
+/// 1. 背光面 `lit ≈ 0`，`rim = 0.25` → 输出 `(0.25, 0.25, 0.25)` 纯灰。
+///    本该是「暗橙褐色」的阴影面变成了「灰色」。
+/// 2. 标量加到三个通道 → 整幅画面去饱和。
+///
+/// 修法：`rim` 改成 `base * fresnel * ndotl * 0.35`——乘基色、且只在
+/// 受光面叠加。
+///
+/// # 判据
+///
+/// 相机放在**正下方**往上看，正对底面。底面法线 -Y，与指向光源的
+/// 方向（+Y 附近）点积为 0，所以是纯阴影面。此时：
+///
+/// - **R 必须明显大于 B**（是褐，不是灰）
+/// - 亮度必须**低于**顶面（是暗，不是亮）
+#[test]
+fn 底面是暗褐色不是灰() {
+    let Some((device, queue)) = try_device() else {
+        return;
+    };
+    let (scene, res) = build_scene();
+    let size = (128u32, 128u32);
+
+    // 相机在正下方，抬头看底面。
+    let camera = Camera::new(
+        DVec3::new(0.0, -3.0, 0.0),
+        DVec3::ZERO,
+        DVec3::Z, // up 取 Z，避免与视线平行
+        Camera::fov_y_from_horizontal(60f64.to_radians(), size),
+        size,
+    );
+    let px = render_to_buffer(&device, &queue, &scene, &res, &camera, size);
+    // 取画面中心像素（正对底面中心）。
+    let center = ((size.1 / 2 * size.0 + size.0 / 2) * 4) as usize;
+    let c = [px[center], px[center + 1], px[center + 2]];
+    eprintln!("底面中心像素 = {c:?}");
+
+    assert!(
+        c[0] as i32 > c[2] as i32 + 15,
+        "底面应是褐色（R 明显大于 B），实际 {c:?} —— 这是灰，说明 rim 又加成标量了"
+    );
+    // 也应该是「暗」的：亮度不超过中等。
+    let luma = 0.299 * c[0] as f32 + 0.587 * c[1] as f32 + 0.114 * c[2] as f32;
+    assert!(luma < 110.0, "底面应是暗面，实际亮度 {luma:.0}（{c:?}）");
+}
+
+/// **顶面明显亮于底面**（直射光方向没搞反）。
+///
+/// 如果 `to_light = +direction` 而不是 `-direction`，上下会颠倒：
+/// 顶面变暗、底面变亮。
+#[test]
+fn 顶面亮于底面() {
+    let Some((device, queue)) = try_device() else {
+        return;
+    };
+    let (scene, res) = build_scene();
+    let size = (128u32, 128u32);
+    let fov = Camera::fov_y_from_horizontal(60f64.to_radians(), size);
+
+    let sample_face = |eye: DVec3, up: DVec3| -> [u8; 3] {
+        let camera = Camera::new(eye, DVec3::ZERO, up, fov, size);
+        let px = render_to_buffer(&device, &queue, &scene, &res, &camera, size);
+        let i = ((size.1 / 2 * size.0 + size.0 / 2) * 4) as usize;
+        [px[i], px[i + 1], px[i + 2]]
+    };
+
+    let top = sample_face(DVec3::new(0.0, 3.0, 0.0), DVec3::Z);
+    let bottom = sample_face(DVec3::new(0.0, -3.0, 0.0), DVec3::Z);
+    let luma = |c: [u8; 3]| 0.299 * c[0] as f32 + 0.587 * c[1] as f32 + 0.114 * c[2] as f32;
+
+    eprintln!(
+        "顶面 {top:?} (luma {:.0}) | 底面 {bottom:?} (luma {:.0})",
+        luma(top),
+        luma(bottom)
+    );
+    assert!(
+        luma(top) > luma(bottom) * 1.5,
+        "顶面亮度应明显高于底面（直射光朝下），实际顶 {:.0} vs 底 {:.0}",
+        luma(top),
+        luma(bottom)
+    );
+}
+
+/// **六个面亮度各不相同**（Lambert 漫反射在起作用的标志）。
+///
+/// 早先把 `light_dir` 硬编码成 `(-0.4, 0.8, 0.45)` 时，±X 两个面的
+/// 点积分别是 -0.4 和 0.4，但用的是同一个环境光 → 亮度接近。
+/// 现在光从 `Light::sun()` 来，六面应该有明显层次。
+#[test]
+fn 六面亮度有层次() {
+    let Some((device, queue)) = try_device() else {
+        return;
+    };
+    let (scene, res) = build_scene();
+    let size = (96u32, 96u32);
+    let fov = Camera::fov_y_from_horizontal(70f64.to_radians(), size);
+
+    let faces = [
+        ("+Y", DVec3::new(0.0, 3.0, 0.0), DVec3::Z),
+        ("-Y", DVec3::new(0.0, -3.0, 0.0), DVec3::Z),
+        ("+X", DVec3::new(3.0, 0.0, 0.0), DVec3::Y),
+        ("-X", DVec3::new(-3.0, 0.0, 0.0), DVec3::Y),
+        ("+Z", DVec3::new(0.0, 0.0, 3.0), DVec3::Y),
+        ("-Z", DVec3::new(0.0, 0.0, -3.0), DVec3::Y),
+    ];
+    let luma = |c: [u8; 3]| 0.299 * c[0] as f32 + 0.587 * c[1] as f32 + 0.114 * c[2] as f32;
+
+    let mut lumas = Vec::new();
+    for (name, eye, up) in faces {
+        let camera = Camera::new(eye, DVec3::ZERO, up, fov, size);
+        let px = render_to_buffer(&device, &queue, &scene, &res, &camera, size);
+        let i = ((size.1 / 2 * size.0 + size.0 / 2) * 4) as usize;
+        let c = [px[i], px[i + 1], px[i + 2]];
+        let l = luma(c);
+        eprintln!("{name}: {c:?} luma={l:.0}");
+        lumas.push((name, l));
+    }
+
+    // 最亮与最暗之间必须有明显差距。光的方向 y=0.8 占主导，
+    // 顶面应该最亮。
+    let brightest = lumas.iter().max_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
+    let darkest = lumas.iter().min_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
+    assert_eq!(brightest.0, "+Y", "顶面应最亮，实际最亮是 {}", brightest.0);
+    assert!(
+        brightest.1 > darkest.1 * 2.0,
+        "最亮/最暗应差 2 倍以上，实际 {} vs {}",
+        brightest.1,
+        darkest.1
+    );
+    // 至少有三个不同亮度档（说明不是"全一样"）。
+    let mut sorted: Vec<f32> = lumas.iter().map(|(_, l)| *l).collect();
+    sorted.sort_by(f32::total_cmp);
+    let distinct = sorted.windows(2).filter(|w| w[1] - w[0] > 8.0).count() + 1;
+    assert!(distinct >= 3, "六面至少应有 3 个亮度档，实际 {distinct}");
+}
