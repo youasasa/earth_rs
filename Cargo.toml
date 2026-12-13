@@ -18,6 +18,7 @@ members = [
     "crates/geo-tiles",
     "crates/geo-sdk",
     # === 第一任务：通用渲染引擎（不许依赖 geo-*）===
+    "crates/render-core",
     "crates/render-ecs",
     "crates/render-gpu",
     "crates/render-wgpu",

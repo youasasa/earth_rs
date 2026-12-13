@@ -1,0 +1,16 @@
+[package]
+name = "render-core"
+description = "场景图 + 几何 + 材质 + 相机 + 光照。不含地理概念、不含后端。"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+render-gpu.workspace = true
+glam.workspace = true
+bytemuck.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

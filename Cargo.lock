@@ -800,6 +800,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "render-core"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "glam",
+ "render-gpu",
+ "thiserror",
+]
+
+[[package]]
 name = "render-ecs"
 version = "0.1.0"
 dependencies = [
