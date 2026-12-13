@@ -25,8 +25,10 @@
 
 #![deny(missing_docs)]
 
+pub mod offscreen;
 pub mod renderer;
 
+pub use offscreen::{FrameMetrics, frame_metrics, render_to_buffer};
 pub use renderer::{FrameContext, SceneRenderer, SceneRendererStats};
 
 #[cfg(test)]

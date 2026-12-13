@@ -54,6 +54,11 @@ fn build_scene() -> (Scene, Resources) {
 }
 
 /// 渲染一帧到离屏纹理，返回 RGBA8 像素。
+/// 离屏渲染一帧并读回像素。
+///
+/// **实现已提到 crate 里**（`render_scene::render_to_buffer`）——
+/// Android 端要用同一份，不能各写一遍。这里只保留这个薄壳，
+/// 让 18 条既有测试的调用点一行都不用改。
 fn render_to_buffer(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -62,93 +67,7 @@ fn render_to_buffer(
     camera: &Camera,
     size: (u32, u32),
 ) -> Vec<u8> {
-    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
-    let color = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("offscreen color"),
-        size: wgpu::Extent3d {
-            width: size.0,
-            height: size.1,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-        view_formats: &[],
-        texture_binding_view_dimension: None,
-    });
-    let view = color.create_view(&wgpu::TextureViewDescriptor::default());
-
-    // 离屏测试固定用 4x：既能验证 MSAA 路径，又不依赖设备。
-    // 不支持 4x 的设备上 `pick_sample_count` 会降到 1，仍然能跑。
-    let mut renderer = SceneRenderer::new(device, format, size, 4);
-    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("offscreen"),
-    });
-    renderer.draw(&mut render_scene::FrameContext {
-        device,
-        queue,
-        scene,
-        resources: res,
-        camera,
-        target: &view,
-        encoder: &mut enc,
-    });
-
-    // 拷贝到可读缓冲。**每行字节数必须对齐 256**（wgpu 与 WebGPU 的硬要求），
-    // 不对齐会报 `CopyToBuffer` 校验失败。
-    let bytes_per_pixel = 4u32;
-    let unpadded = size.0 * bytes_per_pixel;
-    let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-    let padded = unpadded.div_ceil(align) * align;
-    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("readback"),
-        size: (padded * size.1) as u64,
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
-    enc.copy_texture_to_buffer(
-        wgpu::TexelCopyTextureInfo {
-            texture: &color,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        wgpu::TexelCopyBufferInfo {
-            buffer: &buffer,
-            layout: wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(padded),
-                rows_per_image: Some(size.1),
-            },
-        },
-        wgpu::Extent3d {
-            width: size.0,
-            height: size.1,
-            depth_or_array_layers: 1,
-        },
-    );
-    queue.submit([enc.finish()]);
-
-    let slice = buffer.slice(..);
-    slice.map_async(wgpu::MapMode::Read, |_| {});
-    // wgpu 31：`PollType::Wait` 变成带字段的变体，用 `wait_indefinitely()`。
-    device
-        .poll(wgpu::PollType::wait_indefinitely())
-        .expect("等待 GPU 完成");
-
-    // wgpu 31：`get_mapped_range` 返回 `Result`（以前直接返回 view）。
-    let data = slice.get_mapped_range().expect("映射成功");
-    // 去掉每行的 padding。
-    let mut out = Vec::with_capacity((unpadded * size.1) as usize);
-    for row in 0..size.1 {
-        let start = (row * padded) as usize;
-        out.extend_from_slice(&data[start..start + unpadded as usize]);
-    }
-    drop(data);
-    buffer.unmap();
-    out
+    render_scene::render_to_buffer(device, queue, scene, res, camera, size)
 }
 
 /// 与背景差异明显的像素数。

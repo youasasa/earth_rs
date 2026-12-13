@@ -150,6 +150,48 @@ impl State {
         self.renderer.resize(&self.device, size);
     }
 
+    /// **离屏自检**：不走交换链，直接渲染到一张纹理再读回像素。
+    ///
+    /// # 为什么需要它
+    ///
+    /// Android 模拟器用 `SwiftShader`（软件 Vulkan），`adb screencap`
+    /// 拿到的合成层**永远是纯黑**——那是模拟器的合成器问题，不代表
+    /// GPU 没画。离屏渲染绕过合成层，能拿到真实像素。
+    ///
+    /// 这是 Android 端唯一能验证「画面确实画出来了」的办法。
+    ///
+    /// # 判据
+    ///
+    /// 立方体应占画面约 20%~70%（相机在 `(2.2, 1.6, 3.0)` 看原点，
+    /// 60° fov），非背景占比明显大于 0。**只要不是全黑/全背景就算通过**，
+    /// 具体数值只做记录、不做精确断言——不同 Vulkan 驱动的光照实现
+    /// 会有微小差异。
+    fn self_check(&self) -> String {
+        let size = (256u32, 256u32);
+        let camera = self.controller.camera(
+            render_core::Camera::fov_y_from_horizontal(60f64.to_radians(), size),
+            size,
+        );
+        let px = render_scene::render_to_buffer(
+            &self.device,
+            &self.queue,
+            &self.scene,
+            &self.resources,
+            &camera,
+            size,
+        );
+        let m = render_scene::frame_metrics(&px);
+        format!(
+            "离屏自检：{}×{} 非背景 {:.1}%（{} px）平均亮度 {:.1} 背景 {:?}",
+            size.0,
+            size.1,
+            m.coverage * 100.0,
+            m.non_bg,
+            m.mean_luma,
+            m.bg
+        )
+    }
+
     fn draw(&mut self) {
         // 自转（`dt` 用帧推进，与三端一致）。
         self.spin += 0.01;
@@ -221,7 +263,15 @@ impl ApplicationHandler for App {
         );
         let size = window.inner_size();
         match State::new(window, (size.width, size.height)) {
-            Ok(s) => self.state = Some(s),
+            Ok(s) => {
+                // **启动时跑一次离屏自检**，把结果打进 logcat。
+                //
+                // 这是模拟器上唯一能确认「GPU 真的画出了东西」的途径：
+                // `screencap` 拿到的合成层是纯黑（SwiftShader 限制）。
+                let report = s.self_check();
+                log::info!("{report}");
+                self.state = Some(s);
+            }
             Err(e) => {
                 log::error!("初始化失败：{e}");
                 event_loop.exit();
