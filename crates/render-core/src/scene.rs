@@ -34,6 +34,25 @@ pub enum Payload {
     Geometry(Handle),
     /// 一台相机。
     Camera(Handle),
+    /// 一组状态命令（材质覆盖），作用于**整棵子树**。
+    ///
+    /// 对应 VSG `vsg::StateGroup`（`class StateGroup : public Group`）。
+    ///
+    /// # VSG 的语义
+    ///
+    /// ```cpp
+    /// state->push(begin, end);
+    /// stateGroup.traverse(*this);   // 遍历子节点
+    /// state->pop(begin, end);       // 退出子树后恢复
+    /// ```
+    ///
+    /// 所以状态**只影响子树**，离开后自动恢复父级。
+    ///
+    /// # 为什么这里存 `Handle`
+    ///
+    /// `Payload` 要求 `Copy`，而 `StateCommand` 列表是变长的。放进
+    /// `Resources` 池里用句柄引用——与 `Geometry(Handle)` 的做法一致。
+    StateGroup(Handle),
     /// 一盏灯。
     ///
     /// # 为什么内嵌而不是句柄
@@ -331,6 +350,117 @@ impl Scene {
             }
             for &c in node.children.iter().rev() {
                 stack.push((c, world, radius));
+            }
+        }
+        out
+    }
+
+    /// **带状态栈的可见几何遍历**（对齐 VSG `RecordTraversal` 的
+    /// `apply(const StateGroup&)`）。
+    ///
+    /// 返回 `(节点句柄, 几何句柄, 世界矩阵, 该几何实际生效的材质句柄)`。
+    ///
+    /// # 为什么要单独一个函数
+    ///
+    /// CC `visible_geometries_culled` 只有「进入节点」一个动作，没有
+    /// 「离开节点」。而 `StateGroup` 的语义是
+    ///
+    /// ```text
+    /// push(状态) → 遍历子树 → pop(状态)
+    /// ```
+    ///
+    /// 必须在**离开节点时** pop。所以这里用「进入/离开」双事件的显式栈：
+    /// 把一个节点的 `children` 全部压栈之后，再压一个「离开」标记；
+    /// 弹出时遇到标记就 pop 状态。
+    ///
+    /// # 材质解析顺序
+    ///
+    /// 1. 几何自己带材质（`Geometry::material`）→ 用它
+    /// 2. 否则用当前状态栈顶的材质（父级 `StateGroup` 设的）
+    /// 3. 都没有 → 返回 `None`，由渲染器用默认材质
+    ///
+    /// 这是 VSG 的行为：`Geometry` 里的 `Pipeline`/`DescriptorSet` 若存在
+    /// 就覆盖状态栈，否则继承。
+    pub fn visible_geometries_with_state<'a>(
+        &self,
+        camera: &crate::camera::Camera,
+        resolve: impl Fn(Handle) -> (Option<Handle>, Option<&'a [crate::state::StateCommand]>),
+    ) -> Vec<(Handle, Handle, DMat4, Option<Handle>)> {
+        /// 遍历栈上的一项。
+        enum Item {
+            /// 进入一个节点。
+            Enter(Handle, DMat4, f64),
+            /// 离开节点，弹出它压入的状态（`usize` = 压了几条）。
+            Leave(usize),
+        }
+
+        let mut out = Vec::new();
+        let mut stacks = crate::state::StateStacks::new();
+        let mut stack = vec![Item::Enter(self.root, DMat4::IDENTITY, 0.0f64)];
+
+        while let Some(item) = stack.pop() {
+            let (h, parent_world, parent_radius) = match item {
+                Item::Leave(n) => {
+                    // 对应 VSG `state->pop(begin, end)`。
+                    for _ in 0..n {
+                        stacks.get_mut(crate::state::StateSlot::Material).pop();
+                    }
+                    continue;
+                }
+                Item::Enter(h, w, r) => (h, w, r),
+            };
+
+            let Some(node) = self.nodes.get(h) else {
+                continue;
+            };
+            if !node.visible {
+                continue;
+            }
+            let world = parent_world * node.local_transform;
+
+            let scale = world.to_scale_rotation_translation().0;
+            let scale_max = scale.x.abs().max(scale.y.abs()).max(scale.z.abs());
+            let radius = node.radius.max(parent_radius) * scale_max;
+            let center = world.w_axis.truncate();
+
+            // 剔除在**进入时**判：整棵子树都不可见就没必要压状态。
+            if node.radius > 0.0 && !camera.sphere_visible(center, radius) {
+                continue;
+            }
+
+            // 进入 StateGroup → 压状态（对应 `state->push(begin, end)`）。
+            let mut pushed = 0usize;
+            if let Some(Payload::StateGroup(handle)) = node.payload {
+                // 闭包第二个返回值是这个 StateGroup 的状态命令列表。
+                let (_, cmds) = resolve(handle);
+                if let Some(cmds) = cmds {
+                    stacks.push(cmds);
+                    pushed = cmds.len();
+                }
+            }
+
+            if let Some(Payload::Geometry(g)) = node.payload {
+                // 闭包第一个返回值是几何自带的材质。
+                let (geo_material, _) = resolve(g);
+                // 几何自带材质优先，否则继承状态栈（VSG 的行为）。
+                let effective = geo_material.or_else(|| stacks.current_material());
+                out.push((h, g, world, effective));
+            }
+
+            // 先压「离开」标记，再压子节点——这样才能保证
+            // 子节点全部处理完之后才 pop。
+            if !node.children.is_empty() {
+                if pushed > 0 {
+                    stack.push(Item::Leave(pushed));
+                }
+                for &c in node.children.iter().rev() {
+                    stack.push(Item::Enter(c, world, radius));
+                }
+            } else if pushed > 0 {
+                // 叶子节点：立刻 pop，不需要 Leave 事件。
+                for _ in 0..pushed {
+                    stacks.get_mut(crate::state::StateSlot::Material).pop();
+                }
             }
         }
         out
@@ -652,5 +782,214 @@ mod tests {
         // 这里只验证「我们的 API 不会主动制造环」：add_child 只接受已存在的父，
         // 而 a 的 children 里没有 a。
         assert!(!s.get(a).unwrap().children.contains(&a));
+    }
+}
+
+#[cfg(test)]
+mod state_group_tests {
+    use super::*;
+    use crate::state::StateCommand;
+
+    fn mat(i: u32) -> Handle {
+        Handle::from_index_generation(i, 0)
+    }
+
+    fn geo(i: u32) -> Handle {
+        Handle::from_index_generation(i, 0)
+    }
+
+    /// 构造一个不剔除任何东西的相机（只看逻辑，不看视锥）。
+    fn any_camera() -> crate::camera::Camera {
+        let mut c = crate::camera::Camera::new(
+            DVec3::new(0.0, 0.0, 100.0),
+            DVec3::ZERO,
+            DVec3::Y,
+            60f64.to_radians(),
+            (800, 600),
+        );
+        c.near = 0.01;
+        c.far = 1.0e9;
+        c
+    }
+
+    /// **`StateGroup` 的材质被子节点继承。**
+    ///
+    /// 对应 VSG `RecordTraversal::apply(const StateGroup&)`：
+    /// `push → traverse → pop`。
+    ///
+    /// 场景：
+    ///
+    /// ```text
+    /// root
+    /// └─ StateGroup(材质=10)
+    ///    ├─ Geometry A（无自带材质）→ 应继承 10
+    ///    └─ StateGroup(材质=20)
+    ///       └─ Geometry B（无自带材质）→ 应继承 20（覆盖父级）
+    ///    └─ Geometry C（自带材质 30）→ 应用自己的 30
+    /// ```
+    #[test]
+    fn 状态组材质被子树继承() {
+        let mut scene = Scene::new();
+        let mut groups: std::collections::HashMap<u32, Vec<StateCommand>> =
+            std::collections::HashMap::new();
+
+        let outer = Handle::from_index_generation(900, 0);
+        let inner = Handle::from_index_generation(901, 0);
+        groups.insert(900, vec![StateCommand::material(mat(10))]);
+        groups.insert(901, vec![StateCommand::material(mat(20))]);
+
+        // **注意用 `add_child`**：`Scene::add` 会**自动挂到 root**，
+        // 之后再手动 push 到别的父节点会重复遍历（我第一版就是这样，
+        // 同一个几何被访问了 3 次）。
+        let outer_node = scene.add(Node {
+            payload: Some(Payload::StateGroup(outer)),
+            radius: 0.0,
+            ..Default::default()
+        });
+        let inner_node = scene.add_child(
+            outer_node,
+            Node {
+                payload: Some(Payload::StateGroup(inner)),
+                radius: 0.0,
+                ..Default::default()
+            },
+        );
+        let a = scene.add_child(
+            outer_node,
+            Node {
+                payload: Some(Payload::Geometry(geo(1))),
+                radius: 1.0,
+                ..Default::default()
+            },
+        );
+        let b = scene.add_child(
+            inner_node,
+            Node {
+                payload: Some(Payload::Geometry(geo(2))),
+                radius: 1.0,
+                ..Default::default()
+            },
+        );
+
+        // 清掉 `add` 留下的 root 直连（否则外层 StateGroup 会走两遍）。
+        let r = scene.root();
+        scene.get_mut(r).unwrap().children.clear();
+        scene.get_mut(r).unwrap().children.push(outer_node);
+
+        let out = scene.visible_geometries_with_state(&any_camera(), |h| {
+            let m = groups.get(&h.index()).map(|v| v.as_slice());
+            (None, m)
+        });
+
+        let by_node: std::collections::HashMap<u32, Option<Handle>> =
+            out.iter().map(|(n, _, _, m)| (n.index(), *m)).collect();
+
+        assert_eq!(
+            by_node.get(&a.index()).copied().flatten(),
+            Some(mat(10)),
+            "外层 StateGroup 的材质应被 A 继承"
+        );
+        assert_eq!(
+            by_node.get(&b.index()).copied().flatten(),
+            Some(mat(20)),
+            "内层 StateGroup 覆盖外层，B 应拿到 20"
+        );
+    }
+
+    /// **离开 `StateGroup` 后状态必须恢复。**
+    ///
+    /// 这是 push/pop 对称性的关键：兄弟节点不能看到别人的状态。
+    ///
+    /// ```text
+    /// root
+    /// ├─ StateGroup(材质=10) └─ Geometry A
+    /// └─ Geometry B（不在任何 StateGroup 里）→ 应该没有材质
+    /// ```
+    #[test]
+    fn 离开状态组后状态恢复() {
+        let mut scene = Scene::new();
+        let mut groups: std::collections::HashMap<u32, Vec<StateCommand>> =
+            std::collections::HashMap::new();
+        let sg = Handle::from_index_generation(900, 0);
+        groups.insert(900, vec![StateCommand::material(mat(10))]);
+
+        let sg_node = scene.add(Node {
+            payload: Some(Payload::StateGroup(sg)),
+            radius: 0.0,
+            ..Default::default()
+        });
+        let a = scene.add_child(
+            sg_node,
+            Node {
+                payload: Some(Payload::Geometry(geo(1))),
+                radius: 1.0,
+                ..Default::default()
+            },
+        );
+        // B 是 root 的另一个子节点，排在 StateGroup 之后。
+        let b = scene.add(Node {
+            payload: Some(Payload::Geometry(geo(2))),
+            radius: 1.0,
+            ..Default::default()
+        });
+
+        // root = [sg_node(来自 add), b(来自 add)]，顺序正确，无需改动。
+        let root = scene.root();
+        let _ = root;
+
+        let out = scene.visible_geometries_with_state(&any_camera(), |h| {
+            (None, groups.get(&h.index()).map(|v| v.as_slice()))
+        });
+        let by_node: std::collections::HashMap<u32, Option<Handle>> =
+            out.iter().map(|(n, _, _, m)| (n.index(), *m)).collect();
+
+        assert_eq!(
+            by_node.get(&a.index()).copied().flatten(),
+            Some(mat(10)),
+            "A 在 StateGroup 内，应继承材质"
+        );
+        assert_eq!(
+            by_node.get(&b.index()).copied().flatten(),
+            None,
+            "B 在 StateGroup 外，不该看到 A 的材质"
+        );
+    }
+
+    /// **几何自带材质优先于状态栈。**
+    #[test]
+    fn 几何自带材质优先() {
+        let mut scene = Scene::new();
+        let mut groups: std::collections::HashMap<u32, Vec<StateCommand>> =
+            std::collections::HashMap::new();
+        let sg = Handle::from_index_generation(900, 0);
+        groups.insert(900, vec![StateCommand::material(mat(10))]);
+
+        let sg_node = scene.add(Node {
+            payload: Some(Payload::StateGroup(sg)),
+            radius: 0.0,
+            ..Default::default()
+        });
+        // 用 `add_child`：`add` 会同时挂到 root，造成重复遍历。
+        let _g = scene.add_child(
+            sg_node,
+            Node {
+                payload: Some(Payload::Geometry(geo(1))),
+                radius: 1.0,
+                ..Default::default()
+            },
+        );
+        // 去掉 `add` 留在 root 上的重复引用。
+        let r3 = scene.root();
+        scene.get_mut(r3).unwrap().children.clear();
+        scene.get_mut(r3).unwrap().children.push(sg_node);
+
+        let out = scene.visible_geometries_with_state(&any_camera(), |h| {
+            // 几何 1 自带材质 30；StateGroup 提供命令列表。
+            let own = if h.index() == 1 { Some(mat(30)) } else { None };
+            (own, groups.get(&h.index()).map(|v| v.as_slice()))
+        });
+
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].3, Some(mat(30)), "几何自己的材质应覆盖状态栈的 10");
     }
 }

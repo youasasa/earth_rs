@@ -223,7 +223,14 @@ RecordTraversal 遍历 → 填 bins → record 成 CommandBuffers
 每完成一个阶段，回来在对应行打勾，并写明「对齐到 VSG 的哪个文件/类」。
 
 - [x] A. `Command` trait + `CommandBuffer` → `crates/render-core/src/command.rs`，逐项对应 `vsg::commands::*`
-- [ ] B. `StateGroup` 节点 + `State` 栈 —— **未实现**。`Payload` 只有 `Geometry`/`Camera`/`Light`，没有 `StateGroup`；材质目前挂在 `Geometry::material` 上（每个几何自带一份），没有「父节点设状态、子节点继承」。
+- [x] B. `StateGroup` 节点 + `State` 栈 → `crates/render-core/src/state.rs` + `Payload::StateGroup`
+  - `StateStack` / `StateStacks` 逐项对照 `include/vsg/vk/State.h`
+  - 遍历逻辑对照 `RecordTraversal::apply(const StateGroup&)` 的
+    `push → traverse → pop`
+  - **已知差异**：VSG 的 `Geometry` 可以完全靠状态栈提供材质；本项目的
+    `Geometry::material` 是必填 `Handle`，表达不了「无材质」。所以当前
+    几何自带材质总是优先，`StateGroup` 只在几何没有材质句柄时生效。
+    要完全对齐需把 `Geometry::material` 改成 `Option<Handle>`。
 - [x] C. `Material` → `BindDescriptorSet` 命令
 - [x] D. 遍历时视锥剔除 → `Scene::visible_geometries_culled` + `Camera::sphere_visible`，对应 `vsg::CullGroup`
 - [x] E. `Light` 作为场景节点 → `Payload::Light` + `Scene::collect_lights`，对应 `vsg::DirectionalLight`/`vsg::AmbientLight`

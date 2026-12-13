@@ -408,29 +408,46 @@ mod tests {
         assert_eq!(m.specular, [0.0; 4]);
     }
 
-    /// **opaque 判定**：`alpha_mask == 0` 且 alpha 满才算不透明。
+    /// **opaque 判定**：只看 `alpha()`，不看 `alpha_mask`。
     ///
     /// 这个判定决定物体进不进深度排序桶。判错会让不透明物体被排序
     /// （浪费）或者透明物体不排序（画错）。
+    ///
+    /// # 旧版本是错的
+    ///
+    /// 最初写成 `alpha_mask == 0.0 && alpha >= 1.0`。但 VSG 的
+    /// `PhongMaterial::alphaMask` **默认就是 1.0**（表示"启用"），
+    /// 于是**默认材质被判成透明**——`--scene unlit` 的 72 帧全部渲染
+    /// 成纯背景色。
+    ///
+    /// `alphaMask` 管的是片元丢弃（cutout），与"是否参与 alpha 混合"
+    /// 是两件事，不该混在一个判定里。
     #[test]
     fn 不透明判定() {
-        // VSG 默认 alpha_mask = 1.0（用遮罩）→ 不算「完全不透明」。
-        assert!(!PhongMaterial::default().is_opaque());
+        // 默认材质 diffuse.a = 1 → 不透明。
+        assert!(
+            PhongMaterial::default().is_opaque(),
+            "默认材质 alpha=1，必须判为不透明"
+        );
 
-        let opaque = PhongMaterial {
-            alpha_mask: 0.0,
+        // alpha_mask 开着也仍然是「不透明」（只是片元可能被 cutout 丢弃）。
+        let with_mask = PhongMaterial {
+            alpha_mask: 1.0,
             diffuse: [1.0, 1.0, 1.0, 1.0],
             ..Default::default()
         };
-        assert!(opaque.is_opaque());
+        assert!(with_mask.is_opaque(), "alpha_mask 不影响混合判定");
 
-        // alpha_mask 关了但 diffuse.a < 1：仍是半透明。
+        // diffuse.a < 1：半透明。
         let semi = PhongMaterial {
-            alpha_mask: 0.0,
             diffuse: [1.0, 1.0, 1.0, 0.5],
             ..Default::default()
         };
-        assert!(!semi.is_opaque(), "diffuse.a < 1 时仍是半透明");
+        assert!(!semi.is_opaque(), "diffuse.a < 1 时是半透明");
+
+        // unlit 把颜色放 emissive、diffuse 全 0，必须仍判为不透明。
+        let unlit = PhongMaterial::unlit(glam::Vec4::new(1.0, 0.0, 1.0, 1.0));
+        assert!(unlit.is_opaque(), "unlit 的 alpha 取自 emissive.a");
     }
 
     /// `TexCoordIndices` 默认全 0，`max_uv_set` 也是 0。

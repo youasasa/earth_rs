@@ -39,6 +39,7 @@ pub mod geometry;
 pub mod light;
 pub mod material;
 pub mod scene;
+pub mod state;
 
 pub use arena::{Arena, Handle};
 pub use camera::{Camera, CameraError};

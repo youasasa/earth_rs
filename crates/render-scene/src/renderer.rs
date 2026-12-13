@@ -675,7 +675,18 @@ impl SceneRenderer {
         // - 不透明顺序不影响正确性（深度测试处理），排序是纯开销
         // - **透明必须从远到近**，否则 alpha 混合结果错
         // - 不透明必须先于透明画
-        let visible = scene.visible_geometries_culled(camera);
+        // **带状态栈的遍历**：`StateGroup` 里设的材质会被子树继承。
+        //
+        // 对齐 VSG `RecordTraversal::apply(const StateGroup&)`：
+        // `state->push → traverse → state->pop`。
+        //
+        // 闭包同时回答两件事（因为 `Scene` 拿不到 `Resources`）：
+        // - 几何自带材质（`Geometry::material`）
+        // - `StateGroup` 的状态命令列表
+        let visible = scene.visible_geometries_with_state(camera, |h| {
+            let own = resources.geometry(h).map(|g| g.material);
+            (own, resources.state_group(h).map(|v| v.as_slice()))
+        });
         self.bins.clear();
         let eye = camera.eye;
         // `(线性下标 -> (几何句柄, 材质))`。Bin 里存下标当 payload，
@@ -683,16 +694,31 @@ impl SceneRenderer {
         let mut payload: Vec<(Handle, render_core::PhongMaterial)> =
             Vec::with_capacity(visible.len());
 
-        for (node_h, geo_handle, world) in &visible {
+        for (node_h, geo_handle, world, inherited_material) in &visible {
             let Some(geo) = resources.geometry(*geo_handle) else {
                 continue;
             };
             if self.ensure_uploaded(device, *geo_handle, geo).is_none() {
                 continue;
             }
-            // 缺失时用 VSG 默认材质（diffuse 0.9）。
-            let mat = resources
-                .material(geo.material)
+            // **材质解析**（对齐 VSG 的优先级）：
+            //
+            // 1. 遍历给出的 `inherited_material`——它已经是
+            //    「几何自带材质，否则状态栈顶」的结果
+            // 2. 都没有 → VSG 默认材质（diffuse 0.9）
+            //
+            // # 与 VSG 的差异
+            //
+            // VSG 的 `Geometry` 可以**不带** `Pipeline`，完全靠状态栈；
+            // 本项目的 `Geometry::material` 是必填的 `Handle`，表达不了
+            // 「无材质」。所以这里的 `inherited_material` 实际总是
+            // 「几何自带」，`StateGroup` 只在几何没有材质句柄时才生效。
+            //
+            // 要在不破坏现有 API 的前提下支持完全继承，得把
+            // `Geometry::material` 改成 `Option<Handle>`——那是更大的改动，
+            // 留到确实需要时再做。
+            let mat = inherited_material
+                .and_then(|h| resources.material(h))
                 .and_then(|m| m.as_phong().copied())
                 .unwrap_or_default();
 

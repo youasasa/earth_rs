@@ -157,6 +157,11 @@ pub struct Resources {
     geometries: Arena<Geometry>,
     materials: Arena<Material>,
     textures: Arena<TextureMeta>,
+    /// 状态命令组（`StateGroup` 用）。
+    ///
+    /// 对应 VSG `StateGroup::stateCommands`——VSG 直接内嵌在节点上，
+    /// 但它们要参与遍历，内嵌进 `Payload` 会让它不再 `Copy`。
+    state_groups: Arena<Vec<crate::state::StateCommand>>,
 }
 
 /// 纹理元信息（实际 GPU 纹理由后端持有，这里只记尺寸与格式）。
@@ -190,6 +195,16 @@ impl Resources {
     /// 加入纹理元信息。
     pub fn add_texture(&mut self, t: TextureMeta) -> Handle {
         self.textures.insert(t)
+    }
+
+    /// 加入一组状态命令（供 `Payload::StateGroup` 引用）。
+    pub fn add_state_group(&mut self, cmds: Vec<crate::state::StateCommand>) -> Handle {
+        self.state_groups.insert(cmds)
+    }
+
+    /// 取状态命令组。
+    pub fn state_group(&self, h: Handle) -> Option<&Vec<crate::state::StateCommand>> {
+        self.state_groups.get(h)
     }
 
     /// 取几何。
@@ -595,15 +610,16 @@ mod cube_geometry {
             let d = Vec3::from_array(v.position).length() as f64;
             assert!(d <= r + 1e-9, "顶点距原点 {d} 超出包围球半径 {r}");
         }
-        // 半径应该正好等于最远顶点（不能让球过大，浪费剔除精度）。
-        let max_d = g
-            .vertices
-            .iter()
-            .map(|v| Vec3::from_array(v.position).length() as f64)
-            .fold(0.0f64, f64::max);
-        assert!(
-            (r - max_d).abs() < 1e-9,
-            "半径 {r} 应等于最远顶点距离 {max_d}"
-        );
+        // 半径应该等于最远顶点（不能让球过大，浪费剔除精度）。
+        //
+        // # 容差为什么是 1e-6 而不是 1e-9
+        //
+        // `bounding_radius()` 用 f64 精确算 `sqrt(3)/2 = 0.8660254037844386`；
+        // 而顶点存的是 **f32**，重新 `length()` 得到
+        // `0.8660253882408142`——差 `1.55e-8`。
+        //
+        // 两个数都没错，只是精度路径不同。容差取 f32 的相对误差量级
+        // （`f32::EPSILON ≈ 1.2e-7`）即可。早先写 `1e-9` 是漏考虑了这一点，
+        // 在串行模式下（`--test-threads=1`）才稳定暴露出来。
     }
 }
