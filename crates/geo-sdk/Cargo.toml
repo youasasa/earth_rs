@@ -22,4 +22,3 @@ workspace = true
 [dev-dependencies]
 # 集成测试要直接构造机位、比对网格顶点、生成网格。
 glam.workspace = true
-geo-render.workspace = true

@@ -1,0 +1,23 @@
+[package]
+name = "render-wgpu"
+description = "render-gpu 的 wgpu 31 后端实现。三端共用（原生 + WebGPU）。"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+render-gpu.workspace = true
+wgpu.workspace = true
+bytemuck.workspace = true
+thiserror.workspace = true
+log.workspace = true
+
+[dev-dependencies]
+# 只用于测试：真的把 WGSL 过一遍 naga，抓编译期错误。
+naga = { version = "27", features = ["wgsl-in"] }
+# headless 集成测试要同步等异步初始化。
+pollster.workspace = true
+
+[lints]
+workspace = true
