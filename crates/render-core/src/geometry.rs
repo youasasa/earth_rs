@@ -80,6 +80,25 @@ impl Geometry {
         Ok(())
     }
 
+    /// 局部空间的包围球半径（从原点算到最远顶点的距离）。
+    ///
+    /// # 为什么要算它
+    ///
+    /// 视锥剔除需要包围球（对齐 VSG `Node::boundingSphere`）。没有包围球
+    /// 的节点只能保守地"当作可见"，剔除就完全失效。
+    ///
+    /// 用「到原点最远顶点」而不是「到质心最远」：世界矩阵把局部原点
+    /// 搬到世界位置，所以包围球必须**以局部原点为中心**才正确。
+    pub fn bounding_radius(&self) -> f64 {
+        self.vertices
+            .iter()
+            .map(|v| {
+                let p = v.position;
+                ((p[0] * p[0] + p[1] * p[1] + p[2] * p[2]) as f64).sqrt()
+            })
+            .fold(0.0f64, f64::max)
+    }
+
     /// 三角形数（仅三角形列表）。
     pub fn triangle_count(&self) -> usize {
         self.indices.len() / 3

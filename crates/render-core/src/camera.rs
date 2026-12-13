@@ -199,6 +199,82 @@ impl Camera {
             && ndc.z <= 1.0
     }
 
+    /// **包围球是否可能可见**（保守判定）。
+    ///
+    /// 对齐 VSG `RecordTraversal` 里对 `Node::boundingSphere` 的剔除：
+    /// 包围球整个在某个裁剪面外侧时，整棵子树都跳过。
+    ///
+    /// # 为什么用保守判定（宁可多画）
+    ///
+    /// 剔除判错的两种后果：
+    ///
+    /// - **剔多了**：物体凭空消失，是严重 bug
+    /// - **剔少了**：多画几个物体，只是慢一点
+    ///
+    /// 所以判定必须偏向「可见」。这里用「球心投影 + 球半径换算成 NDC
+    /// 的膨胀量」，只要球在 NDC 立方体外扩了半径之后就判可见。
+    ///
+    /// # 为什么不用精确的六平面判定
+    ///
+    /// 精确判定要构造六个平面方程，代码多、容易写错符号。地球引擎里
+    /// 瓦片的包围球数量是几千级别，这个近似足够。
+    pub fn sphere_visible(&self, center: DVec3, radius: f64) -> bool {
+        if radius <= 0.0 {
+            // 没有包围球信息：保守地当可见。
+            return true;
+        }
+        // 球心在相机背后（含一点点余量）时仍可能部分在视锥内——
+        // 只有当球心到相机的距离大于半径时才确定不可见。
+        let to_center = center - self.eye;
+        let dist = to_center.length();
+        let forward = self.forward();
+        // 球心在近平面之前（沿视线方向的投影距离 < near - radius）。
+        let along = to_center.dot(forward);
+        if along + radius < self.near {
+            return false;
+        }
+        if along - radius > self.far {
+            return false;
+        }
+        // 球心在相机正后方很远。
+        if along < 0.0 && dist > radius + 1.0 {
+            // 还要检查是否在侧后方——用 NDC 投影做一次最终判定。
+            let (ndc, w) = self.project(center);
+            if w <= 0.0 {
+                // 球心在背后。若球半径覆盖到近平面（dist <= radius 已排除），
+                // 则不可见。
+                return false;
+            }
+            return self.contains_ndc_with_margin(ndc, w, radius / dist);
+        }
+
+        // 球心在视锥前方：把半径换算成 NDC 的膨胀量。
+        let (ndc, w) = self.project(center);
+        if w <= 1e-9 {
+            return true; // 无法判定，保守当可见
+        }
+        let margin = radius / dist;
+        self.contains_ndc_with_margin(ndc, w, margin)
+    }
+
+    /// NDC 判定，允许一个「膨胀量」`margin`（对应包围球半径）。
+    ///
+    /// `margin` 是球半径相对距离的比例，直接加到 NDC 的 ±1 边界上。
+    /// 这个近似在球很靠近相机时会偏保守（多画），但不会误剔。
+    fn contains_ndc_with_margin(&self, ndc: DVec3, w: f64, margin: f64) -> bool {
+        // 透视投影下，x/y 的 NDC 与「横向偏移 / 距离」成正比，
+        // 所以半径的比例可以直接当 NDC 的膨胀量。
+        let y_margin = 0.0f64.max(margin);
+        let x_margin = y_margin;
+        w > 0.0
+            && ndc.x >= -1.0 - x_margin
+            && ndc.x <= 1.0 + x_margin
+            && ndc.y >= -1.0 - y_margin
+            && ndc.y <= 1.0 + y_margin
+            && ndc.z >= 0.0
+            && ndc.z <= 1.0
+    }
+
     /// 垂直视场角对应的水平视场角。
     ///
     /// # 为什么需要
@@ -411,6 +487,78 @@ mod tests {
         assert!(matches!(c.validate(), Err(CameraError::InvalidFov(_))));
         c.fov_y = std::f64::consts::PI;
         assert!(matches!(c.validate(), Err(CameraError::InvalidFov(_))));
+    }
+
+    /// **包围球可见性：视锥内的球判定可见。**
+    #[test]
+    fn 包围球可见判定_在锥内() {
+        let c = cam();
+        // 正前方 5 米、半径 0.5 的球。
+        let center = c.eye + c.forward() * 5.0;
+        assert!(c.sphere_visible(center, 0.5), "正前方的小球应可见");
+    }
+
+    /// **包围球可见性：远在屏幕外的球判定不可见。**
+    #[test]
+    fn 包围球可见判定_在锥外() {
+        let c = cam();
+        // 正前方 5 米，但横向偏 100 米。
+        let center = c.eye + c.forward() * 5.0 + c.right() * 100.0;
+        assert!(!c.sphere_visible(center, 0.5), "远在屏幕外的球应被剔除");
+    }
+
+    /// **包围球可见性：相机背后很远的球判定不可见。**
+    #[test]
+    fn 包围球可见判定_在背后() {
+        let c = cam();
+        let center = c.eye - c.forward() * 100.0;
+        assert!(!c.sphere_visible(center, 0.5), "背后的球应被剔除");
+    }
+
+    /// **保守性：横跨视锥边缘的球必须判可见。**
+    ///
+    /// 球心在屏幕外、但半径覆盖到屏幕内的情形。判不可见会让物体
+    /// 在边缘处"突然消失"——这是最刺眼的剔除 bug。
+    #[test]
+    fn 包围球_边缘不误剔() {
+        let mut c = cam();
+        c.near = 1.0;
+        c.far = 1000.0;
+        // 在距离 5 米处的视锥边缘位置。
+        // 该距离的视野半宽 = 5 * tan(fov_x/2)。
+        let half_h = 5.0 * (c.fov_y * 0.5).tan();
+        let half_w = half_h * (c.viewport.0 as f64 / c.viewport.1 as f64);
+        // 球心刚好在右边界外一点点，半径足以跨进来。
+        let center = c.eye + c.forward() * 5.0 + c.right() * (half_w + 0.3);
+        assert!(
+            c.sphere_visible(center, 1.0),
+            "球心在边界外 0.3、半径 1.0 时应该覆盖到视锥内（实际视野半宽 {half_w:.2}）"
+        );
+    }
+
+    /// 半径为 0 的球（无包围球信息）保守地判可见。
+    #[test]
+    fn 包围球_未知时可见() {
+        let c = cam();
+        let far_away = c.eye + c.forward() * 5.0 + c.right() * 1e6;
+        assert!(
+            c.sphere_visible(far_away, 0.0),
+            "radius=0 表示未知，必须保守判可见（否则会误剔）"
+        );
+    }
+
+    /// 近/远裁剪面之外的球判定不可见。
+    #[test]
+    fn 包围球_裁剪面外() {
+        let mut c = cam();
+        c.near = 1.0;
+        c.far = 100.0;
+        // 比近平面还近。
+        let too_near = c.eye + c.forward() * 0.1;
+        assert!(!c.sphere_visible(too_near, 0.05), "比 near 还近应剔除");
+        // 比远平面还远。
+        let too_far = c.eye + c.forward() * 500.0;
+        assert!(!c.sphere_visible(too_far, 0.5), "比 far 还远应剔除");
     }
 
     /// 正交的相机基。

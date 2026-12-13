@@ -149,6 +149,17 @@ impl Scene {
     ///
     /// 父节点不存在或已失效时返回 `Handle::INVALID`。
     pub fn add_child(&mut self, parent: Handle, node: Node) -> Handle {
+        self.add_child_with_radius(parent, node, 0.0)
+    }
+
+    /// 加子节点，并带上包围球半径（供视锥剔除用）。
+    ///
+    /// 半径一般来自 `Geometry::bounding_radius()`。传 0 表示"未知"，
+    /// 剔除时会被保守地跳过（当可见）。
+    pub fn add_child_with_radius(&mut self, parent: Handle, mut node: Node, radius: f64) -> Handle {
+        if node.radius <= 0.0 {
+            node.radius = radius;
+        }
         if !self.nodes.contains(parent) {
             return Handle::INVALID;
         }
@@ -257,6 +268,60 @@ impl Scene {
                 _ => None,
             })
             .collect()
+    }
+
+    /// **带视锥剔除的可见几何遍历**。
+    ///
+    /// 对齐 VSG `RecordTraversal`：遍历时对每个节点做 `boundingSphere`
+    /// 剔除，不可见就**整棵子树跳过**（不是只跳过这一层）。
+    ///
+    /// 返回 `(节点句柄, 几何句柄, 世界矩阵)`。
+    ///
+    /// # 与 `visible_geometries` 的区别
+    ///
+    /// | | `visible_geometries` | 本方法 |
+    /// | --- | --- | --- |
+    /// | 只按 `node.visible` | ✅ | ✅ |
+    /// | 视锥剔除 | ❌ | ✅ |
+    /// | 世界矩阵 | ✅ | ✅ |
+    ///
+    /// 地球引擎必须用这个：几千个瓦片里通常只有十几个在视锥内。
+    pub fn visible_geometries_culled(
+        &self,
+        camera: &crate::camera::Camera,
+    ) -> Vec<(Handle, Handle, DMat4)> {
+        let mut out = Vec::new();
+        // 栈里存 (句柄, 世界矩阵, 世界空间包围球半径)。
+        let mut stack = vec![(self.root, DMat4::IDENTITY, 0.0f64)];
+        while let Some((h, parent_world, parent_radius)) = stack.pop() {
+            let Some(node) = self.nodes.get(h) else {
+                continue;
+            };
+            if !node.visible {
+                continue;
+            }
+            let world = parent_world * node.local_transform;
+
+            // 包围球：半径按父级的缩放算。这里假设变换是均匀缩放
+            // （地球引擎里的瓦片都是），非均匀时要用最大奇异值。
+            let scale = world.to_scale_rotation_translation().0;
+            let scale_max = scale.x.abs().max(scale.y.abs()).max(scale.z.abs());
+            let radius = node.radius.max(parent_radius) * scale_max;
+            let center = world.w_axis.truncate();
+
+            // 有包围球时做剔除；没有（radius == 0）时保守地继续。
+            if node.radius > 0.0 && !camera.sphere_visible(center, radius) {
+                continue;
+            }
+
+            if let Some(Payload::Geometry(g)) = node.payload {
+                out.push((h, g, world));
+            }
+            for &c in node.children.iter().rev() {
+                stack.push((c, world, radius));
+            }
+        }
+        out
     }
 
     /// 只遍历相机节点。

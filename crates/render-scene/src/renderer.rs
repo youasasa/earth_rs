@@ -523,7 +523,10 @@ impl SceneRenderer {
 
         // 先把所有可见几何上传（借用问题：先收集句柄列表）。
         // 注意带着 `world` 矩阵——每个物体的 model 不同。
-        let visible = scene.visible_geometries();
+        // **带视锥剔除的遍历**（对齐 VSG RecordTraversal 的剔除）。
+        //
+        // 地球引擎里几千个瓦片中通常只有十几个在视锥内，不剔除会卡死。
+        let visible = scene.visible_geometries_culled(camera);
         // draw 项：(网格句柄, model 矩阵, 材质)
         let mut draw_list: Vec<(Handle, [[f32; 4]; 4], render_core::PhongMaterial)> =
             Vec::with_capacity(visible.len());

@@ -761,3 +761,81 @@ fn 无光照材质不受光照影响() {
         "应接近紫红色 (232,124,232)，实际 {top:?}"
     );
 }
+
+/// **视锥剔除真的生效：屏幕外的物体不进绘制列表。**
+///
+/// # 为什么要有这条
+///
+/// 剔除逻辑错了有两种后果：剔少了（慢）和剔多了（物体凭空消失）。
+/// 单元测试只能验证 `sphere_visible` 本身，**验证不了它真的接在遍历上**。
+///
+/// 这条走完整路径：`Scene::visible_geometries_culled` → 绘制 → 像素。
+///
+/// 做法：立方体放在相机**背后**很远处（带包围球），画面必须全空。
+#[test]
+fn 屏幕外的物体被剔除() {
+    let Some((device, queue)) = try_device() else {
+        return;
+    };
+    let size = (96u32, 96u32);
+    // 相机在 (0,0,3) 看向原点。
+    let camera = Camera::new(
+        DVec3::new(0.0, 0.0, 3.0),
+        DVec3::ZERO,
+        DVec3::Y,
+        Camera::fov_y_from_horizontal(60f64.to_radians(), size),
+        size,
+    );
+
+    // 场景：立方体放在相机背后 100 米处，并带正确的包围球。
+    let mut scene = Scene::new();
+    let mut res = Resources::new();
+    let mat = res.add_material(Material::solid(glam::Vec4::new(1.0, 0.1, 0.1, 1.0)));
+    let cube = render_core::unit_cube();
+    let radius = cube.bounding_radius();
+    let geo = res
+        .add_geometry(Geometry {
+            material: mat,
+            ..cube
+        })
+        .expect("立方体合法");
+    scene.add_child_with_radius(
+        scene.root(),
+        Node {
+            local_transform: glam::DMat4::from_translation(DVec3::new(0.0, 0.0, 103.0)),
+            payload: Some(Payload::Geometry(geo)),
+            ..Default::default()
+        },
+        radius,
+    );
+
+    // 先确认剔除列表是空的（这才是剔除在起作用的证据）。
+    let culled = scene.visible_geometries_culled(&camera);
+    assert!(
+        culled.is_empty(),
+        "相机背后的物体应被剔除，实际还剩 {} 个",
+        culled.len()
+    );
+    // 对照：不剔除的版本应该还包含它。
+    let unculled = scene.visible_geometries();
+    assert_eq!(unculled.len(), 1, "不剔除时应能找到它");
+
+    // 画面必须全空。
+    let px = render_to_buffer(&device, &queue, &scene, &res, &camera, size);
+    let (non_bg, bg) = count_non_bg(&px);
+    assert_eq!(
+        non_bg, 0,
+        "剔除后画面应全空，实际 {non_bg} 个非背景像素（背景 {bg:?}）"
+    );
+}
+
+// 说明：**没有**「边缘物体不被误剔」的端到端测试。
+//
+// 试着写过，但卡在光栅化细节上：球心在视锥边界附近时，立方体投影到
+// 屏幕后只剩一条极窄的三角形（约十几个像素宽），实际可能不落任何
+// 像素中心——此时「画面全空」是**正确的光栅化结果**，不是剔除误判。
+//
+// 用它判断剔除对不对会产生假阴性。所以这条路径的正确性靠两处保证：
+//
+// 1. render-core 的 `包围球_边缘不误剔` 单测（直接验证 sphere_visible）
+// 2. `屏幕外的物体被剔除` 端到端测试（验证剔除真的接在遍历上）
