@@ -95,6 +95,20 @@ impl GeoExtent {
         }
     }
 
+    /// 只替换纬度范围，经度保持整圈。
+    ///
+    /// 用于「多个图层的纬度并集」——经度并集在跨线时会复杂化（可能
+    /// 退化成整圈），而纬度可以安全取并集。
+    pub fn with_lat_range(&self, south: f64, north: f64) -> Self {
+        Self {
+            west: self.west,
+            south: south.clamp(-PI / 2.0, PI / 2.0),
+            east: self.east,
+            north: north.clamp(-PI / 2.0, PI / 2.0),
+            whole_lon: self.whole_lon,
+        }
+    }
+
     /// 用度数构造。
     pub fn from_degrees(west: f64, south: f64, east: f64, north: f64) -> Self {
         Self::new(
@@ -338,6 +352,20 @@ mod tests {
 
         // 跨线矩形与远在 0° 附近的矩形不相交。
         assert!(!d.intersects(&a), "跨线矩形不应与 0~10°E 相交");
+    }
+
+    /// `with_lat_range` 只改纬度，经度保持整圈。
+    #[test]
+    fn 只改纬度范围() {
+        let e = GeoExtent::whole_earth().with_lat_range(-30_f64.to_radians(), 50_f64.to_radians());
+        assert!(e.is_whole_longitude(), "经度应仍是整圈");
+        assert!((e.width().to_degrees() - 360.0).abs() < 1e-9);
+        assert!((e.south().to_degrees() + 30.0).abs() < 1e-9);
+        assert!((e.north().to_degrees() - 50.0).abs() < 1e-9);
+        // 纬度之外的纬度不在内，之内的一定在内（经度全通）。
+        assert!(e.contains(0.0, 0.0));
+        assert!(e.contains(179.0_f64.to_radians(), 49.0_f64.to_radians()));
+        assert!(!e.contains(0.0, 60.0_f64.to_radians()));
     }
 
     #[test]
