@@ -33,6 +33,9 @@ use winit::window::{Window, WindowId};
 /// 立方体绕 Y 轴的旋转速度（弧度/秒）。
 const SPIN_SPEED: f64 = 0.7;
 
+/// 初始相机位置。
+const HOME_EYE: DVec3 = DVec3::new(2.2, 1.6, 3.0);
+
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
@@ -49,6 +52,8 @@ fn main() {
         .position(|a| a == "--screenshot")
         .and_then(|i| args.get(i + 1))
         .cloned();
+    // `--no-msaa`：关掉抗锯齿，用来做对照（观察边缘差异）。
+    let no_msaa = args.iter().any(|a| a == "--no-msaa");
 
     let event_loop = EventLoop::new().expect("创建事件循环");
     // 持续重绘：立方体在转，每帧都要画。
@@ -57,6 +62,7 @@ fn main() {
         state: None,
         screenshot,
         frame_count: 0,
+        no_msaa,
     };
     event_loop.run_app(&mut app).expect("事件循环运行");
 }
@@ -69,6 +75,8 @@ struct App {
     screenshot: Option<String>,
     /// 已画帧数（截屏模式下用来等画面稳定）。
     frame_count: u32,
+    /// 是否禁用 MSAA（`--no-msaa`，仅用于对照）。
+    no_msaa: bool,
 }
 
 /// 有窗口之后的状态。
@@ -93,6 +101,38 @@ struct State {
     fps_timer: std::time::Instant,
     /// 上一帧拿到的是 `Suboptimal`，下帧前要重配交换链。
     pending_reconfigure: bool,
+    /// 相机操控器。
+    controller: render_core::CameraController,
+    /// 拖拽状态：上一次光标位置（物理像素）。
+    drag: DragState,
+    /// 相机是否在转（有交互时立方体不自动旋转，方便观察）。
+    interacting: bool,
+}
+
+/// 拖拽状态机。
+///
+/// # 为什么要状态机而不是「按下就拖」
+///
+/// 需要区分「左键拖 = 旋转」「右键/中键拖 = 平移」「没按 = 不动」。
+/// 而且光标位置要**记录上一次**算增量——用「当前位置 - 上一次位置」，
+/// 而不是「当前位置 - 按下位置」，后者会让相机瞬间跳到按下点算起的位置。
+#[derive(Default, Clone, Copy)]
+struct DragState {
+    /// 光标是否在窗口内。
+    inside: bool,
+    /// 当前按下的键（None = 没拖）。
+    button: Option<DragButton>,
+    /// 上一次光标位置。
+    last: (f64, f64),
+}
+
+/// 哪个键在拖。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DragButton {
+    /// 左键：旋转。
+    Orbit,
+    /// 右键或中键：平移。
+    Pan,
 }
 
 impl ApplicationHandler for App {
@@ -111,8 +151,8 @@ impl ApplicationHandler for App {
         );
 
         let size = window.inner_size();
-        let state =
-            pollster::block_on(State::new(window, (size.width, size.height))).expect("初始化 GPU");
+        let state = pollster::block_on(State::new(window, (size.width, size.height), self.no_msaa))
+            .expect("初始化 GPU");
         self.state = Some(state);
     }
 
@@ -128,6 +168,29 @@ impl ApplicationHandler for App {
                 {
                     event_loop.exit();
                 }
+                // 键盘：WASD / 方向键平移，Q/E 旋转，R 复位。
+                if event.state == ElementState::Pressed
+                    && let PhysicalKey::Code(code) = event.physical_key
+                {
+                    state.on_key(code);
+                }
+            }
+            // 鼠标拖拽 / 滚轮 / 触摸。
+            WindowEvent::MouseInput {
+                state: btn_state,
+                button,
+                ..
+            } => {
+                state.on_mouse_button_kind(button, btn_state);
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                state.on_cursor_moved(position.x, position.y);
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                state.on_wheel(delta);
+            }
+            WindowEvent::CursorLeft { .. } => {
+                state.on_cursor_left();
             }
             WindowEvent::Resized(new_size) => {
                 state.resize((new_size.width, new_size.height));
@@ -152,7 +215,7 @@ impl ApplicationHandler for App {
 }
 
 impl State {
-    async fn new(window: Arc<Window>, size: (u32, u32)) -> Result<Self, String> {
+    async fn new(window: Arc<Window>, size: (u32, u32), no_msaa: bool) -> Result<Self, String> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::all(),
             flags: wgpu::InstanceFlags::default(),
@@ -186,11 +249,17 @@ impl State {
 
         // 用设备探测到的最高 MSAA（不是写死 4）。
         let info = gpu.adapter_info();
-        let renderer = SceneRenderer::new(&device, config.format, size, info.max_sample_count);
+        let want_samples = if no_msaa { 1 } else { info.max_sample_count };
+        let renderer = SceneRenderer::new(&device, config.format, size, want_samples);
         log::info!(
-            "抗锯齿：{}x MSAA（设备最高支持 {}x）",
+            "抗锯齿：{}x MSAA（设备最高支持 {}x{}）",
             renderer.sample_count(),
-            info.max_sample_count
+            info.max_sample_count,
+            if no_msaa {
+                "，本帧被 --no-msaa 关闭"
+            } else {
+                ""
+            }
         );
 
         // 搭场景：一个立方体 + 一盏太阳光。
@@ -235,7 +304,106 @@ impl State {
             fps_frames: 0,
             fps_timer: std::time::Instant::now(),
             pending_reconfigure: false,
+            // 初始机位与原来的固定相机一致，便于对比。
+            controller: render_core::CameraController::new(HOME_EYE, DVec3::ZERO, DVec3::Y),
+            drag: DragState::default(),
+            interacting: false,
         })
+    }
+
+    /// 像素位移 → 归一化增量。
+    ///
+    /// # 为什么除以视口高度而不是宽度
+    ///
+    /// 旋转/平移的手感应该是「拖过整个高度 = 转半圈」。用高度做基准，
+    /// 宽屏上水平拖同样的比例也能对应同样的角度——用宽度会让宽屏的
+    /// 水平转动变得过于灵敏。
+    fn normalize_delta(&self, dx: f64, dy: f64) -> (f64, f64) {
+        let h = self.config.height.max(1) as f64;
+        (dx / h, dy / h)
+    }
+
+    /// 按下了具体哪个鼠标键。
+    fn on_mouse_button_kind(&mut self, button: winit::event::MouseButton, state: ElementState) {
+        if state == ElementState::Released {
+            self.drag.button = None;
+            self.interacting = false;
+            return;
+        }
+        self.drag.button = Some(match button {
+            winit::event::MouseButton::Left => DragButton::Orbit,
+            winit::event::MouseButton::Right | winit::event::MouseButton::Middle => DragButton::Pan,
+            _ => return,
+        });
+        self.interacting = true;
+    }
+
+    /// 光标移动。
+    fn on_cursor_moved(&mut self, x: f64, y: f64) {
+        // 第一次进入窗口时只记录位置，不算增量——
+        // 否则从窗口外移进来会触发一次巨大的跳动。
+        if !self.drag.inside {
+            self.drag.inside = true;
+            self.drag.last = (x, y);
+            return;
+        }
+        let (lx, ly) = self.drag.last;
+        let (dx, dy) = (x - lx, y - ly);
+        self.drag.last = (x, y);
+
+        let Some(kind) = self.drag.button else {
+            return;
+        };
+        let (nx, ny) = self.normalize_delta(dx, dy);
+        match kind {
+            DragButton::Orbit => self.controller.rotate(nx, ny),
+            DragButton::Pan => self.controller.pan(nx, ny),
+        }
+    }
+
+    /// 光标离开窗口：重置「刚进入」标记。
+    fn on_cursor_left(&mut self) {
+        self.drag.inside = false;
+    }
+
+    /// 滚轮。
+    ///
+    /// `LineDelta` 的一格约等于 1 行；归一化成「格数 × 0.1」，
+    /// 这样滚一格 ≈ 缩放 1.35 倍（手感接近 Cesium/Google Earth）。
+    fn on_wheel(&mut self, delta: winit::event::MouseScrollDelta) {
+        use winit::event::MouseScrollDelta;
+        let lines = match delta {
+            MouseScrollDelta::LineDelta(_, y) => y as f64,
+            // 像素级滚动（触控板）：120 像素 ≈ 1 格。
+            MouseScrollDelta::PixelDelta(p) => p.y / 120.0,
+        };
+        // 注意 clamp：触控板的惯性滚动可能一次给出很大的值，
+        // 不限制会让画面瞬间穿模。
+        let d = (lines * 0.1).clamp(-1.0, 1.0);
+        self.controller.zoom(d);
+        self.interacting = true;
+    }
+
+    /// 键盘。
+    fn on_key(&mut self, code: KeyCode) {
+        // 键盘平移步长：视距的 5%（与鼠标拖动同量级）。
+        let step = 0.05;
+        match code {
+            KeyCode::KeyW | KeyCode::ArrowUp => self.controller.pan(0.0, -step),
+            KeyCode::KeyS | KeyCode::ArrowDown => self.controller.pan(0.0, step),
+            KeyCode::KeyA | KeyCode::ArrowLeft => self.controller.pan(-step, 0.0),
+            KeyCode::KeyD | KeyCode::ArrowRight => self.controller.pan(step, 0.0),
+            KeyCode::KeyQ => self.controller.rotate(-step, 0.0),
+            KeyCode::KeyE => self.controller.rotate(step, 0.0),
+            KeyCode::KeyZ => self.controller.zoom(0.2),
+            KeyCode::KeyX => self.controller.zoom(-0.2),
+            KeyCode::KeyR => {
+                // 复位到初始视角。
+                self.controller =
+                    render_core::CameraController::new(HOME_EYE, DVec3::ZERO, DVec3::Y);
+            }
+            _ => {}
+        }
     }
 
     fn resize(&mut self, size: (u32, u32)) {
@@ -396,8 +564,13 @@ impl State {
         let dt = (now - self.last_frame).as_secs_f64().min(0.1);
         self.last_frame = now;
 
-        // 转起来。
-        self.spin += dt * SPIN_SPEED;
+        // 自动旋转：**只在没有交互时**进行。
+        //
+        // 交互时物体还在转会很难观察——用户拖动相机是为了看清某个面，
+        // 结果物体自己转走了。停下自动旋转，松手后继续。
+        if !self.interacting {
+            self.spin += dt * SPIN_SPEED;
+        }
         if let Some(node) = self.scene.get_mut(self.cube) {
             node.local_transform =
                 DMat4::from_rotation_y(self.spin) * DMat4::from_rotation_x(self.spin * 0.6);
@@ -446,12 +619,9 @@ impl State {
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
 
-        // 相机：站在斜上方看原点。
+        // 相机由操控器生成（可被鼠标/键盘改变）。
         let viewport = (self.config.width.max(1), self.config.height.max(1));
-        let camera = Camera::new(
-            DVec3::new(2.2, 1.6, 3.0),
-            DVec3::ZERO,
-            DVec3::Y,
+        let camera = self.controller.camera(
             // 用垂直 fov；按宽高比把「90° 水平 fov」换算过来。
             // 直接写 90° 会因为 fov 定义在宽侧而让画面畸变（v1 踩过）。
             Camera::fov_y_from_horizontal(90f64.to_radians(), viewport),
@@ -485,7 +655,7 @@ impl State {
             self.fps_frames = 0;
             self.fps_timer = now;
             self.window.set_title(&format!(
-                "earth_rs — 立方体 | {:.0} fps | {} draw / {} tri",
+                "earth_rs | {:.0} fps | {} draw / {} tri | 左键拖=旋转 右键/中键=平移 滚轮=缩放 WASD/方向键=平移 QE=旋转 ZX=缩放 R=复位",
                 self.fps, self.renderer.draw_calls, self.renderer.triangles
             ));
         }

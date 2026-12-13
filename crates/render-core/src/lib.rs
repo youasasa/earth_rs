@@ -32,11 +32,13 @@
 
 pub mod arena;
 pub mod camera;
+pub mod controller;
 pub mod geometry;
 pub mod scene;
 
 pub use arena::{Arena, Handle};
 pub use camera::{Camera, CameraError};
+pub use controller::{CameraController, Viewpoint};
 pub use geometry::{Geometry, Light, Material, MeshError, Resources, TextureMeta, unit_cube};
 pub use scene::{Node, Payload, Scene};
 
