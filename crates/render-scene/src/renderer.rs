@@ -145,6 +145,15 @@ struct FrameUniform {
     sun_color: [f32; 4],
     /// rgb = 环境光颜色。
     ambient: [f32; 4],
+    /// 材质：ambient / diffuse / specular / emissive（各 16 字节）。
+    ///
+    /// 对应 VSG `vsg::PhongMaterial` 的四个 vec4，顺序一致。
+    mat_ambient: [f32; 4],
+    mat_diffuse: [f32; 4],
+    mat_specular: [f32; 4],
+    mat_emissive: [f32; 4],
+    /// x = shininess, y = alpha_mask, z = alpha_cutoff, w = 填充。
+    mat_params: [f32; 4],
 }
 
 const SCENE_WGSL: &str = r#"
@@ -155,6 +164,13 @@ struct Frame {
     sun_direction: vec4<f32>,
     sun_color: vec4<f32>,
     ambient: vec4<f32>,
+    // 材质（对应 vsg::PhongMaterial 的四个 vec4 + 参数）
+    mat_ambient: vec4<f32>,
+    mat_diffuse: vec4<f32>,
+    mat_specular: vec4<f32>,
+    mat_emissive: vec4<f32>,
+    // x=shininess, y=alpha_mask, z=alpha_cutoff
+    mat_params: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -206,7 +222,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let ground = vec3<f32>(0.06, 0.05, 0.04) * (1.0 - hemi_up);
     let ambient = sky + ground;
 
-    let base = vec3<f32>(0.85, 0.55, 0.28);
+    // **材质来自 uniform**，不再写死在着色器里。
+    //
+    // 对应 VSG 的 `materialValue`：材质是「状态」，由 StateGroup 挂在
+    // 场景图上，遍历时推进 uniform。
+    let base = frame.mat_diffuse.rgb;
+    let mat_ambient = frame.mat_ambient.rgb;
+    let mat_specular = frame.mat_specular.rgb;
+    let emissive = frame.mat_emissive.rgb;
+    let shininess = max(frame.mat_params.x, 1.0);
 
     // 直射光：颜色 × 强度 × 法线夹角。
     let direct = frame.sun_color.rgb * frame.sun_color.a * ndotl;
@@ -222,7 +246,16 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let fresnel = pow(1.0 - max(dot(n, view_dir), 0.0), 3.0);
     let rim = base * fresnel * ndotl * 0.35;
 
-    let color = base * (ambient + direct) + rim;
+    // **Blinn-Phong 高光**：半角向量与法线的夹角。
+    //
+    // 用 Blinn-Phong（half vector）而不是原始 Phong（反射向量）：
+    // 前者在高光边缘更平滑，且少一次 reflect 计算。
+    let half_vec = normalize(to_light + view_dir);
+    let spec_amount = pow(max(dot(n, half_vec), 0.0), shininess) * ndotl;
+    let specular = mat_specular * spec_amount;
+
+    // 环境光乘材质的 ambient 反射色（不同材质对环境光的响应不同）。
+    let color = base * (ambient * mat_ambient + direct) + specular + rim + emissive;
     return vec4<f32>(color, 1.0);
 }
 "#;
@@ -491,12 +524,19 @@ impl SceneRenderer {
         // 先把所有可见几何上传（借用问题：先收集句柄列表）。
         // 注意带着 `world` 矩阵——每个物体的 model 不同。
         let visible = scene.visible_geometries();
-        let mut draw_list: Vec<(Handle, [[f32; 4]; 4])> = Vec::with_capacity(visible.len());
+        // draw 项：(网格句柄, model 矩阵, 材质)
+        let mut draw_list: Vec<(Handle, [[f32; 4]; 4], render_core::PhongMaterial)> =
+            Vec::with_capacity(visible.len());
         for (_, geo_handle, world) in &visible {
             if let Some(geo) = resources.geometry(*geo_handle)
                 && self.ensure_uploaded(device, *geo_handle, geo).is_some()
             {
-                draw_list.push((*geo_handle, world.as_mat4().to_cols_array_2d()));
+                // 取几何的材质；缺失时用 VSG 默认值（diffuse 是 0.9）。
+                let mat = resources
+                    .material(geo.material)
+                    .and_then(|m| m.as_phong().copied())
+                    .unwrap_or_default();
+                draw_list.push((*geo_handle, world.as_mat4().to_cols_array_2d(), mat));
             }
         }
 
@@ -526,7 +566,7 @@ impl SceneRenderer {
         //
         // 在 pass 记录期间调 `queue.write_buffer` 是不行的：写入会被推迟
         // 到 submit 之前，所有 draw 都读到最后一次写入的值。
-        for (handle, model) in &draw_list {
+        for (handle, model, mat) in &draw_list {
             if let Some(mesh) = self.uploaded.get(handle) {
                 let uniform = FrameUniform {
                     mvp: (vp * glam::Mat4::from_cols_array_2d(model)).to_cols_array_2d(),
@@ -540,6 +580,11 @@ impl SceneRenderer {
                     sun_direction: [sun_dir[0], sun_dir[1], sun_dir[2], 0.0],
                     sun_color: [sun_color.x, sun_color.y, sun_color.z, sun_color.w],
                     ambient: [0.16, 0.18, 0.22, 1.0],
+                    mat_ambient: mat.ambient,
+                    mat_diffuse: mat.diffuse,
+                    mat_specular: mat.specular,
+                    mat_emissive: mat.emissive,
+                    mat_params: [mat.shininess, mat.alpha_mask, mat.alpha_mask_cutoff, 0.0],
                 };
                 queue.write_buffer(&mesh.frame_buffer, 0, bytemuck::bytes_of(&uniform));
             }
@@ -577,7 +622,7 @@ impl SceneRenderer {
         });
 
         pass.set_pipeline(&self.pipeline);
-        for (handle, _) in &draw_list {
+        for (handle, _, _) in &draw_list {
             if let Some(mesh) = self.uploaded.get(handle) {
                 pass.set_bind_group(0, &mesh.bind_group, &[]);
                 pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));

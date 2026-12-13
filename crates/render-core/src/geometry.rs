@@ -122,59 +122,9 @@ pub enum MeshError {
     },
 }
 
-/// 材质。
-///
-/// 对应 VSG `vsg::PhongMaterial` / `vsg::PbrMaterial`。先做最简的
-/// 「基色 + 可选纹理」，够地球和标注用。
-#[derive(Debug, Clone, PartialEq)]
-pub struct Material {
-    /// 基色（**线性空间**）。
-    ///
-    /// 不要填 sRGB 编码的值——着色器里直接当线性用。填错整体偏暗。
-    pub base_color: Vec4,
-    /// 是否启用纹理。
-    pub textured: bool,
-    /// 纹理句柄（`Handle::INVALID` 表示无）。
-    pub texture: Handle,
-    /// 是否受光照影响。
-    ///
-    /// 关掉时用纯 `base_color` 输出（标注、线条这类不需要光照的东西）。
-    pub lit: bool,
-    /// 调试名。
-    pub name: String,
-}
-
-impl Default for Material {
-    fn default() -> Self {
-        Self {
-            // 白色不改变本色（乘法着色下等于「不改变」）。
-            base_color: Vec4::ONE,
-            textured: false,
-            texture: Handle::INVALID,
-            lit: true,
-            name: String::new(),
-        }
-    }
-}
-
-impl Material {
-    /// 纯色材质。
-    pub fn solid(color: Vec4) -> Self {
-        Self {
-            base_color: color,
-            ..Default::default()
-        }
-    }
-
-    /// 无光照纯色（标注/线条用）。
-    pub fn unlit(color: Vec4) -> Self {
-        Self {
-            base_color: color,
-            lit: false,
-            ..Default::default()
-        }
-    }
-}
+// 材质已移到 `crate::material`（对齐 VSG `include/vsg/state/material.h`）。
+// 这里只 re-export，保持旧路径可用。
+pub use crate::material::Material;
 
 /// 光源。
 ///
@@ -520,14 +470,16 @@ mod tests {
         assert_eq!(r.geometry_count(), 0);
     }
 
-    /// 材质默认值：白色、不纹理、受光照。
+    /// 材质默认值对齐 VSG（diffuse 是 0.9 不是纯白）。
+    ///
+    /// 细节见 `crate::material` 的测试——这里只确认 `Resources` 拿到的
+    /// 默认材质是同一份。
     #[test]
     fn 材质默认值() {
         let m = Material::default();
-        assert_eq!(m.base_color, Vec4::ONE, "默认基色应为白");
-        assert!(!m.textured);
-        assert!(m.lit);
-        assert!(m.texture.is_invalid());
+        let p = m.as_phong().expect("默认应是 Phong");
+        assert_eq!(p.diffuse, [0.9, 0.9, 0.9, 1.0], "VSG 默认 diffuse 是 0.9");
+        assert_eq!(p.shininess, 100.0);
     }
 
     /// 默认太阳光方向朝下（否则物体背光全黑）。

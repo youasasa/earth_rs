@@ -651,3 +651,113 @@ fn 六面亮度有层次() {
     let distinct = sorted.windows(2).filter(|w| w[1] - w[0] > 8.0).count() + 1;
     assert!(distinct >= 3, "六面至少应有 3 个亮度档，实际 {distinct}");
 }
+
+/// **材质真的接进管线了：改材质颜色，画面颜色必须跟着变。**
+///
+/// # 为什么必须有这条
+///
+/// 阶段 C 之前，着色器里写死 `let base = vec3<f32>(0.85, 0.55, 0.28)`，
+/// `Material` 的三个字段完全没被读。**改材质不会改变画面**，而且
+/// 没有任何报错——典型的「数据是死数据」。
+///
+/// 判据：同一个几何配两种截然不同的材质（红 vs 蓝），顶点朝相机那个面
+/// 的像素必须**红蓝互换**。只断言「变了」不够——那可能是亮度抖动。
+#[test]
+fn 材质颜色真的生效() {
+    let Some((device, queue)) = try_device() else {
+        return;
+    };
+    let size = (128u32, 128u32);
+    // 相机正对 +Z 面。
+    let camera = Camera::new(
+        DVec3::new(0.0, 0.0, 3.0),
+        DVec3::ZERO,
+        DVec3::Y,
+        Camera::fov_y_from_horizontal(60f64.to_radians(), size),
+        size,
+    );
+
+    let render_with_color = |color: glam::Vec4| -> [u8; 3] {
+        let mut scene = Scene::new();
+        let mut res = Resources::new();
+        // 用 diffuse_only：关掉高光，避免高光让中心像素偏离基色。
+        let mat = res.add_material(Material::solid(color));
+        let geo = res
+            .add_geometry(Geometry {
+                material: mat,
+                ..render_core::unit_cube()
+            })
+            .expect("立方体合法");
+        scene.add(Node {
+            payload: Some(Payload::Geometry(geo)),
+            ..Default::default()
+        });
+        let px = render_to_buffer(&device, &queue, &scene, &res, &camera, size);
+        let i = ((size.1 / 2 * size.0 + size.0 / 2) * 4) as usize;
+        [px[i], px[i + 1], px[i + 2]]
+    };
+
+    let red = render_with_color(glam::Vec4::new(1.0, 0.05, 0.05, 1.0));
+    let blue = render_with_color(glam::Vec4::new(0.05, 0.05, 1.0, 1.0));
+    eprintln!("红材质像素 {red:?} | 蓝材质像素 {blue:?}");
+
+    assert!(
+        red[0] as i32 > red[2] as i32 + 40,
+        "红材质应 R 远大于 B，实际 {red:?}"
+    );
+    assert!(
+        blue[2] as i32 > blue[0] as i32 + 40,
+        "蓝材质应 B 远大于 R，实际 {blue:?}"
+    );
+}
+
+/// **无光照材质（emissive）不受光照影响。**
+///
+/// `PhongMaterial::unlit` 把 ambient/diffuse/specular 全归零、只留
+/// emissive。此时不论朝向如何，颜色都应该是那个固定值。
+#[test]
+fn 无光照材质不受光照影响() {
+    let Some((device, queue)) = try_device() else {
+        return;
+    };
+    let size = (96u32, 96u32);
+    let fov = Camera::fov_y_from_horizontal(60f64.to_radians(), size);
+
+    let render_face = |eye: DVec3, up: DVec3| -> [u8; 3] {
+        let mut scene = Scene::new();
+        let mut res = Resources::new();
+        let mat = res.add_material(Material::unlit(glam::Vec4::new(0.8, 0.2, 0.8, 1.0)));
+        let geo = res
+            .add_geometry(Geometry {
+                material: mat,
+                ..render_core::unit_cube()
+            })
+            .expect("立方体合法");
+        scene.add(Node {
+            payload: Some(Payload::Geometry(geo)),
+            ..Default::default()
+        });
+        let camera = Camera::new(eye, DVec3::ZERO, up, fov, size);
+        let px = render_to_buffer(&device, &queue, &scene, &res, &camera, size);
+        let i = ((size.1 / 2 * size.0 + size.0 / 2) * 4) as usize;
+        [px[i], px[i + 1], px[i + 2]]
+    };
+
+    // 顶面（受光）与底面（背光）应该得到**同样**的颜色。
+    let top = render_face(DVec3::new(0.0, 3.0, 0.0), DVec3::Z);
+    let bottom = render_face(DVec3::new(0.0, -3.0, 0.0), DVec3::Z);
+    eprintln!("无光照材质：顶 {top:?} 底 {bottom:?}");
+
+    let diff = (top[0] as i32 - bottom[0] as i32).abs()
+        + (top[1] as i32 - bottom[1] as i32).abs()
+        + (top[2] as i32 - bottom[2] as i32).abs();
+    assert!(
+        diff < 12,
+        "emissive 材质不该受光照影响，顶底差异 {diff}（顶 {top:?} 底 {bottom:?}）"
+    );
+    // 应该接近 (0.8, 0.2, 0.8) 的 sRGB 编码值：(232, 124, 232)。
+    assert!(
+        top[0] > 200 && top[1] < 160 && top[2] > 200,
+        "应接近紫红色 (232,124,232)，实际 {top:?}"
+    );
+}
