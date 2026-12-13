@@ -24,30 +24,57 @@ v1 的问题不是某个 bug，是**结构**：
 
 ## 分层（自下而上）
 
+**平台目标：Windows / macOS / Linux / Web / Android 同步跑通**，不是 Web 优先。
+
+这决定了核心库**必须完全平台无关**：
+- 不 import `winit`、不 import `web-sys`、不 import `wgpu`
+- 窗口事件 → 抽象为 `InputEvent` 枚举
+- GPU → 抽象为 `GpuBackend` trait（wgpu 是一个实现）
+- 网络 → 抽象为 `DataSource` trait（原生阻塞 / Web 异步 / 内存）
+
 ```
 earth-rs/
 ├── crates/
-│   ├── geo-core      纯计算：椭球、经纬度、TileKey、Profile、GeoExtent、RTC
-│   ├── geo-tiles     瓦片体系：LOD 遍历（Visitor）、可见集、Quadtree
+│   ├── geo-core      纯计算：椭球、TileKey、Profile、GeoExtent、RTC
+│   │                 依赖：glam only。**无 IO、无 GPU、无平台**
+│   ├── geo-tiles     瓦片体系：LOD 遍历、可见集、缓存状态机
+│   │                 依赖：geo-core。**仍无 IO/GPU**
 │   ├── geo-layer     数据模型：Map / Layer / ImageLayer / ElevationLayer
-│   ├── geo-source    数据源：TMS / 本地文件 / 内存，只在边界做坐标换算
-│   ├── geo-render    渲染：网格生成、材质、GPU 资源、管线
-│   └── geo-sdk       对外门面：Engine = Map + Camera + ECS 系统调度
+│   │                 依赖：geo-core, geo-tiles。**用 Request 描述意图，不自己发请求**
+│   ├── geo-source    数据源实现：TMS / 本地文件 / 内存
+│   │                 依赖：geo-layer。**平台差异集中在这一层**
+│   ├── geo-render    渲染：网格生成、材质、着色器、GPU 抽象
+│   │                 依赖：geo-core。**定义 trait，不绑定 wgpu**
+│   └── geo-sdk       门面：Engine = Map + Camera + 调度
+│                     依赖：上面全部。**唯一的整合点**
 ├── apps/
-│   ├── earth-desktop 原生窗口（winit）
-│   └── earth-web     wasm 绑定
+│   ├── earth-desktop 原生窗口（winit + wgpu 原生后端）
+│   ├── earth-web     wasm（web-sys + wgpu WebGPU 后端）
+│   └── earth-android NativeActivity + wgpu Vulkan 后端
 └── tools/            对比、回归、诊断脚本
 ```
 
 ### 依赖方向（严格单向，不许反向）
 
 ```
-geo-core  ←  geo-tiles  ←  geo-layer  ←  geo-sdk
-   ↑            ↑            ↑
-   └── geo-render ── geo-source ┘
+geo-core ← geo-tiles ← geo-layer ← geo-sdk
+   ↑           ↑           ↑
+   └── geo-render ─ geo-source ┘
 ```
 
 `geo-sdk` 是唯一把上面所有东西拼起来的 crate。**下层绝不 import 上层。**
+
+### 平台差异的收敛点（只有两处）
+
+| 差异 | 抽象 | 实现 |
+| --- | --- | --- |
+| 窗口与输入 | `InputEvent` 枚举（与平台无关） | 各 app 把 winit/web 事件翻译过来 |
+| 数据获取 | `DataSource` trait | 原生阻塞 / Web 异步投递 / 内存 |
+
+**除这两处外，所有逻辑（LOD、调度、材质、着色）必须三端共用同一份代码。**
+
+这条是硬约束：如果某段逻辑需要 `#[cfg(target_arch)]`，说明它放错了层。
+
 
 ---
 

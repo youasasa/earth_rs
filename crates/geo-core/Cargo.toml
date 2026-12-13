@@ -1,0 +1,19 @@
+[package]
+name = "geo-core"
+description = "纯计算：椭球、经纬度、TileKey、Profile、GeoExtent。不做 IO、不碰 GPU。"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+glam.workspace = true
+thiserror.workspace = true
+serde = { workspace = true, optional = true }
+
+[features]
+default = []
+serde = ["dep:serde"]
+
+[lints]
+workspace = true
