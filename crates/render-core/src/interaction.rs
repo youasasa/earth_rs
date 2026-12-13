@@ -77,6 +77,18 @@ impl InputState {
         self.drag.is_some() || self.pinch_last > 0.0
     }
 
+    /// 上一次记录的指针位置（像素）。
+    ///
+    /// # 为什么要暴露
+    ///
+    /// 平台层通常分两个事件：`MouseButton`（只有按键信息）和
+    /// `CursorMoved`（只有坐标）。按下那一刻拿不到坐标——必须用这里
+    /// 记的上一次位置，否则 `pointer_down` 会把起点记成 `(0,0)`，
+    /// 第一次拖拽直接跳一大截。
+    pub fn last_cursor(&self) -> (f64, f64) {
+        self.last
+    }
+
     /// 指针按下。
     pub fn pointer_down(&mut self, button: PointerButton, x: f64, y: f64) {
         self.inside = true;
@@ -194,7 +206,10 @@ mod tests {
         s.pointer_down(PointerButton::Primary, 100.0, 100.0);
         s.pointer_moved(&mut c, 200.0, 100.0);
         assert!((c.heading - h0).abs() > 1e-6, "水平拖动应改变 heading");
-        assert!((c.center - DVec3::ZERO).length() < 1e-12, "旋转不该移动中心");
+        assert!(
+            (c.center - DVec3::ZERO).length() < 1e-12,
+            "旋转不该移动中心"
+        );
     }
 
     /// 次键拖拽 = 平移。

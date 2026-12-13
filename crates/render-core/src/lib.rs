@@ -36,6 +36,7 @@ pub mod camera;
 pub mod command;
 pub mod controller;
 pub mod geometry;
+pub mod interaction;
 pub mod light;
 pub mod material;
 pub mod scene;

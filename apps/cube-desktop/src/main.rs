@@ -171,39 +171,28 @@ struct State {
     /// 相机操控器。
     controller: render_core::CameraController,
     /// 拖拽状态：上一次光标位置（物理像素）。
-    drag: DragState,
+    /// 拖拽/滚轮状态（三端共用 `render_core::interaction::InputState`）。
+    input: render_core::interaction::InputState,
     /// 相机是否在转（有交互时立方体不自动旋转，方便观察）。
     interacting: bool,
     /// `--window-check` 的读回目标（一次性，读完置 None）。
     window_check_path: Option<String>,
 }
 
-/// 拖拽状态机。
+/// 拖拽与滚轮的**统一实现**在 `render_core::interaction::InputState`。
 ///
-/// # 为什么要状态机而不是「按下就拖」
+/// # 早先这里有一份自己的 `DragState`
 ///
-/// 需要区分「左键拖 = 旋转」「右键/中键拖 = 平移」「没按 = 不动」。
-/// 而且光标位置要**记录上一次**算增量——用「当前位置 - 上一次位置」，
-/// 而不是「当前位置 - 按下位置」，后者会让相机瞬间跳到按下点算起的位置。
-#[derive(Default, Clone, Copy)]
-struct DragState {
-    /// 光标是否在窗口内。
-    inside: bool,
-    /// 当前按下的键（None = 没拖）。
-    button: Option<DragButton>,
-    /// 上一次光标位置。
-    last: (f64, f64),
-}
-
-/// 哪个键在拖。
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum DragButton {
-    /// 左键：旋转。
-    Orbit,
-    /// 右键或中键：平移。
-    Pan,
-}
-
+/// 逻辑和 `InputState` 几乎逐行相同（inside / button / last / normalize），
+/// 只有两处差异：
+///
+/// 1. 这里把中键也算作平移；`InputState` 只认 Primary/Secondary
+/// 2. 这里没有双指捏合（桌面用不上，但 Web 和 Android 需要）
+///
+/// 两份并存意味着**改手感要改两处，而 Web/Android 又会各自再写一份**。
+/// 这是 v1 的老路（`earth_platform` 抽了一层，结果平台分支反而进了
+/// 核心库）。所以直接把这一份删掉，三端共用 `InputState`。
+///
 impl ApplicationHandler for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.state.is_some() {
@@ -478,7 +467,7 @@ impl State {
             fps_timer: std::time::Instant::now(),
             pending_reconfigure: false,
             controller: render_core::CameraController::new(eye, target, DVec3::Y),
-            drag: DragState::default(),
+            input: render_core::interaction::InputState::new((size.0, size.1)),
             interacting: false,
             window_check_path: window_check,
         })
@@ -491,60 +480,44 @@ impl State {
     /// 旋转/平移的手感应该是「拖过整个高度 = 转半圈」。用高度做基准，
     /// 宽屏上水平拖同样的比例也能对应同样的角度——用宽度会让宽屏的
     /// 水平转动变得过于灵敏。
-    fn normalize_delta(&self, dx: f64, dy: f64) -> (f64, f64) {
-        let h = self.config.height.max(1) as f64;
-        (dx / h, dy / h)
-    }
-
     /// 按下了具体哪个鼠标键。
+    ///
+    /// 中间键按平移处理——与早先的实现一致（`InputState` 只认
+    /// Primary/Secondary，这里补一个映射）。
     fn on_mouse_button_kind(&mut self, button: winit::event::MouseButton, state: ElementState) {
+        use render_core::interaction::PointerButton;
         if state == ElementState::Released {
-            self.drag.button = None;
+            self.input.pointer_up();
             self.interacting = false;
             return;
         }
-        self.drag.button = Some(match button {
-            winit::event::MouseButton::Left => DragButton::Orbit,
-            winit::event::MouseButton::Right | winit::event::MouseButton::Middle => DragButton::Pan,
+        let p = match button {
+            winit::event::MouseButton::Left => PointerButton::Primary,
+            winit::event::MouseButton::Right | winit::event::MouseButton::Middle => {
+                PointerButton::Secondary
+            }
             _ => return,
-        });
+        };
+        // 用 `InputState` 记的上一次光标位置——按下事件本身不带坐标。
+        let (x, y) = self.input.last_cursor();
+        self.input.pointer_down(p, x, y);
         self.interacting = true;
     }
 
-    /// 光标移动。
+    /// 光标移动（拖拽换算在 `InputState` 里）。
     fn on_cursor_moved(&mut self, x: f64, y: f64) {
-        // 第一次进入窗口时只记录位置，不算增量——
-        // 否则从窗口外移进来会触发一次巨大的跳动。
-        if !self.drag.inside {
-            self.drag.inside = true;
-            self.drag.last = (x, y);
-            return;
-        }
-        let (lx, ly) = self.drag.last;
-        let (dx, dy) = (x - lx, y - ly);
-        self.drag.last = (x, y);
-
-        let Some(kind) = self.drag.button else {
-            return;
-        };
-        let (nx, ny) = self.normalize_delta(dx, dy);
-        match kind {
-            DragButton::Orbit => self.controller.rotate(nx, ny),
-            DragButton::Pan => self.controller.pan(nx, ny),
-        }
+        self.input.pointer_moved(&mut self.controller, x, y);
     }
 
-    /// 光标离开窗口：重置「刚进入」标记。
+    /// 光标离开窗口。
     fn on_cursor_left(&mut self) {
-        self.drag.inside = false;
+        self.input.pointer_left();
     }
 
     /// 滚轮。
     ///
-    /// `LineDelta` 的一格约等于 1 行；归一化成「格数 × 0.1」。
-    ///
-    /// 配合 `ZOOM_SPEED = 1.1`，滚一格 ≈ 1.11 倍、3 格 ≈ 1.36 倍。
-    /// 早先 `ZOOM_SPEED = 3.0` 时一格 1.35 倍，实测**过快**。
+    /// `LineDelta` 的一格约等于 1 行；像素级滚动按 120 px ≈ 1 格换算。
+    /// 系数与钳制都在 `InputState::wheel` 里（三端共用）。
     fn on_wheel(&mut self, delta: winit::event::MouseScrollDelta) {
         use winit::event::MouseScrollDelta;
         let lines = match delta {
@@ -552,14 +525,10 @@ impl State {
             // 像素级滚动（触控板）：120 像素 ≈ 1 格。
             MouseScrollDelta::PixelDelta(p) => p.y / 120.0,
         };
-        // 注意 clamp：触控板的惯性滚动可能一次给出很大的值，
-        // 不限制会让画面瞬间穿模。
-        let d = (lines * 0.1).clamp(-1.0, 1.0);
-        self.controller.zoom(d);
+        self.input.wheel(&mut self.controller, lines);
         self.interacting = true;
     }
 
-    /// 键盘。
     fn on_key(&mut self, code: KeyCode) {
         // 键盘平移步长：视距的 5%（与鼠标拖动同量级）。
         let step = 0.05;
@@ -649,7 +618,7 @@ impl State {
         );
 
         // **右键平移** 150 px（垂直）。
-        let (lx, ly) = self.drag.last;
+        let (lx, ly) = self.input.last_cursor();
         self.on_mouse_button_kind(
             winit::event::MouseButton::Right,
             winit::event::ElementState::Pressed,
@@ -679,7 +648,7 @@ impl State {
         step += 1;
 
         // **垂直拖到 pitch 钳制**：左键向下拖 800 px。
-        let (lx, ly) = self.drag.last;
+        let (lx, ly) = self.input.last_cursor();
         self.on_mouse_button_kind(
             winit::event::MouseButton::Left,
             winit::event::ElementState::Pressed,
