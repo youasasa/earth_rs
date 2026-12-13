@@ -549,3 +549,16 @@ mod tests {
         assert_eq!(r.lights().count(), 1);
     }
 }
+
+#[cfg(test)]
+mod probe {
+    #[test]
+    fn probe_cube() {
+        let g = super::unit_cube();
+        for (i, f) in g.indices.as_chunks::<3>().0.iter().enumerate() {
+            let n = g.vertices[f[0] as usize].normal;
+            let p0 = g.vertices[f[0] as usize].position;
+            eprintln!("tri {i}: normal={n:?} p0={p0:?}");
+        }
+    }
+}

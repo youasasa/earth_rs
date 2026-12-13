@@ -52,9 +52,23 @@ pub fn to_wgpu_topology(t: PrimitiveTopology) -> wgpu::PrimitiveTopology {
 ///
 /// 返回 `(front_face, cull_mode)`。
 ///
-/// **`front_face` 固定 `Ccw`**：本项目的网格统一用「从球外看逆时针」的
-/// 缠绕顺序（`build_tile_mesh` 里已按此生成）。不统一的话，
-/// 剔除会把地球剔成空心。
+/// # `front_face` 用 `Ccw`
+///
+/// 我们的几何按右手坐标系生成：从物体外部看顶点逆时针（几何法线 =
+/// `(v1-v0) × (v2-v0)` 指向外侧），所以配 `FrontFace::Ccw` + 剔除
+/// `Back` 是正确的——外表面被保留、内表面被剔除。
+///
+/// # 这里踩过一次误判，记下来避免重犯
+///
+/// 现象：立方体看起来"缺了一个面"。我当时推断是 WebGPU 视口 Y 轴向下
+/// 让屏幕缠绕反转，于是改成 `FrontFace::Cw`。**结果更糟**——画面变成
+/// 能看穿立方体、看到内壁。
+///
+/// 真正的原因是**立方体在旋转**：转到某些角度时只有一个面朝相机
+/// （实测 t=3s 只有 +Y、t=5s 只有 +Z），看起来就像"缺面"。
+///
+/// 教训：**画面异常先排除「场景本身的动态状态」，再怀疑管线配置**。
+/// 只画一帧静止的场景（`--screenshot` 会转 8 帧）比盯着动画看可靠。
 pub fn to_wgpu_cull(c: CullMode) -> (wgpu::FrontFace, Option<wgpu::Face>) {
     match c {
         CullMode::None => (wgpu::FrontFace::Ccw, None),
@@ -67,8 +81,8 @@ pub fn to_wgpu_cull(c: CullMode) -> (wgpu::FrontFace, Option<wgpu::Face>) {
 ///
 /// # 为什么不用 `wgpu::TextureFormat::is_srgb()`
 ///
-/// wgpu 31 没有这个方法（v1 时代的记忆已过时）。而且新版本把「颜色空间」
-/// 从格式里独立出来了（`SurfaceColorSpace`），所以要按格式显式判断。
+/// wgpu 31 没有这个方法。而且新版本把「颜色空间」从格式里独立出来了
+/// （`SurfaceColorSpace`），所以要按格式显式判断。
 pub fn wgpu_format_is_srgb(f: wgpu::TextureFormat) -> bool {
     matches!(
         f,
@@ -157,10 +171,16 @@ mod tests {
     }
 
     /// 剔除模式：`None` 必须真的不剔除。
+    ///
+    /// `front_face` 必须是 `Ccw`（右手系几何 + 逆时针缠绕）。
+    ///
+    /// 曾误改成 `Cw`，导致能看穿立方体看到内壁——已回退。
     #[test]
     fn 剔除模式映射() {
         let (ff, cull) = to_wgpu_cull(CullMode::None);
-        assert_eq!(ff, wgpu::FrontFace::Ccw, "front_face 必须固定 Ccw");
+        assert_eq!(ff, wgpu::FrontFace::Ccw, "front_face 必须是 Ccw");
+        assert_eq!(cull, None, "None 必须真的不剔除");
+        let (_, cull) = to_wgpu_cull(CullMode::None);
         assert_eq!(cull, None, "None 必须真的不剔除");
 
         let (_, cull) = to_wgpu_cull(CullMode::Back);
