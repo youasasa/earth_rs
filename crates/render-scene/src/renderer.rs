@@ -55,7 +55,20 @@ pub struct SceneRenderer {
     #[allow(dead_code)]
     color_format: TextureFormat,
     /// 深度纹理与视图（随尺寸重建）。
+    ///
+    /// 开了 MSAA 时这张深度纹理也是**多重采样**的——采样数必须与颜色
+    /// 附件一致，否则 render pass 校验失败。
     depth: Option<(wgpu::Texture, wgpu::TextureView)>,
+    /// **多重采样颜色附件**（仅 `sample_count > 1` 时存在）。
+    ///
+    /// 渲染先写到这里，再 `resolve` 到交换链纹理。`sample_count == 1`
+    /// 时直接画到交换链，没有这个中间纹理。
+    msaa_color: Option<(wgpu::Texture, wgpu::TextureView)>,
+    /// 实际使用的采样数。
+    ///
+    /// **不是配置值**，而是「设备支持的」与「想要的」取小——
+    /// 见 [`Self::pick_sample_count`]。
+    sample_count: u32,
     /// 当前尺寸。
     size: (u32, u32),
     /// 通用管线（带深度测试）。
@@ -158,8 +171,19 @@ impl SceneRenderer {
     /// 创建渲染器。
     ///
     /// `color_format` 必须与 surface 的格式一致（否则管线创建失败）。
-    pub fn new(device: &wgpu::Device, color_format: wgpu::TextureFormat, size: (u32, u32)) -> Self {
+    ///
+    /// `max_sample_count` 来自 `render_gpu::AdapterInfo::max_sample_count`
+    /// （设备实际支持的最高值）。**不要传 4 了事**：Web / 低端 Android
+    /// 上可能只有 1，写死会让纹理创建失败、整帧空白。
+    pub fn new(
+        device: &wgpu::Device,
+        color_format: wgpu::TextureFormat,
+        size: (u32, u32),
+        max_sample_count: u32,
+    ) -> Self {
         let our_format = render_wgpu::from_wgpu_format(color_format);
+        // 想要 4x，但取设备支持的。
+        let sample_count = Self::pick_sample_count(max_sample_count, 4);
 
         // 相机绑定组布局。
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -198,10 +222,13 @@ impl SceneRenderer {
             immediate_size: 0,
         });
 
+        // **管线的采样数必须与实际附件一致**。
+        // 不一致时 wgpu 报 `Sample count mismatch`，整帧画不出东西。
         let pipeline = create_scene_pipeline(
             device,
             &layout,
             color_format,
+            sample_count,
             RenderPipelineDesc {
                 label: "scene",
                 shader: SCENE_WGSL.to_string(),
@@ -218,6 +245,8 @@ impl SceneRenderer {
         let mut s = Self {
             color_format: our_format,
             depth: None,
+            msaa_color: None,
+            sample_count,
             size: (0, 0),
             pipeline,
             camera_buffer,
@@ -230,28 +259,56 @@ impl SceneRenderer {
         s
     }
 
-    /// 尺寸变化时重建深度纹理。
+    /// 选实际使用的采样数。
     ///
-    /// # 深度纹理必须与颜色目标同尺寸
+    /// # 只允许 1 或 4，不是「2 的幂都行」
     ///
-    /// 不一致时 wgpu 会报 `Attachment size mismatch`——但错误在
-    /// render pass 开始时才出现，且**这一帧什么都画不出来**。
+    /// WebGPU 规范只保证 `Depth32Float` 支持 **1 和 4** 采样（实测错误：
+    /// `Sample count 2 is not supported by format Depth32Float on this
+    /// device. The WebGPU spec guarantees [1, 4] samples are supported`）。
+    ///
+    /// 2 和 8 需要 `TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES` 之类的
+    /// 扩展能力。为了让三端行为一致，**统一只用 1 或 4**：
+    ///
+    /// - 设备支持 ≥ 4 → 4
+    /// - 否则 → 1（宁可不抗锯齿，也不要创建失败导致整帧空白）
+    pub fn pick_sample_count(supported: u32, want: u32) -> u32 {
+        if want >= 4 && supported >= 4 { 4 } else { 1 }
+    }
+
+    /// 实际使用的采样数（1 = 未开抗锯齿）。
+    pub fn sample_count(&self) -> u32 {
+        self.sample_count
+    }
+
+    /// 尺寸变化时重建深度纹理与多重采样目标。
+    ///
+    /// # 三个附件的尺寸与采样数必须全部一致
+    ///
+    /// - 颜色附件（交换链，采样数 1）
+    /// - **多重采样颜色纹理**（采样数 N）
+    /// - 深度纹理（**采样数 N**，不是 1）
+    ///
+    /// 深度纹理的采样数写成 1 会报 `Sample count mismatch`——这个错误
+    /// 在 render pass 开始时才出现，且**这一帧什么都画不出来**。
     pub fn resize(&mut self, device: &wgpu::Device, size: (u32, u32)) {
         let size = (size.0.max(1), size.1.max(1));
         if self.size == size && self.depth.is_some() {
             return;
         }
         self.size = size;
+        let extent = wgpu::Extent3d {
+            width: size.0,
+            height: size.1,
+            depth_or_array_layers: 1,
+        };
 
+        // 深度：采样数跟随颜色附件。
         let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("depth"),
-            size: wgpu::Extent3d {
-                width: size.0,
-                height: size.1,
-                depth_or_array_layers: 1,
-            },
+            size: extent,
             mip_level_count: 1,
-            sample_count: 1,
+            sample_count: self.sample_count,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Depth32Float,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -260,6 +317,26 @@ impl SceneRenderer {
         });
         let view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
         self.depth = Some((depth_tex, view));
+
+        // 多重采样颜色目标：只在 sample_count > 1 时需要。
+        self.msaa_color = if self.sample_count > 1 {
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("msaa color"),
+                size: extent,
+                mip_level_count: 1,
+                sample_count: self.sample_count,
+                dimension: wgpu::TextureDimension::D2,
+                // 与交换链同格式：resolve 要求源与目标是同格式。
+                format: render_wgpu::to_wgpu_format(self.color_format),
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            let v = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            Some((tex, v))
+        } else {
+            None
+        };
     }
 
     /// 上传（或复用）一个几何。
@@ -355,11 +432,28 @@ impl SceneRenderer {
             return;
         };
 
+        // # MSAA 的附件关系
+        //
+        // ```text
+        // 无 MSAA：  view ────────────────────────→ 交换链
+        // 有 MSAA：  msaa_view ──resolve──→ view ──→ 交换链
+        // ```
+        //
+        // 有 MSAA 时 `view` 变成 **resolve 目标**，不再是绘制目标。
+        // 两处细节：
+        //
+        // 1. `resolve_target` 写了就**一定会被写**，与 `ops` 无关
+        // 2. MSAA 纹理是临时的，`store: Discard` 省带宽（内容已被 resolve 掉）
+        let (color_view, resolve_view, store) = match &self.msaa_color {
+            Some((_, msaa_view)) => (msaa_view, Some(target), wgpu::StoreOp::Discard),
+            None => (target, None, wgpu::StoreOp::Store),
+        };
+
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("scene pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: target,
-                resolve_target: None,
+                view: color_view,
+                resolve_target: resolve_view,
                 depth_slice: None,
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Clear(wgpu::Color {
@@ -368,7 +462,7 @@ impl SceneRenderer {
                         b: 0.05,
                         a: 1.0,
                     }),
-                    store: wgpu::StoreOp::Store,
+                    store,
                 },
             })],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
@@ -409,6 +503,7 @@ fn create_scene_pipeline(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
     color_format: wgpu::TextureFormat,
+    sample_count: u32,
     desc: RenderPipelineDesc,
 ) -> wgpu::RenderPipeline {
     // **必须包 error scope**。管线创建失败时错误只走 error scope，
@@ -475,7 +570,13 @@ fn create_scene_pipeline(
             ..Default::default()
         },
         depth_stencil: depth,
-        multisample: wgpu::MultisampleState::default(),
+        // **采样数必须与颜色/深度附件的采样数一致**。
+        // 不一致时报 `Sample count mismatch`，整帧画不出东西。
+        multisample: wgpu::MultisampleState {
+            count: sample_count,
+            mask: !0,
+            alpha_to_coverage_enabled: false,
+        },
         multiview_mask: None,
         cache: None,
     });

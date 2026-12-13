@@ -81,6 +81,14 @@ impl WgpuGpu {
             device: adapter_info.name,
             max_texture_size: limits.max_texture_dimension_2d,
             max_uniform_buffer_size: limits.max_uniform_buffer_binding_size as u64,
+            // **探测 MSAA 支持**，不能假设 4x 一定可用。
+            //
+            // 依据：对该格式查 `TextureFormatFeatureFlags` 里的
+            // `MULTISAMPLE_X*` 标志（wgpu-types-31 `texture/format.rs`
+            // 1959-1967 行）。注意「纹理能多重采样」和「能 resolve」是
+            // 两个不同的标志——只用 MULTISAMPLE_X4 而缺 MULTISAMPLE_RESOLVE
+            // 时，`resolve_target` 会失败。
+            max_sample_count: probe_max_samples(&adapter),
         };
         log::info!(
             "GPU 后端 {} / {} | 纹理上限 {} px | uniform 上限 {} B",
@@ -210,6 +218,37 @@ impl WgpuGpu {
             color_space: wgpu::SurfaceColorSpace::Auto,
         }
     }
+}
+
+/// 探测设备对某个颜色格式支持的最高 MSAA 采样数。
+///
+/// # 必须同时检查「能多重采样」和「能 resolve」
+///
+/// `MULTISAMPLE_X4` 只说明纹理可以用 4 采样。要让 `resolve_target` 生效
+/// （多重采样纹理 → 普通纹理），还需要 `MULTISAMPLE_RESOLVE`。
+/// 少了后者的设备上，配了 4x MSAA 会**整帧空白**。
+fn probe_max_samples(adapter: &wgpu::Adapter) -> u32 {
+    // 用 surface 最可能采用的格式来探测；不确定时用 RGBA8。
+    let format = wgpu::TextureFormat::Bgra8UnormSrgb;
+    let features = adapter.get_texture_format_features(format);
+    let flags = features.flags;
+    let resolve_ok = flags.contains(wgpu::TextureFormatFeatureFlags::MULTISAMPLE_RESOLVE);
+    if !resolve_ok {
+        return 1;
+    }
+    // 从高到低找第一个支持的。
+    let candidates = [
+        (16u32, wgpu::TextureFormatFeatureFlags::MULTISAMPLE_X16),
+        (8, wgpu::TextureFormatFeatureFlags::MULTISAMPLE_X8),
+        (4, wgpu::TextureFormatFeatureFlags::MULTISAMPLE_X4),
+        (2, wgpu::TextureFormatFeatureFlags::MULTISAMPLE_X2),
+    ];
+    for (count, flag) in candidates {
+        if flags.contains(flag) {
+            return count;
+        }
+    }
+    1
 }
 
 /// 把我们的用途组合转成 wgpu 的 `TextureUsages` 位标志。

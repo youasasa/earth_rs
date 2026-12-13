@@ -20,6 +20,8 @@
 
 use glam::{DMat4, DVec3, Vec4};
 use render_core::{Camera, Geometry, Handle, Material, Node, Payload, Resources, Scene};
+// `adapter_info` / `raw_*` 是 `Gpu` trait 的方法，必须导入 trait。
+use render_gpu::Gpu;
 use render_scene::SceneRenderer;
 use std::sync::Arc;
 use winit::application::ApplicationHandler;
@@ -182,7 +184,14 @@ impl State {
             render_wgpu::format::wgpu_format_is_srgb(config.format)
         );
 
-        let renderer = SceneRenderer::new(&device, config.format, size);
+        // 用设备探测到的最高 MSAA（不是写死 4）。
+        let info = gpu.adapter_info();
+        let renderer = SceneRenderer::new(&device, config.format, size, info.max_sample_count);
+        log::info!(
+            "抗锯齿：{}x MSAA（设备最高支持 {}x）",
+            renderer.sample_count(),
+            info.max_sample_count
+        );
 
         // 搭场景：一个立方体 + 一盏太阳光。
         let mut scene = Scene::new();

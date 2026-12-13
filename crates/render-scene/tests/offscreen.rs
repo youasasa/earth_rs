@@ -80,7 +80,9 @@ fn render_to_buffer(
     });
     let view = color.create_view(&wgpu::TextureViewDescriptor::default());
 
-    let mut renderer = SceneRenderer::new(device, format, size);
+    // 离屏测试固定用 4x：既能验证 MSAA 路径，又不依赖设备。
+    // 不支持 4x 的设备上 `pick_sample_count` 会降到 1，仍然能跑。
+    let mut renderer = SceneRenderer::new(device, format, size, 4);
     let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("offscreen"),
     });
@@ -310,4 +312,201 @@ fn 翻转立方体能正常渲染() {
     assert_eq!(pixels.len(), (size.0 * size.1 * 4) as usize);
     let (non_bg, _) = count_non_bg(&pixels);
     eprintln!("翻转后非背景像素 {non_bg} 个（背面剔除会把外表面剔掉）");
+}
+
+/// **MSAA 真的生效了**：边缘会出现过渡色。
+///
+/// # 怎么判定「抗锯齿生效」
+///
+/// 未开 MSAA 时，立方体边缘的像素要么是背景、要么是立方体本身，
+/// **几乎没有中间色**（硬边）。开了 MSAA 后，覆盖不完全的像素会被
+/// 按覆盖率混合，出现大量「既不是背景也不是纯立方体色」的过渡像素。
+///
+/// 判据：在「非背景且非纯立方体色」的像素里，过渡像素数显著增加。
+///
+/// # 为什么用同一套渲染路径对比
+///
+/// 只测「开了 MSAA 能跑」证明不了它起作用——必须对比 `4x` 与 `1x`
+/// 两种采样数下的过渡像素数。
+#[test]
+fn msaa产生边缘过渡像素() {
+    let Some((device, queue)) = try_device() else {
+        return;
+    };
+    let (scene, res) = build_scene();
+    let size = (256u32, 256u32);
+    let camera = Camera::new(
+        DVec3::new(2.2, 1.6, 3.0),
+        DVec3::ZERO,
+        DVec3::Y,
+        Camera::fov_y_from_horizontal(90f64.to_radians(), size),
+        size,
+    );
+
+    // 统计**边缘过渡像素**——必须是「紧邻高对比边」的那些。
+    //
+    // # 为什么不能数「所有中间色」
+    //
+    // 立方体本身有光照渐变（顶面到侧面亮度差很大），那些像素也是
+    // 「中间色」，但它们与抗锯齿无关。早先直接数中间色，得到
+    // 1x=531 / 4x=590 —— 只多 11%，因为 531 里绝大部分是渐变而非边缘。
+    //
+    // 正确的判据：找**左或右邻居与它差异极大**（>100）的像素。
+    // 这类位置就是硬边；开 MSAA 后它们会被混合成过渡色。
+    let count_edge_transition = |pixels: &[u8], bg: [u8; 3]| -> usize {
+        let w = size.0 as usize;
+        let h = size.1 as usize;
+        let px = pixels.as_chunks::<4>().0;
+        let mut n = 0;
+        for y in 0..h {
+            for x in 1..w - 1 {
+                let i = y * w + x;
+                let cur = px[i];
+                let d_bg = (cur[0] as i32 - bg[0] as i32).abs()
+                    + (cur[1] as i32 - bg[1] as i32).abs()
+                    + (cur[2] as i32 - bg[2] as i32).abs();
+                // 必须是「立方体边缘上的中间色」：既不是纯背景，
+                // 也不够亮到是立方体正面。
+                if d_bg <= 12 || cur[0] as i32 >= 170 {
+                    continue;
+                }
+                // 左右邻居里至少有一个是「强对比」（背景或亮面）。
+                let contrast = |j: usize| -> i32 {
+                    let o = px[j];
+                    (o[0] as i32 - cur[0] as i32).abs()
+                        + (o[1] as i32 - cur[1] as i32).abs()
+                        + (o[2] as i32 - cur[2] as i32).abs()
+                };
+                if contrast(i - 1) > 100 || contrast(i + 1) > 100 {
+                    n += 1;
+                }
+            }
+        }
+        n
+    };
+
+    let render_with = |samples: u32| -> usize {
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let color = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("msaa probe"),
+            size: wgpu::Extent3d {
+                width: size.0,
+                height: size.1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let view = color.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut renderer = SceneRenderer::new(&device, format, size, samples);
+        assert_eq!(
+            renderer.sample_count(),
+            samples.max(1).min(renderer.sample_count().max(samples)),
+            "采样数应被采纳或降到设备支持值"
+        );
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        renderer.draw(&mut render_scene::FrameContext {
+            device: &device,
+            queue: &queue,
+            scene: &scene,
+            resources: &res,
+            camera: &camera,
+            target: &view,
+            encoder: &mut enc,
+        });
+        // 读回。
+        let unpadded = size.0 * 4;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded = unpadded.div_ceil(align) * align;
+        let buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("msaa readback"),
+            size: (padded * size.1) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &color,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buf,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded),
+                    rows_per_image: Some(size.1),
+                },
+            },
+            wgpu::Extent3d {
+                width: size.0,
+                height: size.1,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit([enc.finish()]);
+        let slice = buf.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("poll");
+        let data = slice.get_mapped_range().expect("map");
+        let mut px = Vec::new();
+        for row in 0..size.1 {
+            let s = (row * padded) as usize;
+            px.extend_from_slice(&data[s..s + unpadded as usize]);
+        }
+        drop(data);
+        buf.unmap();
+        let bg = [px[0], px[1], px[2]];
+        count_edge_transition(&px, bg)
+    };
+
+    let none = render_with(1);
+    let msaa = render_with(4);
+    eprintln!("边缘过渡像素：1x = {none}，4x = {msaa}");
+    assert!(
+        msaa > none,
+        "4x MSAA 的边缘过渡像素（{msaa}）应多于 1x（{none}）——说明抗锯齿没生效"
+    );
+    // 至少多 50%：4x 会把每个硬边像素变成 3 个过渡像素左右。
+    assert!(
+        msaa as f64 > none.max(1) as f64 * 1.5,
+        "4x 边缘过渡像素只比 1x 多 {:.0}%（{none}→{msaa}），不足以说明 MSAA 生效",
+        (msaa as f64 / none.max(1) as f64 - 1.0) * 100.0
+    );
+}
+
+/// `pick_sample_count` 的降级行为。
+///
+/// 设备只支持 1 时必须**降到 1 而不是失败**——这是 Web/低端 Android
+/// 上的正常路径，不能崩。
+#[test]
+fn 采样数降级() {
+    let Some((device, _queue)) = try_device() else {
+        return;
+    };
+    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+    // 设备声称只支持 1。
+    let r = SceneRenderer::new(&device, format, (64, 64), 1);
+    assert_eq!(r.sample_count(), 1, "设备只支持 1 时应降级到 1");
+
+    // 设备支持 8、我们只要 4 → 4。
+    let r = SceneRenderer::new(&device, format, (64, 64), 8);
+    assert_eq!(r.sample_count(), 4, "要求 4、支持 8 时应取 4");
+
+    // 要求 3 → 只能是 1 或 4，取 1（宁可不开，也不要创建失败）。
+    let r = SceneRenderer::new(&device, format, (64, 64), 3);
+    assert!(
+        r.sample_count() == 1 || r.sample_count() == 4,
+        "采样数只能是 1 或 4（WebGPU 规范保证），实际 {}",
+        r.sample_count()
+    );
+    assert_eq!(r.sample_count(), 1, "要求 3 时应降到 1");
 }

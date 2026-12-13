@@ -35,6 +35,18 @@ pub struct AdapterInfo {
     pub max_texture_size: u32,
     /// uniform 缓冲最大字节数。
     pub max_uniform_buffer_size: u64,
+    /// **该设备支持的最高 MSAA 采样数**（1 = 不支持多重采样）。
+    ///
+    /// # 为什么必须运行时探测
+    ///
+    /// 4x MSAA 不是「有 GPU 就有」。实测环境差异：
+    ///
+    /// - 桌面独显（Vulkan/DX12）：通常 4 甚至 8
+    /// - 浏览器 WebGPU：多数实现只到 4，部分移动端只到 **1**
+    /// - 低端 Android / 软件渲染（SwiftShader）：**1**
+    ///
+    /// 写死 4 会在这些设备上创建纹理失败，症状是**整帧空白**。
+    pub max_sample_count: u32,
 }
 
 /// GPU 设备。
