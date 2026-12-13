@@ -223,8 +223,21 @@ pub const ROTATE_SPEED: f64 = std::f64::consts::PI;
 
 /// 缩放速度：`distance *= exp(-delta * ZOOM_SPEED)`。
 ///
-/// 「滚一格」（`delta = 0.1`）约缩放 1.35 倍。
-pub const ZOOM_SPEED: f64 = 3.0;
+/// 「滚一格」（`delta = 0.1`）缩放 [`PER_NOTCH`] 倍。
+///
+/// # 为什么从 3.0 降到 1.1
+///
+/// 最初取 3.0，滚一格 = 1.35 倍。实测手感**明显过快**：3 格就放大 2.46 倍，
+/// 想微调一下经常一下子穿到物体里面。
+///
+/// 改成 1.1 后滚一格 ≈ 1.11 倍、3 格 ≈ 1.36 倍，接近 Google Earth /
+/// Cesium 的手感——「滚 5~6 格大致翻一倍」。
+pub const ZOOM_SPEED: f64 = 1.1;
+
+/// 滚一格（一行）对应的缩放倍率，用于文档与测试。
+///
+/// `exp(0.1 × ZOOM_SPEED)`。当前约 **1.116 倍**。
+pub const PER_NOTCH: f64 = 1.116_278_2;
 
 /// 最近距离（米）。再近就会穿到物体内部。
 pub const MIN_DISTANCE: f64 = 1.0;
@@ -385,6 +398,54 @@ mod tests {
         assert!(
             (r1 - r2).abs() < 1e-9,
             "应等比缩放：{r1} vs {r2}（等量缩放会让近处跳太远）"
+        );
+    }
+
+    /// **滚一格的手感要落在合理区间**（不要太灵敏也不要太迟钝）。
+    ///
+    /// # 判据的来历
+    ///
+    /// 用户实测反馈：`ZOOM_SPEED = 3.0`（一格 1.35 倍）**明显过快**，
+    /// 想微调时经常一下子穿进物体里。
+    ///
+    /// 参考手感：Google Earth / Cesium 大致「滚 5~6 格翻一倍」，
+    /// 即一格约 `2^(1/5.5) ≈ 1.13` 倍。
+    ///
+    /// 所以区间取 **[1.08, 1.18]**：
+    ///
+    /// - 下界 1.08：再小就「滚十格才动一点」，迟钝
+    /// - 上界 1.18：再大就回到「太灵敏」的老问题
+    #[test]
+    fn 滚一格手感合理() {
+        let mut c = CameraController::from_orbit(DVec3::ZERO, 0.0, 0.3, 1000.0);
+        let before = c.distance;
+        // 滚轮一格 = delta 0.1（见 app 里 `lines * 0.1`）。
+        c.zoom(0.1);
+        let ratio = before / c.distance;
+        assert!(
+            (1.08..=1.18).contains(&ratio),
+            "滚一格应缩放 {ratio:.4} 倍，超出合理区间 [1.08, 1.18]\
+             （ZOOM_SPEED={ZOOM_SPEED}；早先 3.0 是 1.35 倍，实测过快）"
+        );
+        // `PER_NOTCH` 与实际算出的值一致。
+        assert!(
+            (ratio - PER_NOTCH).abs() < 1e-4,
+            "PER_NOTCH={PER_NOTCH} 与实际 {ratio:.6} 不符，文档会误导"
+        );
+    }
+
+    /// 滚 5 格大致翻一倍（约 1.7~2.3 倍）。
+    #[test]
+    fn 滚五格约翻倍() {
+        let mut c = CameraController::from_orbit(DVec3::ZERO, 0.0, 0.3, 1000.0);
+        let before = c.distance;
+        for _ in 0..5 {
+            c.zoom(0.1);
+        }
+        let ratio = before / c.distance;
+        assert!(
+            (1.6..=2.4).contains(&ratio),
+            "滚 5 格应约放大 2 倍，实际 {ratio:.3}"
         );
     }
 

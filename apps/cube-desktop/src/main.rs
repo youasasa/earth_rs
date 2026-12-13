@@ -368,8 +368,10 @@ impl State {
 
     /// 滚轮。
     ///
-    /// `LineDelta` 的一格约等于 1 行；归一化成「格数 × 0.1」，
-    /// 这样滚一格 ≈ 缩放 1.35 倍（手感接近 Cesium/Google Earth）。
+    /// `LineDelta` 的一格约等于 1 行；归一化成「格数 × 0.1」。
+    ///
+    /// 配合 `ZOOM_SPEED = 1.1`，滚一格 ≈ 1.11 倍、3 格 ≈ 1.36 倍。
+    /// 早先 `ZOOM_SPEED = 3.0` 时一格 1.35 倍，实测**过快**。
     fn on_wheel(&mut self, delta: winit::event::MouseScrollDelta) {
         use winit::event::MouseScrollDelta;
         let lines = match delta {
@@ -395,8 +397,9 @@ impl State {
             KeyCode::KeyD | KeyCode::ArrowRight => self.controller.pan(step, 0.0),
             KeyCode::KeyQ => self.controller.rotate(-step, 0.0),
             KeyCode::KeyE => self.controller.rotate(step, 0.0),
-            KeyCode::KeyZ => self.controller.zoom(0.2),
-            KeyCode::KeyX => self.controller.zoom(-0.2),
+            // 键盘缩放：一次 0.08，约 1.09 倍（与滚轮一格 1.11 倍相近）。
+            KeyCode::KeyZ => self.controller.zoom(0.08),
+            KeyCode::KeyX => self.controller.zoom(-0.08),
             KeyCode::KeyR => {
                 // 复位到初始视角。
                 self.controller =
