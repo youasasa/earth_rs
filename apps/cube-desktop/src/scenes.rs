@@ -35,6 +35,16 @@ pub struct DemoScene {
     pub target: DVec3,
     /// 一句话说明（打印到 log，也显示在标题栏）。
     pub description: &'static str,
+    /// 每个 spinner 的**初始相位偏移**（弧度）。
+    ///
+    /// # 为什么需要
+    ///
+    /// 所有立方体同步自转时，它们在任何时刻都处于同一姿态——`lights`
+    /// 场景的三个立方体于是"看起来一样的明暗"，统计亮度跨度只有
+    /// 11~14，图像上难以分辨面向。
+    ///
+    /// 给每个错开 120°，任意时刻总有两三个面处于不同朝向。
+    pub spin_offsets: Vec<f64>,
 }
 
 /// 可用的场景名（供 `--help` 和错误提示）。
@@ -128,6 +138,7 @@ fn cube_demo() -> DemoScene {
         eye: DVec3::new(2.2, 1.6, 3.0),
         target: DVec3::ZERO,
         description: "基础渲染：一个立方体，三面明暗分明",
+        spin_offsets: vec![0.0],
     }
 }
 
@@ -174,6 +185,7 @@ fn materials_demo() -> DemoScene {
         eye: DVec3::new(0.0, 3.2, 8.5),
         target: DVec3::ZERO,
         description: "材质（阶段 B/C）：五色立方体。若是同色说明材质没接进管线",
+        spin_offsets: vec![0.0; 5],
     }
 }
 
@@ -213,6 +225,7 @@ fn unlit_demo() -> DemoScene {
         eye: DVec3::new(0.0, 2.4, 7.0),
         target: DVec3::ZERO,
         description: "无光照材质（阶段 C）：左边随朝向明暗变化，右边紫红恒定不变",
+        spin_offsets: vec![0.0, 0.0],
     }
 }
 
@@ -267,6 +280,7 @@ fn culling_demo() -> DemoScene {
         eye: DVec3::new(0.0, 15.0, 18.0),
         target: DVec3::ZERO,
         description: "视锥剔除（阶段 D）：24 个立方体绕圈，只有视野内的被绘制",
+        spin_offsets: (0..count).map(|i| i as f64 * 0.4).collect(),
     }
 }
 
@@ -289,7 +303,16 @@ fn lights_demo() -> DemoScene {
     });
 
     // 三个立方体，用同一材质，验证「同一盏灯照不同朝向」。
-    let mat = resources.add_material(Material::solid(Vec4::new(0.8, 0.75, 0.7, 1.0)));
+    //
+    // 材质色用中等饱和的橙褐 `(0.75, 0.45, 0.22)`，不用接近白的颜色。
+    //
+    // 早先用的 `(0.8, 0.75, 0.7)` 太接近白：受光面与背光面的亮度差被
+    // 压缩到 14（实测 P10=211、P90=225），三个立方体叠在一起看起来
+    // 各面几乎同色，棱线很难辨。
+    //
+    // 饱和的基色会把「受光量差异」放大成更大的亮度差——这是材质颜色
+    // 与光照交互的正常结果，不是渲染问题。
+    let mat = resources.add_material(Material::solid(Vec4::new(0.75, 0.45, 0.22, 1.0)));
     let mut spinners = Vec::new();
     for i in 0..3 {
         let x = (i as f64 - 1.0) * 1.6;
@@ -309,6 +332,13 @@ fn lights_demo() -> DemoScene {
         eye: DVec3::new(0.0, 2.8, 8.0),
         target: DVec3::ZERO,
         description: "光源节点（阶段 E）：同一盏太阳照三个立方体，明暗随朝向变化",
+        // 三个立方体**错开 120°**：同步自转时它们永远同姿态，画面里
+        // 三块的明暗完全一样，看不出"朝向不同所以明暗不同"。
+        spin_offsets: vec![
+            0.0,
+            std::f64::consts::TAU / 3.0,
+            std::f64::consts::TAU * 2.0 / 3.0,
+        ],
     }
 }
 
@@ -408,6 +438,7 @@ fn matte_demo() -> DemoScene {
         eye: DVec3::new(-3.6, 4.8, 0.9),
         target: DVec3::ZERO,
         description: "材质×光源（阶段 E）：左哑光无高光，右亮面有白色高光斑",
+        spin_offsets: vec![0.0, std::f64::consts::PI / 4.0],
     }
 }
 

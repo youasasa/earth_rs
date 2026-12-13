@@ -560,3 +560,38 @@ mod tests {
         assert!(c.distance >= MIN_DISTANCE);
     }
 }
+
+#[cfg(test)]
+mod probe_frames72 {
+    use super::*;
+    #[test]
+    fn probe_17_18() {
+        let eye = DVec3::new(2.2, 1.6, 3.0);
+        let cam = eye.normalize();
+        for i in [17usize, 18] {
+            let spin = i as f64 / 72.0 * std::f64::consts::TAU;
+            let m = DMat4::from_rotation_y(spin);
+            let mut vis = Vec::new();
+            for (nm, ax) in [
+                ("+X", DVec3::X),
+                ("-X", -DVec3::X),
+                ("+Y", DVec3::Y),
+                ("-Y", -DVec3::Y),
+                ("+Z", DVec3::Z),
+                ("-Z", -DVec3::Z),
+            ] {
+                let n = m.transform_vector3(ax).normalize();
+                let d = n.dot(cam);
+                if d > 0.0 {
+                    vis.push(format!("{nm}:{d:.3}"));
+                }
+            }
+            eprintln!(
+                "#{i} spin={spin:.2}rad ({:.0}°) 可见 {} 个: {}",
+                spin.to_degrees(),
+                vis.len(),
+                vis.join("  ")
+            );
+        }
+    }
+}
