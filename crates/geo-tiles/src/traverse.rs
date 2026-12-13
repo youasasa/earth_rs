@@ -6,18 +6,24 @@
 //!
 //! # 算法（逐条对照 Cesium）
 //!
-//! 1. **可见性**：3×3 矩形采样求「是否任一采样点朝向相机」（地平线判据）+
-//!    包围球与视锥圆锥的相交测试。两者都偏保守（宁可多画，不可漏画）。
-//! 2. **是否细化**：`sse >= max_sse` 就细化（Cesium.js 210658 行
+//! 1. **地平线判据**（球冠，闭式）：相机正下方点到瓦片矩形的最小地心夹角
+//!    小于 `acos(R/|eye|)` 即可能可见；再与 3×3 采样法线判据取并集。
+//!    两者都**不用中心点**（粗瓦片跨赤道时中心在南半球却看得见，
+//!    v1 第五节第 2 条）。
+//! 2. **视锥剔除以圆周代矩形**：`CameraView` 不带 `heading`，所以用
+//!    「半张角 = 屏幕对角线」的圆锥 + 包围球，与朝向无关、偏保守。
+//! 3. **是否细化**：`sse >= max_sse` 就细化（Cesium.js 210658 行
 //!    `meetsSse = sse < maximumScreenSpaceError`）。SSE 为
 //!    `几何误差 · 视口高 / (近点距离 · 2tan(fov_y/2))`（Cesium.js 211012、
 //!    52826 行）。
-//! 3. **子瓦片没齐 → 回退画父瓦片**（Cesium.js 210747-210761：把已选中的
+//! 4. **子瓦片没齐 → 回退画父瓦片**（Cesium.js 210747-210761：把已选中的
 //!    后代从渲染列表里截断，改写父瓦片）。这是「可见集永远是**不重叠的
 //!    完整覆盖**」的唯一保证：部分细化会产生同区域的父子重叠或空洞。
-//! 4. **四个子瓦片按近→远访问**（Cesium.js 210797-210900 的
+//!    反过来，若四块子瓦片**全在屏幕外**，父瓦片也不画——它的包围球
+//!    只是"擦到"了视锥圆锥，没有像素落在屏幕里。
+//! 5. **四个子瓦片按近→远访问**（Cesium.js 210797-210900 的
 //!    `visitVisibleChildrenNearToFar`），预算耗尽时先保住近处的细节。
-//! 5. **`level < min_level` 的瓦片只做中间节点**：无条件向下走到
+//! 6. **`level < min_level` 的瓦片只做中间节点**：无条件向下走到
 //!    `min_level`，但绝不进 `visible`（v1 第五节第一条；它会让背面粗瓦片
 //!    吃光预算，近距时可见集归零）。
 //!
@@ -30,7 +36,7 @@
 
 use crate::camera::{CameraDerived, CameraView};
 use crate::config::{FramePlan, LodConfig, TileStatus};
-use crate::geometry::{TileGeometry, geometric_error, tile_geometry};
+use crate::geometry::{TileGeometry, screen_space_error, tile_geometry};
 use geo_core::TileKey;
 use glam::DVec3;
 
@@ -107,7 +113,7 @@ struct Traversal<'a, S: TileStatus> {
 impl<S: TileStatus> Traversal<'_, S> {
     /// 屏幕空间误差（像素）。公式与出处见 [`crate::lib`] 顶部与 [`crate::geometry`]。
     fn sse(&self, key: TileKey, g: &TileGeometry) -> f64 {
-        geometric_error(key) * self.frame.screen_height / (g.distance * self.frame.sse_denominator)
+        screen_space_error(key, g, &self.frame)
     }
 
     /// 包围球是否与视锥圆锥相交。

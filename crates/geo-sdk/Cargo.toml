@@ -1,0 +1,25 @@
+[package]
+name = "geo-sdk"
+description = "门面：把 core/tiles/layer/render 拼成一个可用的引擎。三端共用的唯一整合点。"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+geo-core.workspace = true
+geo-tiles.workspace = true
+# geo-layer 尚未接入（下一步：Engine 持有 Map）。
+# geo-layer.workspace = true
+glam.workspace = true
+thiserror.workspace = true
+# log 尚未使用（引擎还没有需要记日志的路径）。
+# log.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+# 集成测试要直接构造机位、比对网格顶点、生成网格。
+glam.workspace = true
+geo-render.workspace = true

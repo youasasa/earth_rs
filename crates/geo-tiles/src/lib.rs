@@ -61,7 +61,7 @@ pub use camera::{CameraDerived, CameraView};
 pub use config::{ConfigError, FramePlan, LodConfig, TileStatus};
 pub use geometry::{
     TERRAIN_QUALITY, TILE_SAMPLES_PER_AXIS, TileGeometry, geometric_error,
-    level_zero_geometric_error, tile_geometry,
+    level_zero_geometric_error, screen_space_error, tile_geometry,
 };
 pub use traverse::traverse;
 

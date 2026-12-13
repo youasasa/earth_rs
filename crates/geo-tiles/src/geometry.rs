@@ -14,6 +14,7 @@
 //!
 //! 三者数值接近但在贴地/斜视时差一个量级，必须各算各的。
 
+use crate::camera::CameraDerived;
 use geo_core::{Ellipsoid, Profile, TileKey};
 use glam::DVec3;
 
@@ -204,6 +205,27 @@ pub fn geometric_error(key: TileKey) -> f64 {
     level_zero_geometric_error(key.profile) * 0.5_f64.powi(key.level as i32)
 }
 
+/// 屏幕空间误差（像素）。
+///
+/// # 公式与出处
+///
+/// ```text
+/// sse = 几何误差(L) · 视口高 / (distance · sseDenominator)
+/// ```
+///
+/// - Cesium.js 211012 行 `error = maxGeometricError * height / (distance * sseDenominator)`
+/// - Cesium.js 52826 行 `sseDenominator = 2·tan(0.5·fovy)`
+/// - `distance` 用的是**到瓦片区域的最近距离**（Cesium.js 207594-207596 行
+///   `computeTileVisibility` 先算 `distance` 再交给 SSE），本 crate 对应
+///   [`TileGeometry::distance`]（9 个采样点的最近距离），**不是**
+///   [`TileGeometry::center_distance`]。
+///
+/// 用中心距离的后果：斜视时瓦片中心比它真正可见的边缘远 2~3 倍，SSE 偏小
+/// 同样的倍数，远处的瓦片会一直停在低清（不报错、只是糊）。
+pub fn screen_space_error(key: TileKey, geom: &TileGeometry, camera: &CameraDerived) -> f64 {
+    geometric_error(key) * camera.screen_height / (geom.distance * camera.sse_denominator)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -243,6 +265,50 @@ mod tests {
         assert!(
             (merc / geo - 2.0).abs() < 1e-12,
             "WebMercator 的 L0 误差必须是 Geographic 的 2 倍（根层列数 1 vs 2）"
+        );
+    }
+
+    /// **SSE 公式必须逐字对齐 Cesium，且分母是「近点距离」。**
+    ///
+    /// 数值口径（Cesium.js 211012 行 + 52826 行）：
+    /// `sse = ge(L) · 视口高 / (距离 · 2·tan(fov_y/2))`。
+    ///
+    /// 手搓一个「中心距离 = 3 倍近点距离」的 [`TileGeometry`]（字段全公开，
+    /// 不必造真实机位）：断言 SSE 用的是近点距离，而换成中心距离会偏小 3 倍。
+    /// 这不是可替换的选择——换掉就是 v1「远处一直停在低清」的那个 bug。
+    #[test]
+    fn sse公式用近点距离() {
+        use crate::camera::CameraView;
+        let view = CameraView::new(
+            DVec3::new(0.0, 0.0, Ellipsoid::WGS84.semi_major + 1_000_000.0),
+            DVec3::ZERO,
+            60.0_f64.to_radians(),
+            (1600, 900),
+        );
+        let cam = view.derived().expect("非退化");
+        // L10 + 1000 m 距离 + 视口高 900 + fov 60°：
+        //   ge(10) = 78271.516964 / 1024 = 76.4370 m
+        //   sse    = 76.4370 · 900 / (1000 · 1.1547005) = 59.5768 px
+        let k = key_at(10, BEIJING.0, BEIJING.1);
+        let g = TileGeometry {
+            center: DVec3::ZERO,
+            radius: 1_000.0,
+            center_distance: 3_000.0,
+            distance: 1_000.0,
+            angular_radius: 0.785,
+            faces_camera: true,
+        };
+        let sse = screen_space_error(k, &g, &cam);
+        assert!(
+            (sse - 59.5768).abs() < 1e-3,
+            "L10/1000m/900px/fov60° 的 SSE 应 ≈59.5768 px，实际 {sse}"
+        );
+        // 换成中心距离（3000 m）会算出 1/3，必须明显不同。
+        let den = 2.0 * (60.0_f64.to_radians() * 0.5).tan();
+        let wrong = geometric_error(k) * 900.0 / (3_000.0 * den);
+        assert!(
+            (wrong - sse).abs() > sse * 0.5,
+            "用中心距离应算出 {wrong}，与正确的 {sse} 明显不同"
         );
     }
 

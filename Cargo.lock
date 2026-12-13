@@ -123,6 +123,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "geo-sdk"
+version = "0.1.0"
+dependencies = [
+ "geo-core",
+ "geo-render",
+ "geo-tiles",
+ "glam",
+ "thiserror",
+]
+
+[[package]]
 name = "geo-tiles"
 version = "0.1.0"
 dependencies = [
