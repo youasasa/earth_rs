@@ -839,3 +839,126 @@ fn 屏幕外的物体被剔除() {
 //
 // 1. render-core 的 `包围球_边缘不误剔` 单测（直接验证 sphere_visible）
 // 2. `屏幕外的物体被剔除` 端到端测试（验证剔除真的接在遍历上）
+
+/// **镜面高光真的生效**：`specular` 强的材质应该比 `specular = 0` 更亮。
+///
+/// # 为什么需要这条
+///
+/// 高光是 `pow(dot(n, half), shininess) * specular` —— 极易写成
+/// 「算了但没加到输出」，症状是「画面看起来正常，但永远没有亮斑」。
+/// 单看截图无法区分「高光没生效」和「高光角度不对」。
+///
+/// 判据：同一几何、同一机位，只改 `specular`，中心像素亮度必须**明显变大**。
+#[test]
+fn 镜面高光生效() {
+    let Some((device, queue)) = try_device() else {
+        return;
+    };
+    let size = (128u32, 128u32);
+    // 相机正对 +Y 顶面（从上往下看），这样法线与视角一致。
+    let camera = Camera::new(
+        DVec3::new(0.0, 4.0, 0.001),
+        DVec3::ZERO,
+        DVec3::Z,
+        Camera::fov_y_from_horizontal(60f64.to_radians(), size),
+        size,
+    );
+
+    let render_spec = |spec: f32, shininess: f32| -> [u8; 3] {
+        let mut scene = Scene::new();
+        let mut res = Resources::new();
+        let mat = res.add_material(Material::Phong(render_core::PhongMaterial {
+            ambient: [0.0, 0.0, 0.0, 1.0],
+            diffuse: [0.2, 0.2, 0.2, 1.0],
+            specular: [spec, spec, spec, 1.0],
+            shininess,
+            ..Default::default()
+        }));
+        let geo = res
+            .add_geometry(Geometry {
+                material: mat,
+                ..render_core::unit_cube()
+            })
+            .expect("立方体合法");
+        scene.add(Node {
+            payload: Some(Payload::Geometry(geo)),
+            ..Default::default()
+        });
+        let px = render_to_buffer(&device, &queue, &scene, &res, &camera, size);
+        let i = ((size.1 / 2 * size.0 + size.0 / 2) * 4) as usize;
+        [px[i], px[i + 1], px[i + 2]]
+    };
+
+    // 无高光 vs 强高光（shininess 低，亮斑大）。
+    let no_spec = render_spec(0.0, 8.0);
+    let with_spec = render_spec(3.0, 8.0);
+    let luma = |c: [u8; 3]| 0.299 * c[0] as f32 + 0.587 * c[1] as f32 + 0.114 * c[2] as f32;
+    eprintln!(
+        "无高光 {no_spec:?} luma={:.0} | 强高光 {with_spec:?} luma={:.0}",
+        luma(no_spec),
+        luma(with_spec)
+    );
+    assert!(
+        luma(with_spec) > luma(no_spec) + 30.0,
+        "强高光的中心像素应明显更亮：{:.0} vs {:.0}（差 {:.0}）",
+        luma(with_spec),
+        luma(no_spec),
+        luma(with_spec) - luma(no_spec)
+    );
+}
+
+/// **`shininess` 越大，亮斑越小**（高光更集中）。
+///
+/// 用「亮像素的个数」衡量：`shininess` 大时只有很小的区域亮。
+#[test]
+fn 高光锐利度生效() {
+    let Some((device, queue)) = try_device() else {
+        return;
+    };
+    let size = (128u32, 128u32);
+    let camera = Camera::new(
+        DVec3::new(0.0, 4.0, 0.001),
+        DVec3::ZERO,
+        DVec3::Z,
+        Camera::fov_y_from_horizontal(60f64.to_radians(), size),
+        size,
+    );
+
+    // 统计「很亮」的像素数。
+    let count_bright = |shininess: f32| -> usize {
+        let mut scene = Scene::new();
+        let mut res = Resources::new();
+        let mat = res.add_material(Material::Phong(render_core::PhongMaterial {
+            ambient: [0.0, 0.0, 0.0, 1.0],
+            diffuse: [0.1, 0.1, 0.1, 1.0],
+            specular: [1.0, 1.0, 1.0, 1.0],
+            shininess,
+            ..Default::default()
+        }));
+        let geo = res
+            .add_geometry(Geometry {
+                material: mat,
+                ..render_core::unit_cube()
+            })
+            .expect("立方体合法");
+        scene.add(Node {
+            payload: Some(Payload::Geometry(geo)),
+            ..Default::default()
+        });
+        let px = render_to_buffer(&device, &queue, &scene, &res, &camera, size);
+        px.as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[0] > 150 && p[1] > 150 && p[2] > 150)
+            .count()
+    };
+
+    let wide = count_bright(2.0);
+    let narrow = count_bright(40.0);
+    eprintln!("shininess=2 亮像素 {wide} 个 | shininess=40 亮像素 {narrow} 个");
+    assert!(
+        wide > narrow,
+        "低 shininess 的亮斑应更大（{wide} vs {narrow}）"
+    );
+    assert!(wide > 0, "低 shininess 时应有亮像素");
+}

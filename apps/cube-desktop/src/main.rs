@@ -18,8 +18,8 @@
 //! 桌面有真实堆栈和调试器。等这里稳了，Web/Android 只差「拿交换链
 //! 纹理」的方式不同——那部分在各自 app 里。
 
-use glam::{DMat4, DVec3, Vec4};
-use render_core::{Camera, Geometry, Handle, Material, Node, Payload, Resources, Scene};
+use glam::{DMat4, DVec3};
+use render_core::{Camera, Handle, Resources, Scene};
 // `adapter_info` / `raw_*` 是 `Gpu` trait 的方法，必须导入 trait。
 use render_gpu::Gpu;
 use render_scene::SceneRenderer;
@@ -30,11 +30,10 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
+mod scenes;
+
 /// 立方体绕 Y 轴的旋转速度（弧度/秒）。
 const SPIN_SPEED: f64 = 0.7;
-
-/// 初始相机位置。
-const HOME_EYE: DVec3 = DVec3::new(2.2, 1.6, 3.0);
 
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
@@ -54,6 +53,13 @@ fn main() {
         .cloned();
     // `--no-msaa`：关掉抗锯齿，用来做对照（观察边缘差异）。
     let no_msaa = args.iter().any(|a| a == "--no-msaa");
+    // `--scene <名字>`：切换阶段示例场景（见 `scenes.rs`）。
+    let scene_name = args
+        .iter()
+        .position(|a| a == "--scene")
+        .and_then(|i| args.get(i + 1))
+        .cloned()
+        .unwrap_or_else(|| "cube".to_string());
 
     let event_loop = EventLoop::new().expect("创建事件循环");
     // 持续重绘：立方体在转，每帧都要画。
@@ -63,6 +69,7 @@ fn main() {
         screenshot,
         frame_count: 0,
         no_msaa,
+        scene_name,
     };
     event_loop.run_app(&mut app).expect("事件循环运行");
 }
@@ -77,6 +84,8 @@ struct App {
     frame_count: u32,
     /// 是否禁用 MSAA（`--no-msaa`，仅用于对照）。
     no_msaa: bool,
+    /// 要加载的场景名（`--scene`）。
+    scene_name: String,
 }
 
 /// 有窗口之后的状态。
@@ -91,7 +100,12 @@ struct State {
     renderer: SceneRenderer,
     scene: Scene,
     resources: Resources,
-    cube: Handle,
+    /// 需要自转的节点（每个场景不同）。
+    spinners: Vec<Handle>,
+    /// 相机看向的目标（场景可能不在原点）。
+    camera_target: DVec3,
+    /// 初始相机位置（按 R 复位用）。
+    home_eye: DVec3,
     spin: f64,
     /// 上一帧时间（算 dt）。
     last_frame: std::time::Instant,
@@ -151,8 +165,13 @@ impl ApplicationHandler for App {
         );
 
         let size = window.inner_size();
-        let state = pollster::block_on(State::new(window, (size.width, size.height), self.no_msaa))
-            .expect("初始化 GPU");
+        let state = pollster::block_on(State::new(
+            window,
+            (size.width, size.height),
+            self.no_msaa,
+            self.scene_name.clone(),
+        ))
+        .expect("初始化 GPU");
         self.state = Some(state);
     }
 
@@ -215,7 +234,12 @@ impl ApplicationHandler for App {
 }
 
 impl State {
-    async fn new(window: Arc<Window>, size: (u32, u32), no_msaa: bool) -> Result<Self, String> {
+    async fn new(
+        window: Arc<Window>,
+        size: (u32, u32),
+        no_msaa: bool,
+        scene_name: String,
+    ) -> Result<Self, String> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::all(),
             flags: wgpu::InstanceFlags::default(),
@@ -262,37 +286,16 @@ impl State {
             }
         );
 
-        // 搭场景：一个立方体 + 一盏太阳光。
-        let mut scene = Scene::new();
-        let mut resources = Resources::new();
-        let mat = resources.add_material(Material::solid(Vec4::new(0.85, 0.55, 0.28, 1.0)));
-        let mut cube = Geometry {
-            material: mat,
-            ..render_core::unit_cube()
-        };
-        cube.name = "cube".into();
-        let geo = resources
-            .add_geometry(cube)
-            .map_err(|e| format!("立方体几何非法：{e}"))?;
-        // **光源是场景图节点**（对齐 VSG `vsg::DirectionalLight`），
-        // 不再塞进资源池。
-        scene.add(Node {
-            payload: Some(Payload::Light(render_core::Light::sun())),
-            name: "sun".into(),
-            ..Default::default()
-        });
-        scene.add(Node {
-            payload: Some(Payload::Light(render_core::Light::ambient())),
-            name: "ambient".into(),
-            ..Default::default()
-        });
-
-        let cube = scene.add(Node {
-            payload: Some(Payload::Geometry(geo)),
-            radius: render_core::unit_cube().bounding_radius(),
-            name: "cube".into(),
-            ..Default::default()
-        });
+        // 按 `--scene` 搭场景（见 `scenes.rs`，每个 VSG 阶段一个）。
+        let scenes::DemoScene {
+            scene,
+            resources,
+            spinners,
+            eye,
+            target,
+            description,
+        } = scenes::build(&scene_name);
+        log::info!("{description}");
         log::info!(
             "场景就绪：{} 个节点、{} 个几何、{} 个材质",
             scene.len(),
@@ -309,15 +312,16 @@ impl State {
             renderer,
             scene,
             resources,
-            cube,
+            spinners,
+            camera_target: target,
+            home_eye: eye,
             spin: 0.0,
             last_frame: std::time::Instant::now(),
             fps: 0.0,
             fps_frames: 0,
             fps_timer: std::time::Instant::now(),
             pending_reconfigure: false,
-            // 初始机位与原来的固定相机一致，便于对比。
-            controller: render_core::CameraController::new(HOME_EYE, DVec3::ZERO, DVec3::Y),
+            controller: render_core::CameraController::new(eye, target, DVec3::Y),
             drag: DragState::default(),
             interacting: false,
         })
@@ -413,9 +417,9 @@ impl State {
             KeyCode::KeyZ => self.controller.zoom(0.08),
             KeyCode::KeyX => self.controller.zoom(-0.08),
             KeyCode::KeyR => {
-                // 复位到初始视角。
+                // 复位到**场景的**初始视角（不是固定的原点）。
                 self.controller =
-                    render_core::CameraController::new(HOME_EYE, DVec3::ZERO, DVec3::Y);
+                    render_core::CameraController::new(self.home_eye, self.camera_target, DVec3::Y);
             }
             _ => {}
         }
@@ -464,10 +468,12 @@ impl State {
         let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
 
         let viewport = (w, h);
-        let camera = Camera::new(
-            DVec3::new(2.2, 1.6, 3.0),
-            DVec3::ZERO,
-            DVec3::Y,
+        // **必须用同一个 controller**，不能另造一台相机。
+        //
+        // 早先这里写死了 `Camera::new(DVec3::new(2.2, 1.6, 3.0), ..)`，
+        // 结果截图和实际运行看到的**完全是两个机位**——用截图验证画面
+        // 时结论全错（比如"物体在画面外"其实是截图相机的问题）。
+        let camera = self.controller.camera(
             Camera::fov_y_from_horizontal(90f64.to_radians(), viewport),
             viewport,
         );
@@ -586,9 +592,15 @@ impl State {
         if !self.interacting {
             self.spin += dt * SPIN_SPEED;
         }
-        if let Some(node) = self.scene.get_mut(self.cube) {
-            node.local_transform =
-                DMat4::from_rotation_y(self.spin) * DMat4::from_rotation_x(self.spin * 0.6);
+        // 逐个转（每个场景的 spinner 数量不同）。
+        for &h in &self.spinners {
+            if let Some(node) = self.scene.get_mut(h) {
+                // 保留原有平移，只叠加旋转。
+                let base = node.local_transform.w_axis.truncate();
+                node.local_transform = DMat4::from_translation(base)
+                    * DMat4::from_rotation_y(self.spin)
+                    * DMat4::from_rotation_x(self.spin * 0.6);
+            }
         }
 
         // 取交换链纹理。
