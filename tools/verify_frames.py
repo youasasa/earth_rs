@@ -71,8 +71,13 @@ def analyze(path: Path) -> dict:
         for x in range(0, w, step):
             c = px[x, y]
             sampled += 1
-            colors[c] += 1
             if not is_bg(c):
+                # **只统计内容像素的颜色**。
+                #
+                # 早先在这里无条件 `colors[c] += 1`，导致 `top_color`
+                # 永远是背景色——unlit 场景的「大面积单色区」判据每次
+                # 都拿到 `(39,48,63)`（就是背景），全部误报。
+                colors[c] += 1
                 non_bg += 1
                 if x < x0:
                     x0 = x
@@ -196,6 +201,10 @@ def analyze(path: Path) -> dict:
         "spread": round(p90 - p10, 1),
         "edge_ratio": round(edge_ratio, 4),
         "luma_std": round(luma_std, 2),
+        # 出现最多的那个颜色及其像素数（用于 unlit 场景的「大面积单色区」判据）。
+        "top_color": colors.most_common(1)[0] if colors else ((0, 0, 0), 0),
+        # 键用 "r,g,b" 字符串——JSON 不支持元组做键。
+        "color_hist": {f"{c[0]},{c[1]},{c[2]}": n for c, n in colors.most_common(20)},
         "p10": p10,
         "p90": p90,
         "luma_min": min(lumas),
@@ -256,6 +265,55 @@ def judge(name: str, m: dict, scene: str, mode: str) -> list[str]:
     # 把物理正确的情形误判成 bug。
     if scene != "unlit" and m["luma_std"] < 2.0:
         m["note"] = f"单面视角（sigma={m['luma_std']}）"
+
+    # **unlit 场景单独验证**：场景里有一个「无光照」立方体，它的各个面
+    # 必须**同一颜色**（不受法线朝向影响）。
+    #
+    # 这条不能用 `luma_std` 判——`unlit` 场景还有另一个受光立方体，
+    # 两者的颜色差本来就会让 std 很大。所以整个场景此前被 `if scene !=
+    # "unlit"` 跳过了，等于**完全没验证**。
+    #
+    # 现在的判据：
+    # 1. 画面里必须存在一个「大面积单色区」（无光照立方体的面）
+    # 2. 那个区域的颜色要接近 `Material::unlit(0.85,0.2,0.85)` 的
+    #    sRGB 编码 `(237,124,237)`，容差 ±20
+    #
+    # 如果无光照材质失效（参与了光照计算），它会像受光物体一样各面
+    # 不同色，就凑不出「大面积单色区」。
+    if scene == "unlit":
+        # **按色相找无光照区**，不是找「最大的单色区」。
+        #
+        # 早先找最大单色区，但相机绕到某些角度时受光立方体占了画面主体，
+        # 「最大单色区」就变成了受光物体的某个面（实测 `(223,184,134)`，
+        # 是褐色），判据误报。
+        #
+        # 无光照材质是紫红 `(0.85, 0.2, 0.85)` → sRGB `(237,124,237)`，
+        # 特征是 **R 和 B 都很高、G 明显低**。受光物体是橙褐（R>G>B），
+        # 不可能满足这个条件。所以直接按这个色相去找。
+        purples = {}
+        for k, n in m.get("color_hist", {}).items():
+            c = tuple(int(v) for v in k.split(","))
+            if c[0] > 200 and c[2] > 200 and c[1] < 160 and abs(c[0] - c[2]) < 25:
+                purples[c] = n
+        total_purple = sum(purples.values())
+        need = min(m["pixels"] * 0.10, 1500)
+        if total_purple < need:
+            problems.append(
+                f"找不到紫红色的无光照区（符合色相的像素 {total_purple}，"
+                f"需要 {need:.0f}）——emissive 可能失效了"
+            )
+        else:
+            # 那个区域的主色应接近 (237,124,237)。
+            main = max(purples.items(), key=lambda kv: kv[1])[0]
+            if not (
+                abs(main[0] - 237) <= 25
+                and abs(main[1] - 124) <= 30
+                and abs(main[2] - 237) <= 25
+            ):
+                problems.append(
+                    f"无光照区主色 {main}，期望约 (237,124,237)"
+                    f"——emissive 可能参与了光照或被调制"
+                )
     return problems
 
 

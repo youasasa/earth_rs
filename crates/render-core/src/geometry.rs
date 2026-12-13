@@ -465,3 +465,145 @@ mod probe {
         }
     }
 }
+
+#[cfg(test)]
+mod cube_geometry {
+    use super::*;
+    use glam::Vec3;
+
+    /// **立方体几何六个面完全正确。**
+    ///
+    /// # 为什么需要这条（像素测试测不出它）
+    ///
+    /// 像素测试只能确认「画面有结构」。一个立方体如果某个面缺失、
+    /// 顶点错位、法线朝内、缠绕反了，画面的包围盒和亮度分布**都可能
+    /// 正常**——比如缺一个背面，正面看毫无异常。
+    ///
+    /// 但缺面在旋转时就会暴露：转到某角度该出现那个面时，看到的是
+    /// 背景或者穿透。
+    ///
+    /// 这条测试直接查数据，逐面验证四件事：
+    ///
+    /// | 检查 | 方法 |
+    /// | --- | --- |
+    /// | 六个面都在 | 按法线分组的三角形数 = 6 组 × 2 |
+    /// | 顶点位置正确 | 每个顶点到中心的距离 = 半边长 × √3 |
+    /// | 法线朝外 | 三角形几何法线与顶点法线同向 |
+    /// | 缠绕正确 | 几何法线（叉积）指向外侧 |
+    #[test]
+    fn 立方体几何六个面完全正确() {
+        let g = unit_cube();
+        assert_eq!(g.vertices.len(), 24, "每面 4 个顶点 × 6 面");
+        assert_eq!(g.indices.len(), 36, "每面 2 个三角形 × 3 索引 × 6 面");
+
+        // 半边长 0.5（`unit_cube` 的 `p`）。
+        let half = 0.5f32;
+
+        // **1. 按法线分组，验证每组恰好 2 个三角形。**
+        let mut per_face: std::collections::HashMap<[i32; 3], Vec<usize>> =
+            std::collections::HashMap::new();
+        for tri in g.indices.as_chunks::<3>().0 {
+            let n = g.vertices[tri[0] as usize].normal;
+            // 量化到整数键（法线是精确的 ±1/0，不会有浮点误差）。
+            let key = [
+                n[0].round() as i32,
+                n[1].round() as i32,
+                n[2].round() as i32,
+            ];
+            per_face.entry(key).or_default().push(0);
+        }
+        assert_eq!(
+            per_face.len(),
+            6,
+            "应有 6 个不同的面法线，实际 {per_face:?}"
+        );
+        for (key, tris) in &per_face {
+            assert_eq!(tris.len(), 2, "法线 {key:?} 的面应有 2 个三角形");
+        }
+
+        // **2. 六个法线必须是 ±X / ±Y / ±Z 六个正交方向，且方向不重不漏。**
+        let expected: Vec<[i32; 3]> = vec![
+            [1, 0, 0],
+            [-1, 0, 0],
+            [0, 1, 0],
+            [0, -1, 0],
+            [0, 0, 1],
+            [0, 0, -1],
+        ];
+        for e in &expected {
+            assert!(per_face.contains_key(e), "缺少法线为 {e:?} 的面");
+        }
+
+        // **3. 每个顶点都在正确的位置上：距中心 √3/2，且坐标是 ±half。**
+        let corner_dist = half * 3.0f32.sqrt();
+        for (i, v) in g.vertices.iter().enumerate() {
+            for (axis, c) in ["x", "y", "z"].iter().zip(v.position.iter()) {
+                assert!(
+                    (*c - half).abs() < 1e-6 || (*c + half).abs() < 1e-6,
+                    "顶点 {i} 的 {axis} 坐标是 {c}，应是 ±{half}"
+                );
+            }
+            let d = Vec3::from_array(v.position).length();
+            assert!(
+                (d - corner_dist).abs() < 1e-5,
+                "顶点 {i} 距中心 {d}，应是 {corner_dist}"
+            );
+        }
+
+        // **4. 每个三角形：几何法线（叉积）必须与顶点法线同向。**
+        //
+        // 这一条同时验证了「法线朝外」和「缠绕是逆时针（从外看）」——
+        // 任何一处反了，叉积出来的方向就会与顶点法线相反。
+        for (ti, tri) in g.indices.as_chunks::<3>().0.iter().enumerate() {
+            let p0 = Vec3::from_array(g.vertices[tri[0] as usize].position);
+            let p1 = Vec3::from_array(g.vertices[tri[1] as usize].position);
+            let p2 = Vec3::from_array(g.vertices[tri[2] as usize].position);
+            let geo_n = (p1 - p0).cross(p2 - p0);
+            let declared_n = Vec3::from_array(g.vertices[tri[0] as usize].normal);
+            assert!(
+                geo_n.dot(declared_n) > 0.0,
+                "三角形 {ti} 的缠绕与法线相反：叉积 {geo_n:?} vs 声明 {declared_n:?}\
+                 （从外面看应该是逆时针）"
+            );
+            // 面积不为 0（防退化三角形）。
+            assert!(geo_n.length() > 1e-6, "三角形 {ti} 退化（面积为 0）");
+        }
+
+        // **5. 每个三角形朝外的面必须在立方体表面**：三角形中心的法向
+        // 分量应等于 half。
+        for tri in g.indices.as_chunks::<3>().0 {
+            let n = Vec3::from_array(g.vertices[tri[0] as usize].normal);
+            let centroid = tri
+                .iter()
+                .map(|&i| Vec3::from_array(g.vertices[i as usize].position))
+                .sum::<Vec3>()
+                / 3.0;
+            let along = centroid.dot(n);
+            assert!(
+                (along - half).abs() < 1e-5,
+                "三角形中心沿法线方向距原点 {along}，应在立方体表面（{half}）"
+            );
+        }
+    }
+
+    /// **包围球半径覆盖所有顶点**（剔除不会误剔自己）。
+    #[test]
+    fn 包围球覆盖所有顶点() {
+        let g = unit_cube();
+        let r = g.bounding_radius();
+        for v in &g.vertices {
+            let d = Vec3::from_array(v.position).length() as f64;
+            assert!(d <= r + 1e-9, "顶点距原点 {d} 超出包围球半径 {r}");
+        }
+        // 半径应该正好等于最远顶点（不能让球过大，浪费剔除精度）。
+        let max_d = g
+            .vertices
+            .iter()
+            .map(|v| Vec3::from_array(v.position).length() as f64)
+            .fold(0.0f64, f64::max);
+        assert!(
+            (r - max_d).abs() < 1e-9,
+            "半径 {r} 应等于最远顶点距离 {max_d}"
+        );
+    }
+}
