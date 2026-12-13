@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<title>earth_rs — 旋转立方体（Web）</title>
+<style>
+  :root { color-scheme: dark; }
+  html, body { margin: 0; height: 100%; background: #0a0e14; overflow: hidden; }
+  body {
+    display: flex; flex-direction: column;
+    font: 13px/1.6 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    color: #c8d3e0;
+  }
+  #bar {
+    display: flex; gap: 16px; align-items: center; flex-wrap: wrap;
+    padding: 8px 14px; background: #11161f; border-bottom: 1px solid #1e2733;
+    flex: 0 0 auto;
+  }
+  #bar b { color: #6fb3ff; font-weight: 600; }
+  #fps { color: #7ee787; }
+  #hint { color: #6b7c93; }
+  #stage { flex: 1; position: relative; display: flex; min-height: 0; }
+  canvas {
+    /* 铺满 stage。
+     *
+     * 早先写的是 `margin: auto; max-width: 100%; max-height: 100%`——
+     * 在 flex 容器里那会让 canvas 收缩到「内容尺寸」（默认 300×150），
+     * 表现为画面只有正中一小块，周围全黑。改成固定占满。 */
+    display: block; width: 100%; height: 100%;
+    background: #05070a;
+    /* 所有指针/手势都交给脚本处理。
+     *
+     * `touch-action: none` 是关键：否则浏览器会把双指操作识别成页面
+     * 缩放，脚本收到的是不完整的 pointer 序列。 */
+    touch-action: none;
+    cursor: grab;
+  }
+  canvas:active { cursor: grabbing; }
+  #err {
+    position: absolute; inset: 0; display: none;
+    padding: 24px; overflow: auto; color: #ff7b72;
+    background: #0a0e14f0; white-space: pre-wrap;
+  }
+</style>
+</head>
+<body>
+  <div id="bar">
+    <b>earth_rs</b>
+    <span id="fps">— fps</span>
+    <span id="hint">左键拖 = 旋转 · 右键拖 = 平移 · 滚轮 = 缩放 · R = 复位</span>
+  </div>
+  <div id="stage">
+    <canvas id="c"></canvas>
+    <div id="err"></div>
+  </div>
+
+<script type="module">
+// 失败时把错误贴到页面上——控制台在自动化截图里读不到，
+// 页面上的红字能。
+window.__errors = [];
+function fail(e) {
+  window.__errors.push(String(e && e.stack ? e.stack : e));
+  const box = document.getElementById('err');
+  box.style.display = 'block';
+  box.textContent = '启动失败：\n' + (e && e.stack ? e.stack : e);
+  console.error(e);
+}
+window.addEventListener('error', (e) => fail(e.error || e.message));
+window.addEventListener('unhandledrejection', (e) => fail(e.reason));
+
+// **必须用 `./pkg/*.js`（wasm-pack 产物）**，且服务器要给 .js 正确的
+// MIME（`text/javascript`）。Windows 上 `.js` 的注册表关联可能被改坏，
+// 用 `python tools/serve_web.py 8080` 启动（它在进程内强制覆盖 MIME），
+// 不要用 `python -m http.server`。
+import init, { WebApp } from './pkg/cube_web.js';
+
+async function main() {
+  await init();
+
+  const app = await new WebApp('c');
+
+  // 页面侧的「第几帧」显示。
+  let last = performance.now(), frames = 0;
+  const fpsEl = document.getElementById('fps');
+
+  const canvas = document.getElementById('c');
+
+  // --- DOM → InputState ---
+  //
+  // 映射之后的逻辑全部在 Rust 的 `render_core::interaction::InputState`
+  // 里，和桌面端共用。这里只做「DOM 类型 → 中立参数」。
+
+  // 用 canvas 相对坐标（不是 `clientX`，那是相对视口的）。
+  const rectOf = () => canvas.getBoundingClientRect();
+  const toLocal = (ev) => {
+    const r = rectOf();
+    // 乘 devicePixelRatio 换成物理像素——`InputState` 用物理像素
+    // 除以视口高度做归一化。
+    const dpr = window.devicePixelRatio || 1;
+    return [(ev.clientX - r.left) * dpr, (ev.clientY - r.top) * dpr];
+  };
+
+  canvas.addEventListener('pointerdown', (ev) => {
+    canvas.setPointerCapture(ev.pointerId);
+    const [x, y] = toLocal(ev);
+    app.pointer_down(ev.button, x, y);
+  });
+  canvas.addEventListener('pointermove', (ev) => {
+    const [x, y] = toLocal(ev);
+    app.pointer_move(x, y);
+  });
+  canvas.addEventListener('pointerup', (ev) => {
+    if (canvas.hasPointerCapture(ev.pointerId)) canvas.releasePointerCapture(ev.pointerId);
+    app.pointer_up();
+  });
+  canvas.addEventListener('pointercancel', () => app.pointer_up());
+  canvas.addEventListener('pointerleave', () => app.pointer_leave());
+
+  // `passive: false` 必须显式给：默认被动监听器不能 `preventDefault`，
+  // 浏览器会把滚轮当页面滚动。
+  canvas.addEventListener('wheel', (ev) => {
+    ev.preventDefault();
+    app.wheel(ev);
+  }, { passive: false });
+
+  // 右键菜单会打断拖拽，必须拦。
+  canvas.addEventListener('contextmenu', (ev) => ev.preventDefault());
+
+  // 键盘：R 复位，Esc 不拦（留给浏览器）。
+  window.addEventListener('keydown', (ev) => {
+    if (ev.key === 'r' || ev.key === 'R') app.key_reset();
+  });
+
+  // 尺寸变化：CSS 尺寸变了要重配 surface。
+  const fit = () => {
+    const dpr = window.devicePixelRatio || 1;
+    app.resize(canvas.clientWidth || 1, canvas.clientHeight || 1, dpr);
+  };
+  window.addEventListener('resize', fit);
+  fit();
+
+  // 渲染循环用 Rust 侧的 `start()`，它自己驱动 `requestAnimationFrame`。
+  // 这里只负责 FPS 显示。
+  app.start();
+  setInterval(() => {
+    const now = performance.now();
+    // `frame_count()` 返回 f64（Number）。若以后改回 u64，这里是 BigInt，
+    // `n - frames` 会抛 TypeError 且不冒到 onerror——务必保持 Number。
+    const n = Number(app.frame_count());
+    const df = n - frames;
+    const dt = (now - last) / 1000;
+    // 文本格式带「帧 N」——`tools/web_screenshot.py` 用正则
+    // `帧\s*(\d+)` 判断渲染循环有没有跑起来。只写 fps 会让它判成
+    // 「帧号 0：渲染循环没跑起来」，即使画面其实正常。
+    if (dt > 0) {
+      fpsEl.textContent = `${(df / dt).toFixed(1)} fps · 帧 ${n}`;
+    }
+    frames = n;
+    last = now;
+  }, 500);
+
+  // 自动化测试用的钩子。
+  window.__app = app;
+  window.__ready = true;
+}
+
+main().catch(fail);
+</script>
+</body>
+</html>

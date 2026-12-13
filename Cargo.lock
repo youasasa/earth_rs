@@ -394,6 +394,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "cube-web"
+version = "0.1.0"
+dependencies = [
+ "glam",
+ "js-sys",
+ "log",
+ "render-core",
+ "render-gpu",
+ "render-scene",
+ "render-wgpu",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+ "wgpu",
+]
+
+[[package]]
 name = "cursor-icon"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

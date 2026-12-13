@@ -112,10 +112,15 @@ def main() -> int:
     if not (root / "index.html").is_file():
         sys.stderr.write(f"错误：{root} 下没有 index.html，路径对吗？\n")
         return 1
-    if not (root / "pkg" / "earth_viewer_wasm.js").is_file():
+    # **不写死产物名**：wasm-pack 的产物名跟随 crate 名
+    # （`cube-web` → `cube_web.js`，历史的 `earth-viewer-wasm` →
+    # `earth_viewer_wasm.js`）。只要 `pkg/` 下有任意 .js 就算构建好了。
+    pkg_js = sorted((root / "pkg").glob("*.js")) if (root / "pkg").is_dir() else []
+    if not pkg_js:
         sys.stderr.write(
-            f"错误：{root}/pkg/earth_viewer_wasm.js 不存在。\n"
-            "先构建：bash tools/build_web.sh --dev     （约 20 秒）\n"
+            f"错误：{root}/pkg 下没有构建产物（*.js）。\n"
+            "先构建，例如：wasm-pack build apps/cube-web --target web "
+            "--out-dir ../../web-cube/pkg --dev\n"
         )
         return 1
 

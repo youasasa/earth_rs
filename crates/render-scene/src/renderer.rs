@@ -1069,10 +1069,40 @@ fn create_scene_pipeline(
         cache: None,
     });
 
-    // pop 立即生效；这里同步检查（desktop 可以用 block_on）。
-    if let Some(err) = pollster::block_on(scope.pop()) {
-        log::error!("管线「{}」创建失败：{err}", desc.label);
-    }
+    // **`pop()` 立即生效，future 不必 await。**
+    //
+    // # 这里修掉一个 Web 必崩的 bug
+    //
+    // 早先写的是 `pollster::block_on(scope.pop())`。`pollster::block_on`
+    // 阻塞等待用的是 `Condvar::wait`，而 **wasm 是单线程**——
+    // `std::sys::sync::condvar::no_threads::Condvar::wait` 会直接
+    // `panic!("condvar wait not supported")`。
+    //
+    // 实测 Web 端报：
+    //
+    // ```text
+    // RuntimeError: unreachable
+    //   at <pollster::Signal>::wait
+    //   at <std::sys::sync::condvar::no_threads::Condvar>::wait
+    // ```
+    //
+    // 而且**整帧没画**（渲染器构造就崩了），看起来像「Web 端渲染坏了」。
+    //
+    // # 为什么可以不等
+    //
+    // wgpu 31 的 `ErrorScopeGuard::pop()` 文档：
+    //
+    // > The pop takes effect immediately; the future does not need to be
+    // > awaited before doing work that is outside of this error scope.
+    //
+    // 也就是说 `pop()` 一调用作用域就关了，future 只是「取结果」的通道。
+    // 丢弃它 → 错误不会静默丢失，它会走 `device.on_uncaptured_error`
+    // 回调（Web 上由 app 装成 `console.error`）。真正的「创建失败要
+    // 立刻知道」场合另有 `create_render_pipeline_checked`（async）。
+    //
+    // **不能用 `cfg(target_arch)` 分叉**——准则 6：核心 crate 不得出现
+    // 平台条件编译，否则 Web/原生迟早各长一套。
+    drop(scope.pop());
     pipeline
 }
 
