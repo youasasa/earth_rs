@@ -23,6 +23,19 @@ WebGPU 规范要求隐含 LOD 由屏幕空间导数算出；「部分线程已 r
 
 > **规律**：原生绿、Web 黑时，先怀疑「WebGPU 严格性」，而不是渲染逻辑。
 
+> **补充（v2 实测，2026-12-13）**：`naga 31` **不会**拒绝分支内的
+> `textureSample` —— 实测 `if (k > 0.5) { return ...; }` 之后调
+> `textureSample` 校验通过（返回 `None`）。
+>
+> 所以**不能只靠 naga 校验来防这个坑**。浏览器端的 Tint 校验更严，
+> Web 上仍会炸。防线必须是「naga 校验 + **源码扫描**」两条：
+> 扫源码里是否出现子串 `textureSample(`（`textureSampleLevel(` 不含
+> 该子串，所以检查是精确的）。
+>
+> 这也修正了「原生容忍」的说法：**naga 本身就不拦**，所以原生端
+> 连 naga 这关都过不了的问题它没报——这不是"原生 wgpu 容忍"，
+> 而是"naga 没实现这条约束"。
+
 ### Rust 结构体与 WGSL uniform 必须逐字节对齐
 
 WGSL 的 `Camera` 加了 `star_depth`（112 字节），Rust 侧漏了（96 字节）。

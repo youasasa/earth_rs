@@ -1,0 +1,15 @@
+[package]
+name = "geo-tiles"
+description = "LOD 瓦片遍历：给定相机与配置，产出本帧可见瓦片集与请求集。不做 IO、不碰 GPU。"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+geo-core.workspace = true
+glam.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

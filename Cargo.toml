@@ -14,11 +14,11 @@ resolver = "3"
 members = [
     "crates/geo-core",
     "crates/geo-layer",
+    "crates/geo-render",
+    "crates/geo-tiles",
     # 其余 crate 逐步加进来，避免 workspace 引用不存在的目录。
-    # "crates/geo-tiles",
     # "crates/geo-layer",
     # "crates/geo-source",
-    # "crates/geo-render",
     # "crates/geo-sdk",
     # "apps/earth-viewer",
 ]

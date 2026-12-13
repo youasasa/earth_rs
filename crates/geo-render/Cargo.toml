@@ -1,0 +1,23 @@
+[package]
+name = "geo-render"
+description = "渲染层：瓦片网格生成、WGSL 着色器、GPU 抽象（不绑定 wgpu）。"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+geo-core.workspace = true
+bytemuck.workspace = true
+
+[dev-dependencies]
+# 只用于**测试**：用 naga 真的解析 + 校验 `shaders/*.wgsl`。
+#
+# 为什么要引入它（准则 3）：v1 的两次「原生绿、Web 黑」都是 WGSL 的编译期
+# 错误（非一致控制流里的隐含 LOD、漏了 @group/@binding）。纯文本扫描抓不住
+# 这两类问题，只有真正的 WGSL 前端能。naga 是 wgpu 自己的着色器编译器，
+# 与线上 Chrome/Tint 的判定最接近，且只在 dev 依赖里，不进产物体积。
+naga = { version = "31.0.1", features = ["wgsl-in"] }
+
+[lints]
+workspace = true

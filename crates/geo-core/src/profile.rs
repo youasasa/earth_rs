@@ -59,7 +59,14 @@ pub enum Profile {
 ///
 /// `atan(sinh(π))` = 85.0511287798066°。超过它的区域在墨卡托投影里
 /// 位于无穷远，所以 Web Mercator 剖分**不覆盖两极**。
-pub const MERCATOR_MAX_LAT: f64 = 1.484_422_887_349_104_5;
+///
+/// # 数值必须精确
+///
+/// 早先写的是 `1.484_422_887_349_104_5`，比真值大 `6.58e-7` rad
+/// （约 7 厘米）。影响虽小，但它是一个**没有任何理由写错**的常量，
+/// 且会出现在极区瓦片的边界比较里。正确值：
+/// `atan(sinh(π)) = 1.484_422_229_745_332_4`。
+pub const MERCATOR_MAX_LAT: f64 = 1.484_422_229_745_332_4;
 
 impl Profile {
     /// 第 `level` 层的瓦片数 `(x, y)`。
@@ -153,18 +160,26 @@ impl Profile {
 
 const TAU_OVER: f64 = std::f64::consts::TAU;
 
-/// 墨卡托归一化 y（0 = 南，1 = 北）→ 纬度（弧度）。
+/// 墨卡托归一化 y（**0 = 北，1 = 南**）→ 纬度（弧度）。
 ///
 /// `φ = atan(sinh(π(1 - 2y)))`。这是 Web Mercator 的逆投影，
 /// 与 Cesium `WebMercatorProjection.unproject` 一致。
+///
+/// # 方向（别弄反）
+///
+/// **0 是北（+85.05°）、1 是南（-85.05°）** —— 与 XYZ 瓦片的行号方向一致
+/// （也是北起算）。实测：`y=0 → +85.05°`、`y=1 → -85.05°`。
+///
+/// 本项目的 `TileKey.y` 是**南起算**，两者差一次翻转，见
+/// [`crate::mercator::to_xyz_y`]。
 pub fn mercator_y_to_lat(y01: f64) -> f64 {
     let n = PI * (1.0 - 2.0 * y01);
     n.sinh().atan()
 }
 
-/// 纬度（弧度）→ 墨卡托归一化 y（0 = 南，1 = 北）。
+/// 纬度（弧度）→ 墨卡托归一化 y（**0 = 北，1 = 南**）。
 ///
-/// `y = (1 - asinh(tan φ)/π) / 2`。
+/// `y = (1 - asinh(tan φ)/π) / 2`。实测：`+85° → 0.0016`、`-85° → 0.9984`。
 pub fn lat_to_mercator_y(lat_rad: f64) -> f64 {
     let lat = lat_rad.clamp(-MERCATOR_MAX_LAT, MERCATOR_MAX_LAT);
     (1.0 - lat.tan().asinh() / PI) * 0.5
@@ -252,6 +267,19 @@ mod tests {
             (north.north().to_degrees() - 90.0).abs() < 1e-9,
             "最北应到 +90°，实际 {}",
             north.north().to_degrees()
+        );
+    }
+
+    /// **`MERCATOR_MAX_LAT` 必须与 `atan(sinh(π))` 完全一致。**
+    ///
+    /// 早先写死了一个偏大 6.6e-7 rad 的值（约 7 厘米），没有任何理由。
+    /// 这条测试用公式现算，杜绝手抄误差。
+    #[test]
+    fn 墨卡托纬度上限精确() {
+        let exact = (std::f64::consts::PI).sinh().atan();
+        assert_eq!(
+            MERCATOR_MAX_LAT, exact,
+            "MERCATOR_MAX_LAT 必须是 atan(sinh(π))={exact:?}，实际 {MERCATOR_MAX_LAT:?}"
         );
     }
 
