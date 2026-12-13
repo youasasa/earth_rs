@@ -31,6 +31,7 @@
 #![deny(missing_docs)]
 
 pub mod arena;
+pub mod bins;
 pub mod camera;
 pub mod command;
 pub mod controller;

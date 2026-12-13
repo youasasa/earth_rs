@@ -107,12 +107,37 @@ impl PhongMaterial {
         }
     }
 
-    /// 是否完全不透明（`alpha_mask == 0` 且 diffuse.a == 1）。
+    /// 材质自身的 alpha（取 `diffuse.a` 与 `emissive.a` 的较大者）。
     ///
-    /// 全不透明的物体可以进不透明分桶（不排序、先画），透明的才需要
-    /// 深度排序。这是 `bins` 分桶的判断依据。
+    /// # 为什么不能只看 `diffuse.a`
+    ///
+    /// **`Material::unlit` 把 `diffuse` 全设为 0、颜色只放进 `emissive`**
+    /// （照 VSG 的做法：无光照 = 只有自发光）。所以它的
+    /// `diffuse.a == 0`，只看 `diffuse.a` 会把所有 unlit 材质判成
+    /// **完全透明**——实测 `--scene unlit` 的 72 帧全部变成纯背景色。
+    ///
+    /// 取两者最大是安全的：任何一路有颜色，alpha 就该生效。
+    pub fn alpha(&self) -> f32 {
+        self.diffuse[3].max(self.emissive[3])
+    }
+
+    /// 是否完全不透明。
+    ///
+    /// 全不透明的物体进不透明桶（不排序、先画），透明的才需要深度排序。
+    /// 这是 `bins` 分桶的判断依据。
+    ///
+    /// # 为什么只看 `alpha()`，不看 `alpha_mask`
+    ///
+    /// VSG 的 `PhongMaterial::alphaMask` 默认就是 **1.0**（表示"启用
+    /// alpha 测试"），不是"关闭"。拿它判断透明会得出"默认材质都是透明"
+    /// 的荒谬结论——实测我最初写成 `alpha_mask == 0.0 && ...`，结果
+    /// **默认材质和 unlit 全被判成透明**，两条单测同时失败。
+    ///
+    /// `alphaMask` 影响的是**片元是否被丢弃**（cutout），与"是否参与
+    /// alpha 混合"是两件事。这里只判混合需求：`alpha >= 1` 就该用
+    /// `REPLACE` 而不是混合。
     pub fn is_opaque(&self) -> bool {
-        self.alpha_mask == 0.0 && self.diffuse[3] >= 1.0
+        self.alpha() >= 1.0
     }
 
     /// 字节大小。
@@ -295,6 +320,14 @@ impl Material {
         }
     }
 
+    /// 材质自身的 alpha（决定混合权重）。
+    pub fn alpha(&self) -> f32 {
+        match self {
+            Material::Phong(p) => p.alpha(),
+            Material::Pbr(p) => p.base_color_factor[3],
+        }
+    }
+
     /// 取 Phong 参数（非 Phong 材质返回 `None`）。
     pub fn as_phong(&self) -> Option<&PhongMaterial> {
         match self {
@@ -433,5 +466,64 @@ mod tests {
 
         let p = Material::Pbr(PbrMaterial::metal(Vec4::ONE, 0.3));
         assert!(p.as_phong().is_none(), "PBR 材质不该取出 Phong");
+    }
+}
+
+#[cfg(test)]
+mod alpha_tests {
+    use super::*;
+    use glam::Vec4;
+
+    /// **`Material::unlit` 必须被判为不透明。**
+    ///
+    /// # 这个 bug 怎么来的
+    ///
+    /// `unlit` 照 VSG 的做法把颜色只放进 `emissive`、`diffuse` 全 0。
+    /// 于是 `diffuse.a == 0`。如果用 `diffuse.a < 1` 判断透明，**所有
+    /// 无光照材质都会被当成完全透明**——实测 72 帧全部渲染成纯背景色。
+    ///
+    /// 正确判据是 `max(diffuse.a, emissive.a)`。
+    #[test]
+    fn unlit材质不透明() {
+        let m = PhongMaterial::unlit(Vec4::new(0.85, 0.2, 0.85, 1.0));
+        assert_eq!(m.diffuse[3], 0.0, "前提：unlit 的 diffuse 确实是 0");
+        assert_eq!(m.alpha(), 1.0, "alpha 应取 emissive.a");
+        assert!(m.is_opaque(), "unlit 材质不该被判成透明");
+    }
+
+    /// **半透明的 Phong 材质要被判为透明**（走透明桶 + 混合）。
+    #[test]
+    fn 半透明材质判为透明() {
+        let m = PhongMaterial {
+            diffuse: [0.9, 0.1, 0.1, 0.5],
+            ..Default::default()
+        };
+        assert!((m.alpha() - 0.5).abs() < 1e-6);
+        assert!(!m.is_opaque(), "alpha=0.5 应为透明");
+    }
+
+    /// **完全不透明的 Phong 材质判为不透明**（回归：默认材质）。
+    #[test]
+    fn 默认材质不透明() {
+        let m = PhongMaterial::default();
+        assert!(m.is_opaque(), "默认材质 diffuse.a 应为 1");
+    }
+
+    /// **`alpha_mask` 不影响「是否透明」的判定。**
+    ///
+    /// `alphaMask` 管的是「片元是否被丢弃」（cutout），与「是否参与 alpha
+    /// 混合」是两件事。默认值就是 1.0（启用），如果拿它判透明，默认材质
+    /// 都会被当成透明的。
+    #[test]
+    fn alpha裁剪不影响不透明判定() {
+        let m = PhongMaterial {
+            alpha_mask: 1.0,
+            alpha_mask_cutoff: 0.5,
+            ..Default::default()
+        };
+        assert!(
+            m.is_opaque(),
+            "alpha_mask 只管片元丢弃，alpha=1 时仍应进不透明桶"
+        );
     }
 }

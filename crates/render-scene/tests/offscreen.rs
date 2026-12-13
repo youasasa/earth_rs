@@ -1110,3 +1110,98 @@ fn 背光面之间要能分清() {
 // **改为在 CPU 侧严格验证几何数据**（见 `render-core` 的
 // `立方体几何六个面完全正确`），那里可以精确检查每个面的顶点、法线、
 // 缠绕和位置。像素层面则由 `立方体真的画出来了` 等测试保证。
+
+/// **透明物体必须从远到近画（alpha 混合的正确性要求）。**
+///
+/// # 对齐 VSG
+///
+/// `vsg::Bin::traverse()` 的 `DESCENDING` 分支：
+///
+/// ```cpp
+/// case (DESCENDING):
+///     std::sort(_binElements.begin(), _binElements.end(),
+///         [](const KeyIndex& lhs, const KeyIndex& rhs) { return rhs.first < lhs.first; });
+/// ```
+///
+/// 默认桶配置里透明桶用的就是 `Descending`（见 `bins::default_bins`）。
+///
+/// # 怎么验证「画对了」
+///
+/// 两个半透明立方体前后排列，**前面的红色、后面的蓝色**：
+///
+/// - 正确（从远到近）：先画蓝、再画红 → 结果是红盖蓝，偏红
+/// - 错误（从近到远）：先画红、再画蓝 → 蓝盖到红上，偏蓝
+///
+/// 采样重叠区的颜色，R 通道应与 B 通道**明显不同**，且方向符合预期。
+#[test]
+fn 透明物体从远到近绘制() {
+    let Some((device, queue)) = try_device() else {
+        return;
+    };
+    let size = (160u32, 160u32);
+    // 从 +Z 看 -Z 方向，z 大的离相机近。
+    let camera = Camera::new(
+        DVec3::new(0.0, 0.0, 6.0),
+        DVec3::ZERO,
+        DVec3::Y,
+        Camera::fov_y_from_horizontal(60f64.to_radians(), size),
+        size,
+    );
+
+    let mut scene = Scene::new();
+    let mut res = Resources::new();
+    // 两个半透明立方体（alpha = 0.5），重叠在同一屏幕位置。
+    for (z, color) in [
+        (1.0f64, glam::Vec4::new(0.9, 0.1, 0.1, 0.5)), // 近处：红
+        (-1.0, glam::Vec4::new(0.1, 0.1, 0.9, 0.5)),   // 远处：蓝
+    ] {
+        let mat = res.add_material(Material::Phong(render_core::PhongMaterial {
+            ambient: [0.0; 4],
+            diffuse: color.to_array(),
+            specular: [0.0; 4],
+            emissive: [0.0; 4],
+            shininess: 1.0,
+            ..Default::default()
+        }));
+        let geo = res
+            .add_geometry(Geometry {
+                material: mat,
+                ..render_core::unit_cube()
+            })
+            .expect("合法");
+        scene.add(Node {
+            local_transform: glam::DMat4::from_translation(DVec3::new(0.0, 0.0, z)),
+            payload: Some(Payload::Geometry(geo)),
+            radius: render_core::unit_cube().bounding_radius(),
+            ..Default::default()
+        });
+    }
+
+    let px = render_to_buffer(&device, &queue, &scene, &res, &camera, size);
+    let i = ((size.1 / 2 * size.0 + size.0 / 2) * 4) as usize;
+    let (r, g, b) = (px[i], px[i + 1], px[i + 2]);
+    eprintln!("中心像素 = ({r}, {g}, {b})");
+
+    // 两个半透明体叠加，颜色应该混合（不是纯红也不是纯蓝）。
+    //
+    // 实测标定（`alpha = 0.5`，红 `(0.9,0.1,0.1)` 近、蓝 `(0.1,0.1,0.9)` 远）：
+    //
+    // | 桶内排序 | 中心像素 | B |
+    // | --- | --- | --- |
+    // | `Descending`（正确：远→近）| `(115, 52, 92)` | **92** |
+    // | `Ascending`（错误：近→远）| `(113, 51, 58)` | **58** |
+    //
+    // 差异体现在 **B 通道**：正确顺序下先画的蓝被后画的红按 0.5 混合，
+    // 残留 0.5*0.9 + ... ≈ 高；反了就只剩 0.25 左右。
+    //
+    // 判据取 `b >= 75`：正确 92、错误 58，中间留足余量。
+    // 早先用 `r > b + 20`（113 > 78）**两种顺序都能通过**，抓不住 bug。
+    assert!(
+        b >= 75,
+        "中心像素 B={b} 太小（完整像素 ({r},{g},{b})）。\
+         正确顺序（先远蓝、后近红）下 B 应 >= 75；实测 92 正确 / 58 反了。\
+         若 B 偏小说明透明桶画成了近到远"
+    );
+    // 也应该有红色参与（纯蓝说明近处那个根本没画）。
+    assert!(r > 80, "R={r} 太小，近处立方体可能没被绘制");
+}

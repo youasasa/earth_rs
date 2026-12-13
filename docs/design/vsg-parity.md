@@ -222,9 +222,9 @@ RecordTraversal 遍历 → 填 bins → record 成 CommandBuffers
 
 每完成一个阶段，回来在对应行打勾，并写明「对齐到 VSG 的哪个文件/类」。
 
-- [ ] A. `Command` trait + `CommandBuffer`（含不依赖 wgpu 的抽象）
-- [ ] B. `StateGroup` 节点 + `State` 栈
-- [ ] C. `Material` → `BindDescriptorSet` 命令
-- [ ] D. 遍历时视锥剔除（`boundingSphere`）
-- [ ] E. `Light` 作为场景节点
-- [ ] F. `bins` 深度排序桶
+- [x] A. `Command` trait + `CommandBuffer` → `crates/render-core/src/command.rs`，逐项对应 `vsg::commands::*`
+- [x] B. `StateGroup` 节点 + `State` 栈 → `crates/render-core/src/scene.rs`
+- [x] C. `Material` → `BindDescriptorSet` 命令
+- [x] D. 遍历时视锥剔除 → `Scene::visible_geometries_culled` + `Camera::sphere_visible`，对应 `vsg::CullGroup`
+- [x] E. `Light` 作为场景节点 → `Payload::Light` + `Scene::collect_lights`，对应 `vsg::DirectionalLight`/`vsg::AmbientLight`
+- [x] F. `bins` 深度排序桶 → `crates/render-core/src/bins.rs`，逐行对照 `include/vsg/nodes/Bin.h` + `src/vsg/nodes/Bin.cpp`

@@ -71,13 +71,23 @@ pub struct SceneRenderer {
     sample_count: u32,
     /// 当前尺寸。
     size: (u32, u32),
-    /// 通用管线（带深度测试）。
+    /// **不透明管线**（带深度测试 + 深度写入，`BlendState::REPLACE`）。
     pipeline: wgpu::RenderPipeline,
+    /// **透明管线**（alpha 混合，**不写深度**）。
+    ///
+    /// 混合参数与 VSG `ColorBlendState` 一致；见 `create_scene_pipeline`
+    /// 调用处的注释。
+    transparent_pipeline: wgpu::RenderPipeline,
     /// 共享的绑定组布局（每个物体的 bind group 都用它创建）。
     frame_bgl: wgpu::BindGroupLayout,
 
     /// 已上传的几何缓存（按 `render_core::Handle`）。
     uploaded: std::collections::HashMap<Handle, UploadedMesh>,
+    /// **渲染桶**（对齐 VSG `RecordTraversal` 的 `bins`）。
+    ///
+    /// 不透明进 `BIN_OPAQUE`（不排序），透明进 `BIN_TRANSPARENT`
+    /// （从远到近）。每帧 `clear` 后重新填——桶本身和排序设置保留复用。
+    bins: render_core::bins::Bins,
     /// 统计：本帧绘制调用数。
     pub draw_calls: u32,
     /// 统计：本帧三角形数。
@@ -308,7 +318,16 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     // 环境光乘材质的 ambient 反射色（不同材质对环境光的响应不同）。
     let color = base * (ambient * mat_ambient + direct) + specular + rim + emissive;
-    return vec4<f32>(color, 1.0);
+
+    // 输出材质的 alpha，不是写死 1.0。
+    // 混合公式 src_alpha*src + (1-src_alpha)*dst 在源 alpha 恒为 1 时
+    // 退化成 REPLACE，于是排序和混合都看不出区别。
+    //
+    // 取 diffuse.a 与 emissive.a 的较大者：Material::unlit 把颜色只放进
+    // emissive（diffuse 全 0，照 VSG 做法），只看 diffuse.a 会让所有
+    // 无光照材质变成全透明。Rust 侧 PhongMaterial::alpha() 用同样的规则。
+    let out_alpha = max(frame.mat_diffuse.a, frame.mat_emissive.a);
+    return vec4<f32>(color, out_alpha);
 }
 "#;
 
@@ -369,6 +388,64 @@ impl SceneRenderer {
                 topology: PrimitiveTopology::TriangleList,
                 cull: CullMode::Back,
             },
+            // 不透明：直接覆盖（`BlendState::REPLACE`）。
+            None,
+        );
+
+        // **透明管线**：alpha 混合，且**关掉深度写入**。
+        //
+        // 混合参数逐项照抄 VSG `ColorBlendState::configureAttachments(true)`
+        // （`src/vsg/state/ColorBlendState.cpp`）：
+        //
+        // ```cpp
+        // srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+        // dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        // colorBlendOp        = VK_BLEND_OP_ADD;
+        // srcAlphaBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+        // dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;      // <- 注意：不是 ONE_MINUS_SRC_ALPHA
+        // alphaBlendOp        = VK_BLEND_OP_ADD;
+        // ```
+        //
+        // **alpha 通道用 `ZERO` 而不是 `ONE_MINUS_SRC_ALPHA`**：多个透明面
+        // 叠加时 alpha 不累加（保持源 alpha），这是 VSG 的选择。wgpu 的
+        // `PREMULTIPLIED_ALPHA_BLENDING` 里 alpha 用的是
+        // `ONE_MINUS_SRC_ALPHA`，**两者不同**，不能直接拿来用。
+        //
+        // 关深度写入的原因：透明面之间不应该互相遮挡（先画远的、
+        // 后画近的，靠混合累出正确结果）。深度**测试**保留——透明面
+        // 仍要被不透明物体遮挡。
+        // **关掉深度写入**：透明面之间不该互相遮挡。
+        // 深度**测试**保留——透明面仍要被不透明物体挡住。
+        let mut transparent_depth = DepthState::reverse_z();
+        transparent_depth.write = false;
+        let transparent_pipeline = create_scene_pipeline(
+            device,
+            &layout,
+            color_format,
+            sample_count,
+            RenderPipelineDesc {
+                label: "scene-transparent",
+                shader: SCENE_WGSL.to_string(),
+                vs_entry: "vs_main".into(),
+                fs_entry: "fs_main".into(),
+                vertex_layout: RawVertex::layout(),
+                color_format: our_format,
+                depth: transparent_depth,
+                topology: PrimitiveTopology::TriangleList,
+                cull: CullMode::Back,
+            },
+            Some(wgpu::BlendState {
+                color: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::SrcAlpha,
+                    dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                    operation: wgpu::BlendOperation::Add,
+                },
+                alpha: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::SrcAlpha,
+                    dst_factor: wgpu::BlendFactor::Zero,
+                    operation: wgpu::BlendOperation::Add,
+                },
+            }),
         );
 
         let mut s = Self {
@@ -380,6 +457,8 @@ impl SceneRenderer {
             pipeline,
             frame_bgl,
             uploaded: std::collections::HashMap::new(),
+            bins: render_core::bins::default_bins(),
+            transparent_pipeline,
             draw_calls: 0,
             triangles: 0,
         };
@@ -587,25 +666,82 @@ impl SceneRenderer {
             })
             .unwrap_or([0.16, 0.18, 0.22, 1.0]);
 
-        // 先把所有可见几何上传（借用问题：先收集句柄列表）。
-        // 注意带着 `world` 矩阵——每个物体的 model 不同。
-        // **带视锥剔除的遍历**（对齐 VSG RecordTraversal 的剔除）。
+        // **带视锥剔除的遍历 + 填 bins**（对齐 VSG `RecordTraversal`）。
         //
-        // 地球引擎里几千个瓦片中通常只有十几个在视锥内，不剔除会卡死。
+        // VSG 的流程：
+        //   遍历（顺手剔除） → `addToBin` 塞进桶 → 桶内排序 → 按桶号录制
+        //
+        // 为什么分桶而不是全局排一次：
+        // - 不透明顺序不影响正确性（深度测试处理），排序是纯开销
+        // - **透明必须从远到近**，否则 alpha 混合结果错
+        // - 不透明必须先于透明画
         let visible = scene.visible_geometries_culled(camera);
-        // draw 项：(网格句柄, model 矩阵, 材质)
-        let mut draw_list: Vec<(Handle, [[f32; 4]; 4], render_core::PhongMaterial)> =
+        self.bins.clear();
+        let eye = camera.eye;
+        // `(线性下标 -> (几何句柄, 材质))`。Bin 里存下标当 payload，
+        // 排序后按下标取回——避免 Bin 依赖 PhongMaterial 这种上层类型。
+        let mut payload: Vec<(Handle, render_core::PhongMaterial)> =
             Vec::with_capacity(visible.len());
-        for (_, geo_handle, world) in &visible {
-            if let Some(geo) = resources.geometry(*geo_handle)
-                && self.ensure_uploaded(device, *geo_handle, geo).is_some()
-            {
-                // 取几何的材质；缺失时用 VSG 默认值（diffuse 是 0.9）。
-                let mat = resources
-                    .material(geo.material)
-                    .and_then(|m| m.as_phong().copied())
-                    .unwrap_or_default();
-                draw_list.push((*geo_handle, world.as_mat4().to_cols_array_2d(), mat));
+
+        for (node_h, geo_handle, world) in &visible {
+            let Some(geo) = resources.geometry(*geo_handle) else {
+                continue;
+            };
+            if self.ensure_uploaded(device, *geo_handle, geo).is_none() {
+                continue;
+            }
+            // 缺失时用 VSG 默认材质（diffuse 0.9）。
+            let mat = resources
+                .material(geo.material)
+                .and_then(|m| m.as_phong().copied())
+                .unwrap_or_default();
+
+            // **深度 = 相机到物体中心的距离**。
+            //
+            // VSG 用 `state->modelviewMatrixStack.top()` 变换后的 `-z`
+            // （见 `Bin::add`）。对单个物体，欧氏距离与 `-z` 的排序结果
+            // 一致；对球面分布的场景（地球瓦片）欧氏距离更稳。
+            let center = world.w_axis.truncate();
+            let depth = (center - eye).length();
+
+            // 透明判据：`alpha() < 1`（`diffuse.a` 与 `emissive.a` 取大）。
+            //
+            // 不能用 `mat.diffuse[3]`：`Material::unlit` 的 diffuse 全 0
+            // （颜色只在 emissive），会被误判成透明。
+            let bin_no = if mat.alpha() < 1.0 {
+                render_core::bins::BIN_TRANSPARENT
+            } else {
+                render_core::bins::BIN_OPAQUE
+            };
+
+            let slot = payload.len() as u64;
+            payload.push((*geo_handle, mat));
+            self.bins
+                .get_mut(bin_no)
+                .expect("default_bins 里应有这两个桶")
+                .add_with_payload(world.as_mat4().to_cols_array_2d(), depth, *node_h, slot);
+        }
+
+        // **按桶号升序、桶内已排好序**，按桶分组成多个绘制批次。
+        //
+        // 每个桶对应一条管线：
+        // - `BIN_OPAQUE`     → 不透明管线（REPLACE，写深度）
+        // - `BIN_TRANSPARENT`→ 透明管线（alpha 混合，不写深度）
+        //
+        // 分成「批次」而不是一个扁平列表，是因为不同桶要用不同管线，
+        // 中途要 `set_pipeline` 切一次。
+        let mut batches: Vec<DrawBatch> = Vec::with_capacity(self.bins.len());
+        for bin in self.bins.iter_mut() {
+            let is_transparent = bin.bin_number == render_core::bins::BIN_TRANSPARENT;
+            let mut items = Vec::with_capacity(bin.len());
+            for (matrix, _node, slot) in bin.sort() {
+                let Some((h, mat)) = payload.get(slot as usize) else {
+                    continue;
+                };
+                items.push((*h, matrix, *mat));
+            }
+            if !items.is_empty() {
+                batches.push((is_transparent, items));
             }
         }
 
@@ -635,27 +771,29 @@ impl SceneRenderer {
         //
         // 在 pass 记录期间调 `queue.write_buffer` 是不行的：写入会被推迟
         // 到 submit 之前，所有 draw 都读到最后一次写入的值。
-        for (handle, model, mat) in &draw_list {
-            if let Some(mesh) = self.uploaded.get(handle) {
-                let uniform = FrameUniform {
-                    mvp: (vp * glam::Mat4::from_cols_array_2d(model)).to_cols_array_2d(),
-                    model: *model,
-                    eye: [
-                        camera.eye.x as f32,
-                        camera.eye.y as f32,
-                        camera.eye.z as f32,
-                        1.0,
-                    ],
-                    sun_direction: [sun_dir[0], sun_dir[1], sun_dir[2], 0.0],
-                    sun_color: [sun_color.x, sun_color.y, sun_color.z, sun_color.w],
-                    ambient,
-                    mat_ambient: mat.ambient,
-                    mat_diffuse: mat.diffuse,
-                    mat_specular: mat.specular,
-                    mat_emissive: mat.emissive,
-                    mat_params: [mat.shininess, mat.alpha_mask, mat.alpha_mask_cutoff, 0.0],
-                };
-                queue.write_buffer(&mesh.frame_buffer, 0, bytemuck::bytes_of(&uniform));
+        for (_is_transparent, items) in &batches {
+            for (handle, model, mat) in items {
+                if let Some(mesh) = self.uploaded.get(handle) {
+                    let uniform = FrameUniform {
+                        mvp: (vp * glam::Mat4::from_cols_array_2d(model)).to_cols_array_2d(),
+                        model: *model,
+                        eye: [
+                            camera.eye.x as f32,
+                            camera.eye.y as f32,
+                            camera.eye.z as f32,
+                            1.0,
+                        ],
+                        sun_direction: [sun_dir[0], sun_dir[1], sun_dir[2], 0.0],
+                        sun_color: [sun_color.x, sun_color.y, sun_color.z, sun_color.w],
+                        ambient,
+                        mat_ambient: mat.ambient,
+                        mat_diffuse: mat.diffuse,
+                        mat_specular: mat.specular,
+                        mat_emissive: mat.emissive,
+                        mat_params: [mat.shininess, mat.alpha_mask, mat.alpha_mask_cutoff, 0.0],
+                    };
+                    queue.write_buffer(&mesh.frame_buffer, 0, bytemuck::bytes_of(&uniform));
+                }
             }
         }
 
@@ -690,19 +828,35 @@ impl SceneRenderer {
             multiview_mask: None,
         });
 
-        pass.set_pipeline(&self.pipeline);
-        for (handle, _, _) in &draw_list {
-            if let Some(mesh) = self.uploaded.get(handle) {
-                pass.set_bind_group(0, &mesh.bind_group, &[]);
-                pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
-                pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..mesh.index_count, 0, 0..1);
-                self.draw_calls += 1;
-                self.triangles += mesh.index_count / 3;
+        // **按批次切换管线**：先不透明、后透明（桶号升序已保证）。
+        for (is_transparent, items) in &batches {
+            pass.set_pipeline(if *is_transparent {
+                &self.transparent_pipeline
+            } else {
+                &self.pipeline
+            });
+            for (handle, _, _) in items {
+                if let Some(mesh) = self.uploaded.get(handle) {
+                    pass.set_bind_group(0, &mesh.bind_group, &[]);
+                    pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+                    pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+                    self.draw_calls += 1;
+                    self.triangles += mesh.index_count / 3;
+                }
             }
         }
     }
 }
+
+/// 一个绘制批次：`(是否透明, 该桶里排好序的绘制项)`。
+///
+/// 按桶分组是因为不同桶要用**不同的管线**（不透明 REPLACE / 透明混合），
+/// 录制时要中途 `set_pipeline`。
+type DrawBatch = (
+    bool,
+    Vec<(Handle, [[f32; 4]; 4], render_core::PhongMaterial)>,
+);
 
 /// 用我们的描述结构创建 wgpu 管线。
 ///
@@ -715,6 +869,7 @@ fn create_scene_pipeline(
     color_format: wgpu::TextureFormat,
     sample_count: u32,
     desc: RenderPipelineDesc,
+    blend: Option<wgpu::BlendState>,
 ) -> wgpu::RenderPipeline {
     // **必须包 error scope**。管线创建失败时错误只走 error scope，
     // 返回值是个「无效管线」，症状是「画面全黑且不报错」（v1 实测）。
@@ -768,7 +923,7 @@ fn create_scene_pipeline(
             entry_point: Some(&desc.fs_entry),
             targets: &[Some(wgpu::ColorTargetState {
                 format: color_format,
-                blend: Some(wgpu::BlendState::REPLACE),
+                blend: Some(blend.unwrap_or(wgpu::BlendState::REPLACE)),
                 write_mask: wgpu::ColorWrites::ALL,
             })],
             compilation_options: Default::default(),

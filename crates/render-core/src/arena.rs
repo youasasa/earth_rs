@@ -49,6 +49,21 @@ impl Handle {
     pub fn is_invalid(&self) -> bool {
         *self == Handle::INVALID
     }
+
+    /// 由下标和世代直接构造。
+    ///
+    /// # 为什么要暴露这个
+    ///
+    /// VSG 的 `Bin::Element` 存裸的 `const Node*`；这里为了不引入生命周期
+    /// 直接把 `Handle` 存进 `Bin`。而 `Bin` 还要能被测试单独构造
+    /// （不需要先建 `Arena`），所以要能直接造句柄。
+    ///
+    /// **生产代码里不要用**——句柄应该只由 `Arena::add` 产出，否则可能
+    /// 造出指向空洞槽位的句柄。
+    #[doc(hidden)]
+    pub fn from_index_generation(index: u32, generation: u32) -> Self {
+        Self { index, generation }
+    }
 }
 
 /// 资源池。
