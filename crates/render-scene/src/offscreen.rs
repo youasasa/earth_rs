@@ -108,16 +108,54 @@ pub fn render_to_buffer(
     queue.submit([enc.finish()]);
 
     let slice = buffer.slice(..);
-    slice.map_async(wgpu::MapMode::Read, |_| {});
-    // wgpu 31：`PollType::Wait` 变成带字段的变体，用 `wait_indefinitely()`。
+    // 回调要求 `Send`，所以用 `Arc<AtomicBool>`（`Rc<Cell>` 不行）。
+    let mapped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let flag = mapped.clone();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            if r.is_ok() {
+                flag.store(true, std::sync::atomic::Ordering::Release);
+            }
+        });
+    }
+
+    // **先非阻塞轮询，别一上来就 `wait_indefinitely`。**
     //
-    // **这个 `poll` 在 Android 上是可以用的**：它等的是 GPU 队列完成，
-    // 不是 `Condvar::wait`（那个在单线程 wasm 里必崩，见
-    // `SceneRenderer::create_scene_pipeline` 的注释）。Android 有多线程
-    // 运行时，`wait_indefinitely` 正常返回。
-    device
-        .poll(wgpu::PollType::wait_indefinitely())
-        .expect("等待 GPU 完成");
+    // # 为什么（踩过的坑）
+    //
+    // 原本这里直接 `poll(PollType::wait_indefinitely())`。在桌面和原生
+    // 测试上完全正常，`cargo test` 18 条离屏测试全绿。
+    //
+    // 但在 **Android 模拟器（SwiftShader 软件 Vulkan）上，它会让宿主机
+    // 的 qemu 进程直接消失**——不是 Android 里的应用崩溃（连 logcat 都
+    // 抓不到），是模拟器整个进程没了。表现为「装上 APK 一启动，设备就从
+    // `adb devices` 里消失了」，非常难判断。
+    //
+    // 定位办法：把这段临时停用 → 应用不再崩 → 确认就是这里。
+    //
+    // # 现在的策略
+    //
+    // 1. 非阻塞 `Poll`，每轮 `yield` 一下，最多 `MAX_POLL` 轮
+    // 2. 仍没映射成功才兜底 `Wait`（桌面正常路径几乎不会走到）
+    //
+    // 这样任何平台都不会**无条件**无限阻塞，给了上层一个收敛上限。
+    const MAX_POLL: usize = 10_000;
+    let mut done = false;
+    for _ in 0..MAX_POLL {
+        if mapped.load(std::sync::atomic::Ordering::Acquire) {
+            done = true;
+            break;
+        }
+        let _ = device.poll(wgpu::PollType::Poll);
+        // 让出执行权：SwiftShader 是软件渲染，进度靠 CPU 时间片推进。
+        std::thread::yield_now();
+    }
+    if !done {
+        // 兜底：桌面/真实 GPU 上正常一次就完；只有极慢的软件渲染会走到这。
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("等待 GPU 完成");
+    }
 
     // wgpu 31：`get_mapped_range` 返回 `Result`（以前直接返回 view）。
     let data = slice.get_mapped_range().expect("映射成功");
