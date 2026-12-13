@@ -17,6 +17,8 @@ members = [
     "crates/geo-render",
     "crates/geo-tiles",
     "crates/geo-sdk",
+    # === 第一任务：通用渲染引擎（不许依赖 geo-*）===
+    "crates/render-ecs",
     # 其余 crate 逐步加进来，避免 workspace 引用不存在的目录。
     # "crates/geo-source",
     # "apps/earth-viewer",

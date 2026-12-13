@@ -64,17 +64,37 @@
 ## 准则 6：架构借鉴 rocky，行为对标 Cesium
 
 `E:\myself\project\rust\temp\rocky-main`（C++/VSG 的 3D 地理引擎）是本项目
-**架构**上的参照。Cesium 定「做到什么效果」，rocky 定「怎么组织代码」。
+**架构**上的参照。Cesium 定「做到什么效果」，rocky/VSG 定「怎么组织代码」。
+
+### 任务优先级（用户明确要求，2026-12-13）
+
+1. **第一任务：全方位跨平台的通用渲染引擎**（对标 **VSG**）
+2. **第二任务：基于该引擎的 GIS 系统**（对标 **rocky**）
+
+**这是依赖关系，不是同一个东西的两部分。** 证据：rocky 的 `vcpkg.json` 里
+`vsg` 是一条 `dependency`，`supports: !(x86|wasm32)` —— VSG 完全不知道
+「地理」是什么，rocky 依赖它来实现地理。
+
+**由此推出的硬约束**：
+
+- 渲染引擎的 crate（`render-*`）**不许出现任何地理概念**：不得 import
+  `geo-core`，不得出现 `TileKey` / `Profile` / 经纬度 / 墨卡托。
+- 判断标准：**换一个非地理应用（画盒子、glTF 查看器）能不能一行不改地用？**
+  不能就说明渲染层里混进了地理概念。
+- 地理概念只允许出现在 `geo-*` 里；`geo-gis` 负责把瓦片翻译成通用的
+  场景节点 / 几何 / 材质。
 
 ### 分工
 
 | 参照 | 决定什么 | 例 |
 | --- | --- | --- |
 | **Cesium** | 外部行为：屏幕上的结果、交互手感、默认值 | 拖 200 px 转多少度、SSE 公式、LOD 层级 |
-| **rocky** | 内部分层：模块边界、数据模型、调度流程、生命周期 | Map/Layer 分离、TileKey 带 Profile、ECS 驱动 |
+| **rocky** | GIS 层的内部分层：数据模型、调度流程、生命周期 | Map/Layer 分离、TileKey 带 Profile |
+| **VSG** | 渲染引擎的组织：场景图、节点、几何、GPU 抽象 | `vsg::Node` / `Geometry` / `Device` |
+| **entt** | ECS 组件模型 | Entity=ID、Component=纯数据、System=纯逻辑 |
 
 **判据**：用户能"看见"的差异 → 找 Cesium；只有开发者能"看见"的差异
-（耦合、重复、状态机混乱）→ 找 rocky。
+（耦合、重复、状态机混乱）→ 找 rocky / VSG。
 
 ### 必须对齐的 rocky 设计
 
@@ -90,13 +110,34 @@
 - **`TileKey` 体系贯穿全链条**：缓存、LOD 遍历、数据源请求、渲染提交
   都用同一个 `TileKey`，不做坐标换算（换算只发生在**边界**：拼 URL 时）。
 
+### 必须对齐的 ECS 设计（rocky `src/rocky/ecs/`）
+
+rocky 用 `entt` 做 ECS，组件清单在 `ECS.h`：`Transform` / `Line` /
+`Polygon` / `Label` / `Mesh` / `Model` / `Decal` / `TerrainAnchor` /
+`Visibility` / `Highlight` / `Declutter` / `PixelScale` / `Optics`。
+
+**核心思想：组合而非继承。** 一个对象要「贴地」就挂 `TerrainAnchor`，
+要「远距离简化」就挂 `LOD`，不需要为每种组合写子类。
+
+本项目的 ECS 放 `render-ecs`，对标 `entt`：
+- Entity 只是索引 ID（不是对象）
+- Component 是纯数据 struct，无方法
+- System 是纯函数，按「拥有哪组组件」筛选实体
+
+**注意 Rust 的代价**：workspace 是 `unsafe_code = deny`，所以不能用
+`bevy_ecs` 那种 `Any` + 向下转型。用「索引 + `Vec<Option<T>>` 组件池」
+实现，牺牲少量性能换零 unsafe。
+
 ### 借鉴时的纪律
 
 - **不照抄 C++ 语法**，抄的是**职责划分和对象边界**。Rust 有所有权和
   trait，能表达得更严格（例：`Profile` 用枚举 + trait object 而非继承）。
-- 参考 rocky 时**先读再写**：涉及某个概念（Profile、Layer、ECS）就先
-  打开对应 `.h` 看它的字段和契约，不许凭"大概是这样"。
-- 每个模块落地时在注释里写清**对应 rocky 的哪个文件**，方便回头对照。
+- 参考 rocky/VSG 时**先读再写**：涉及某个概念（Profile、Layer、ECS、
+  Node、Geometry）就先打开对应 `.h` 看它的字段和契约，不许凭"大概是这样"。
+- 每个模块落地时在注释里写清**对应 rocky/VSG 的哪个文件**，但**引用必须
+  名副其实**：写了「对应 xxx.h」就必须真的对齐它的机制，不许只抄接口形状。
+  （自查教训：v2 里有 32 处「对应 rocky xxx.h」，但 ECS 一行没写，
+  属于"贴标签"。）
 
 ---
 

@@ -1,0 +1,14 @@
+[package]
+name = "render-ecs"
+description = "ECS：Entity 只是 ID，Component 只是数据，System 只是逻辑。对标 entt。"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+glam.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true
