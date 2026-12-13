@@ -962,3 +962,126 @@ fn 高光锐利度生效() {
     );
     assert!(wide > 0, "低 shininess 时应有亮像素");
 }
+
+/// **背光面之间必须有亮度差**（否则棱线消失，看起来像一块纯色板）。
+///
+/// # 这条测试的来历
+///
+/// 用户实测截图：立方体转到某个角度时是一块**纯平深褐色菱形**，看不出
+/// 是立方体。查出来是环境光用半球模型 `hemi = 0.5 + 0.5 * n.y`：
+///
+/// **所有竖直面（n.y == 0）的 hemi 都是 0.5**，所以 `-X` 和 `-Z` 两个
+/// 背光面的环境光**完全相同**（实测都是 `(0.11, 0.115, 0.13)`），棱线
+/// 消失。
+///
+/// 修法：加一盏主光反侧的**补光**（`fill_dir = (-0.63, -0.26, -0.73)`），
+/// 让背光面按各自法线得到不同的补光量。
+///
+/// # 判据
+///
+/// 相机放在「三个背光面朝向自己」的位置（即从 `(-1,-1,-1)` 方向看），
+/// 采样三个面各一点，**亮度必须两两不同且差异 > 8**。
+///
+/// 修复前 `-X` 与 `-Z` 完全相等（差 0），修复后差约 20。
+#[test]
+fn 背光面之间要能分清() {
+    let Some((device, queue)) = try_device() else {
+        return;
+    };
+    let size = (192u32, 192u32);
+    // 从三个背光面的公共方向看：相机在 (-1,-1,-1) 方向。
+    let camera = Camera::new(
+        DVec3::new(-3.0, -2.4, -3.0),
+        DVec3::ZERO,
+        DVec3::Y,
+        Camera::fov_y_from_horizontal(70f64.to_radians(), size),
+        size,
+    );
+
+    let mut scene = Scene::new();
+    let mut res = Resources::new();
+    // 用**默认材质**（不是 unlit），且用高 diffuse 让差异明显。
+    let mat = res.add_material(Material::solid(glam::Vec4::new(0.9, 0.88, 0.85, 1.0)));
+    let geo = res
+        .add_geometry(Geometry {
+            material: mat,
+            ..render_core::unit_cube()
+        })
+        .expect("立方体合法");
+    scene.add(Node {
+        payload: Some(Payload::Geometry(geo)),
+        ..Default::default()
+    });
+
+    let px = render_to_buffer(&device, &queue, &scene, &res, &camera, size);
+    let w = size.0 as usize;
+    let h = size.1 as usize;
+    let at = |x: usize, y: usize| -> [u8; 3] {
+        let i = (y * w + x) * 4;
+        [px[i], px[i + 1], px[i + 2]]
+    };
+    let luma = |c: [u8; 3]| 0.299 * c[0] as f32 + 0.587 * c[1] as f32 + 0.114 * c[2] as f32;
+
+    // **自动找立方体的像素区域**，不手挑坐标。
+    //
+    // 早先按百分比猜了三个点，全落在背景上（机位变了就失效）。
+    // 改成先扫出非背景的包围盒，再在盒内取三个不同位置。
+    let bg = at(1, 1);
+    let is_bg = |p: [u8; 3]| -> bool {
+        (p[0] as i32 - bg[0] as i32).abs()
+            + (p[1] as i32 - bg[1] as i32).abs()
+            + (p[2] as i32 - bg[2] as i32).abs()
+            < 10
+    };
+    let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0usize, 0usize);
+    for y in 0..h {
+        for x in 0..w {
+            if !is_bg(at(x, y)) {
+                x0 = x0.min(x);
+                y0 = y0.min(y);
+                x1 = x1.max(x);
+                y1 = y1.max(y);
+            }
+        }
+    }
+    assert!(x1 > x0 && y1 > y0, "画面里找不到立方体");
+    // 包围盒内取三个点：左中、下中、右上（对应 -X / -Y / -Z 三面的方位）。
+    let pick = |fx: f32, fy: f32| -> [u8; 3] {
+        let x = (x0 as f32 + (x1 - x0) as f32 * fx) as usize;
+        let y = (y0 as f32 + (y1 - y0) as f32 * fy) as usize;
+        at(x.min(w - 1), y.min(h - 1))
+    };
+    let a = pick(0.22, 0.50); // -X 面（左侧）
+    let b = pick(0.50, 0.80); // -Y 面（下侧）
+    let c = pick(0.75, 0.28); // -Z 面（右上）
+    eprintln!("三个背光面采样: {a:?} {b:?} {c:?}");
+    let (la, lb, lc) = (luma(a), luma(b), luma(c));
+
+    // 三个点必须都在立方体上（不是背景）。
+    let bg = at(1, 1);
+    for (name, p, l) in [("-X", a, la), ("-Y", b, lb), ("-Z", c, lc)] {
+        let d = (p[0] as i32 - bg[0] as i32).abs()
+            + (p[1] as i32 - bg[1] as i32).abs()
+            + (p[2] as i32 - bg[2] as i32).abs();
+        assert!(
+            d > 8,
+            "{name} 采样点落在背景上了（{p:?} vs bg {bg:?}），调整坐标"
+        );
+        assert!(l > 10.0, "{name} 亮度 {l:.0} 太暗，可能是采样点偏了");
+    }
+
+    // **两两之间必须有可辨差异**。
+    let pairs = [
+        ("-X", "-Z", la, lc),
+        ("-X", "-Y", la, lb),
+        ("-Z", "-Y", lc, lb),
+    ];
+    for (n1, n2, l1, l2) in pairs {
+        assert!(
+            (l1 - l2).abs() > 8.0,
+            "{n1} 与 {n2} 的亮度只差 {:.1}（{l1:.0} vs {l2:.0}）——\
+             棱线会消失，看起来像一块纯色板。检查补光是否生效",
+            (l1 - l2).abs()
+        );
+    }
+}

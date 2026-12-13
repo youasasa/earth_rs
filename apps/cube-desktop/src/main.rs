@@ -60,6 +60,13 @@ fn main() {
         .and_then(|i| args.get(i + 1))
         .cloned()
         .unwrap_or_else(|| "cube".to_string());
+    // `--orbit <帧数> <前缀>`：绕一圈截 N 张图，用来自查各角度下画得对不对。
+    let orbit = args.iter().position(|a| a == "--orbit").and_then(|i| {
+        Some((
+            args.get(i + 1)?.parse::<u32>().ok()?,
+            args.get(i + 2)?.clone(),
+        ))
+    });
 
     let event_loop = EventLoop::new().expect("创建事件循环");
     // 持续重绘：立方体在转，每帧都要画。
@@ -70,6 +77,7 @@ fn main() {
         frame_count: 0,
         no_msaa,
         scene_name,
+        orbit,
     };
     event_loop.run_app(&mut app).expect("事件循环运行");
 }
@@ -86,6 +94,8 @@ struct App {
     no_msaa: bool,
     /// 要加载的场景名（`--scene`）。
     scene_name: String,
+    /// `--orbit N 前缀`：绕一圈截 N 张（自查用）。
+    orbit: Option<(u32, String)>,
 }
 
 /// 有窗口之后的状态。
@@ -215,6 +225,28 @@ impl ApplicationHandler for App {
                 state.resize((new_size.width, new_size.height));
             }
             WindowEvent::RedrawRequested => {
+                // orbit 模式：每帧设一个固定 spin 并截一张，绕满一圈后退出。
+                if let Some((n, ref prefix)) = self.orbit {
+                    self.frame_count += 1;
+                    if self.frame_count < 8 {
+                        state.window.request_redraw();
+                        return;
+                    }
+                    let i = self.frame_count - 8;
+                    if i >= n {
+                        event_loop.exit();
+                        return;
+                    }
+                    // 绕一圈：spin 从 0 到 2π。
+                    let spin = i as f64 / n as f64 * std::f64::consts::TAU;
+                    state.set_spin(spin);
+                    state.render();
+                    let path = format!("{prefix}_{i:02}.png");
+                    state.save_screenshot(&path);
+                    state.window.request_redraw();
+                    return;
+                }
+
                 state.render();
                 // 截屏模式：等几帧让交换链稳定，然后存图退出。
                 if let Some(path) = self.screenshot.clone() {
@@ -422,6 +454,24 @@ impl State {
                     render_core::CameraController::new(self.home_eye, self.camera_target, DVec3::Y);
             }
             _ => {}
+        }
+    }
+
+    /// 设置自转角度（orbit 自查用）。
+    fn set_spin(&mut self, spin: f64) {
+        self.spin = spin;
+        self.apply_spin();
+    }
+
+    /// 把当前 `spin` 应用到所有自转节点。
+    fn apply_spin(&mut self) {
+        for &h in &self.spinners {
+            if let Some(node) = self.scene.get_mut(h) {
+                let base = node.local_transform.w_axis.truncate();
+                node.local_transform = DMat4::from_translation(base)
+                    * DMat4::from_rotation_y(self.spin)
+                    * DMat4::from_rotation_x(self.spin * 0.6);
+            }
         }
     }
 

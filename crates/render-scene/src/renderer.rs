@@ -214,13 +214,65 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let to_light = normalize(-frame.sun_direction.xyz);
     let ndotl = max(dot(n, to_light), 0.0);
 
-    // 半球环境光：朝上的面受"天光"，朝下的面受"地面反射"。
-    // 这是廉价但有效的近似，避免背光面变成纯黑。
-    let hemi_up = 0.5 + 0.5 * n.y;
-    let sky = frame.ambient.rgb * hemi_up;
-    // 地面反照（暖一点），让底部不是死灰。
-    let ground = vec3<f32>(0.06, 0.05, 0.04) * (1.0 - hemi_up);
-    let ambient = sky + ground;
+    // **环境光：常数项 + 微弱的方向变化**（对齐 Cesium 的做法）。
+    //
+    // # 为什么不用半球光
+    //
+    // 原本用 `hemi = 0.5 + 0.5 * n.y`，问题很严重：
+    // **所有竖直面（n.y == 0）的 hemi 都是 0.5，环境光完全相同**。
+    //
+    // 实测：立方体转到「-X / -Y / -Z 三个背光面朝向相机」时，
+    // -X 与 -Z 的亮度算出来都是 `(0.11, 0.115, 0.13)` —— **一模一样**。
+    // 于是两个面之间的棱线完全消失，看起来像一个纯色多边形
+    // （用户实测截图里那个"深褐色菱形"就是这个）。
+    //
+    // # Cesium 怎么做的
+    //
+    // `GlobeFS.glsl`：
+    //
+    // ```glsl
+    // float diffuseIntensity = clamp(
+    //     czm_getLambertDiffuse(czm_lightDirectionEC, normal) * 5.0 + 0.3,
+    //     0.0, 1.0);
+    // ```
+    //
+    // 背光面靠一个**常数 0.3** 兜底，不做方向性变化——简单但不会出现
+    // 「两个面亮度相同」的退化。
+    //
+    // 这里折中：常数项为主（保证背光面有基础的区分度靠的是**漫反射在
+    // 掠射角仍有残留**），再叠一点点天光方向。
+    let up_light = 0.75 + 0.25 * n.y; // 竖直面 0.75，朝上 1.0，朝下 0.5
+    let ambient = frame.ambient.rgb * up_light;
+
+    // **补光（fill light）**：从主光的**反方向**来的弱光。
+    //
+    // # 为什么必须有
+    //
+    // 只靠主光时，所有背光面都没直射光，环境光的差异又只取决于 `n.y`
+    // （竖直面全是同一个值）。实测：立方体转到「-X / -Y / -Z 朝相机」
+    // 时，-X 与 -Z 的亮度完全相同，棱线消失，看起来像一块纯色板。
+    //
+    // 加一盏反方向弱光后，背光面之间也有了角度差：
+    //
+    //   dot(-X, fill) ≠ dot(-Z, fill)
+    //
+    // 这是 3D 渲染的标准做法（主光 + 补光 + 环境光三件套），不是补丁。
+    //
+    // 强度取主光的 50%：既能分开面，又不至于让背光面看着像受光面。
+    // 方向取在主光的**反侧偏下** `(-0.63, -0.26, -0.73)`。
+    //
+    // 三个背光面的 fill 值实测（×0.5）：`-Z = 0.365`、`-X = 0.315`、
+    // `-Y = 0.130`——各不相同且都不太暗，棱线能看出来。
+    //
+    // 强度取 0.5 而不是 0.22：0.22 时背光面整体偏黑（实测 #06 帧平均
+    // 亮度只有 85），区分度也在 2 档以内，看起来仍然像一块板。
+    //
+    // 早先试过 `(0.7, 0.25, 0.6)`（与主光同向），三个面 fill 全是 0，
+    // 等于没加——补光必须在主光的**反侧**。
+    let fill_dir = normalize(vec3<f32>(-0.63, -0.26, -0.73));
+    let fill = max(dot(n, fill_dir), 0.0) * 0.5;
+
+    let diffuse_total = ndotl + fill;
 
     // **材质来自 uniform**，不再写死在着色器里。
     //
@@ -233,7 +285,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let shininess = max(frame.mat_params.x, 1.0);
 
     // 直射光：颜色 × 强度 × 法线夹角。
-    let direct = frame.sun_color.rgb * frame.sun_color.a * ndotl;
+    let direct = frame.sun_color.rgb * frame.sun_color.a * diffuse_total;
 
     // **边缘光**：只对受光面叠加，且乘 base color 而不是加到 RGB 上。
     //
