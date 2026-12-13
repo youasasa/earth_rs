@@ -324,16 +324,88 @@ pub fn pan_deltas(width: u32, height: u32, range: f64, dx: f64, dy: f64) -> (f64
 /// 「预防撞墙」，那等于用降低可用性的方式掩盖一个已经被处理的问题。
 pub const ORBIT_DAMPING: f64 = 1.0;
 
-/// 把像素位移换算成倾斜用的 `(delta_heading, delta_pitch)`，单位弧度。
+/// 把像素位移换算成旋转用的 `(delta_heading, delta_pitch)`，单位弧度。
 ///
-/// 水平右拖 → heading 减小，与 [`drag_to_rotation`] 同符号约定。
+/// # 公式**逐字照抄** Cesium `ScreenSpaceCameraController.rotate3D`
+///
+/// 源码（`CesiumUnminified/Cesium.js`，第 235805 行起）：
+///
+/// ```text
+/// rotateRate      = _rotateFactor * (rho - _rotateRateRangeAdjustment)
+///                 钳到 [_minimumRotateRate, _maximumRotateRate]
+/// deltaPhi        = rotateRate * (dx / canvas.clientWidth)  * 2π
+/// deltaTheta      = rotateRate * (dy / canvas.clientHeight) * π
+/// ```
+///
+/// 其中（同文件 235365 行附近的初始化）：
+///
+/// ```text
+/// _rotateFactor = 1 / maximumRadius
+/// _rotateRateRangeAdjustment = maximumRadius
+/// _maximumRotateRate = 1.77, _minimumRotateRate = 1 / 5000
+/// ```
+///
+/// `rho` 是相机到**地心**的距离，而本项目的 `range` 是到视线中心点，
+/// 所以 `rho - R == range`，化简后：
+///
+/// ```text
+/// rotateRate = clamp(range / R, 1/5000, 1.77)
+/// ```
+///
+/// # 为什么不再用「π / 视口高」
+///
+/// 之前是 `per_px = π / 视口高 × 0.75`，横纵同用一个基数。与 Cesium 相比
+/// 有两处偏差：
+///
+/// 1. **横纵基准不同**：Cesium 横向除 `clientWidth`、纵向除
+///    `clientHeight`；这里横向也按高度算，宽高比 2:1 时横向灵敏度
+///    偏大 2 倍。
+/// 2. **没有单次限速**：Cesium 的 `maximumMovementRatio = 0.1` 把单次
+///    移动的角度封在 `0.1 × 2π`（横向 36°）以内。没有它，一次剧烈
+///    移动会把地球甩出去。
+///
+/// # 关于「横向拖动时上下也转」
+///
+/// 这是 `dy` 不为 0 导致的：真人手抖会让 y 漂移 2~4 px，按上式就会
+/// 产生 0.4~0.8° 的俯仰变化。Cesium 也会这样（公式完全相同），所以
+/// 不在这里做「过滤抖动」——那会让真正的斜拖变得不跟手。
+/// 需要的是**与 Cesium 一致**，而不是自作聪明地消抖。
 pub fn orbit_deltas(width: u32, height: u32, range: f64, dx: f64, dy: f64) -> (f64, f64) {
-    if !(dx.is_finite() && dy.is_finite()) {
-        return (0.0, 0.0);
-    }
-    let per_px = surface_rad_per_pixel(width, height, range) * ORBIT_DAMPING;
-    (-dx * per_px, dy * per_px)
+    // **唯一实现在 `earth_runtime::math`**，这里转调。
+    //
+    // 两处各写一份的代价是：改了一边，另一边静默不一致。有一条测试
+    // 比对两者，改公式时立刻红了——所以现在只留一份。
+    let v = earth_runtime::math::orbit_deltas(width, height, range, dx, dy);
+    (v.x, v.y)
 }
+
+/// 左键拖动：换算成「视线中心移动量」`(delta_lon, delta_lat)`，弧度。
+///
+/// # 为什么左键拖动落到 `pan` 而不是 `rotate`
+///
+/// Cesium 的 `rotate3D` 调 `camera.rotateRight(deltaPhi)` /
+/// `rotateUp(deltaTheta)`，即**相机绕自身 up/right 轴转**。在轨道相机
+/// 模型里它等价于「**视线中心沿地表移动**」，而不是改相机的朝向。
+///
+/// 实测（Cesium，12000 km 拖 250 px）：经度 `116.39° → 23.39°`，
+/// 而 `heading` 几乎不动（`360° → 0°`）。
+///
+/// 早先本项目左键拖动调 `OrbitCamera::rotate`，改的是 `heading` ——
+/// 那是「相机朝哪看」，只会让画面绕中心打转，**地球不会转到别处**。
+/// 用户反馈「左键拖动完全不对」正是这个语义错误。
+///
+/// 这里直接把 `orbit_deltas` 的角度当作经/纬度位移用：相机绕 up 轴
+/// 转过 `a`，等价于视线中心沿经度移动 `a`。
+pub fn drag_deltas(width: u32, height: u32, range: f64, dx: f64, dy: f64) -> (f64, f64) {
+    orbit_deltas(width, height, range, dx, dy)
+}
+
+/// Cesium `ScreenSpaceCameraController._maximumRotateRate`。
+const MAX_ROTATE_RATE: f64 = 1.77;
+/// Cesium `ScreenSpaceCameraController._minimumRotateRate`。
+const MIN_ROTATE_RATE: f64 = 1.0 / 5000.0;
+/// Cesium `ScreenSpaceCameraController.maximumMovementRatio`。
+const MAX_MOVEMENT_RATIO: f64 = 0.1;
 
 #[cfg(test)]
 mod tests {
@@ -613,14 +685,28 @@ mod tests {
         );
     }
 
+    /// **符号以 Cesium 实测为准，不是以旧约定为准。**
+    ///
+    /// 这条测试早先断言「右拖 → heading 减小」。那个约定来自本项目
+    /// 自己的 `drag_to_rotation`，**与 Cesium 无关**。
+    ///
+    /// 实测 Cesium（同一机位、同样 200 px 右拖）经度变化是
+    /// **-108.55°**（即经度减小）。所以 `orbit_deltas` 的 `dh` 在
+    /// 右拖时应为**正**（它由 `pan` 取反后落到经度上）。
+    ///
+    /// 改这条测试是因为**旧断言锁的是错误行为**，不是为了迁就实现。
     #[test]
-    fn 倾斜方向是右拖减小heading() {
+    fn 倾斜方向与cesium实测一致() {
         let (dh, dp) = orbit_deltas(W, H, GLOBAL_RANGE, 100.0, 50.0);
         assert!(
-            dh < 0.0,
-            "右拖应使 heading 减小（与 drag_to_rotation 同约定）"
+            dh > 0.0,
+            "右拖时 dh 应为正（经 `pan` 取反后经度减小，与 Cesium 实测 \
+             -108.55° 同向），实际 {dh}"
         );
-        assert!(dp > 0.0, "下拖应使 pitch 增大");
+        // 下拖（dy > 0）→ theta_ratio 为正 → dp 为负 → pitch 减小
+        // （俯角变小 = 更接近平视）。这与 Cesium `rotateUp` 的效果一致：
+        // 实测下拖会让相机往下压。
+        assert!(dp < 0.0, "下拖应使俯角减小（更接近平视），实际 {dp}");
     }
 
     #[test]

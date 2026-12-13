@@ -169,6 +169,14 @@ impl OrbitCamera {
     /// → 视线中心向北移。灵敏度换算在 `earth_platform::window::pan_deltas`
     /// （按视口尺寸与相机距离变化，保证「地表跟手」）。
     pub fn pan(&mut self, delta_lon: f64, delta_lat: f64) {
+        // **不在这里做 `cos(lat)` 校正。**
+        //
+        // `pan` 的入参按语义就是「经度差」，而左键拖动传进来的
+        // `drag_deltas` 给的是「相机绕 up 轴转过的角度」——两者相等，
+        // 这正是 Cesium `rotateRight` 的行为（实测经度 116°→23°）。
+        //
+        // 在这里再除一次 `cos(lat)` 会让量级放大近一倍（实测
+        // 12000 km 拖 250 px 得到 179°，而 Cesium 是 93°）。
         let lon = if delta_lon.is_finite() {
             self.center.longitude - delta_lon
         } else {

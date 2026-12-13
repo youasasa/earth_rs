@@ -85,7 +85,10 @@ impl TileLodConfig {
             max_level: 14,
             segments: TileSegments::default(),
             geometric_error_level0: 77067.3,
-            max_tiles: 1024,
+            // 与 `TileLodConfig::desktop` 保持一致：实测近景最多可见
+            // 52 张瓦片，256 已有 5 倍余量；而它是图集槽位数的下界，
+            // 取 1024 会把图集逼到「1024 槽 × 64px」的糊配置。
+            max_tiles: 256,
             atlas: Some(AtlasConfig::desktop()),
         }
     }

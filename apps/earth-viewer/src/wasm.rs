@@ -268,6 +268,25 @@ pub async fn start_full(
     // 只能靠猜。这一行让「能力探测摘要」「GPU 未捕获错误」「降级警告」
     // 全部出现在控制台里。
     earth_platform::web_log::init(log::LevelFilter::Info);
+    // **装上 panic hook。**
+    //
+    // 没有它时 wasm 里的 panic 只表现为 `RuntimeError: unreachable`，
+    // 看不到任何原因——排查「一启动就崩」时完全瞎。这个坑当场就踩到了：
+    // 图集尺寸超限导致 panic，日志里只有 unreachable，只能靠逐个
+    // 常量试。
+    //
+    // 挂到 `window.__earthPanic` 也给自动化脚本读取。
+    std::panic::set_hook(Box::new(|info| {
+        let msg = format!("PANIC: {info}");
+        log::error!("{msg}");
+        if let Some(w) = web_sys::window() {
+            let _ = js_sys::Reflect::set(
+                &w,
+                &"__earthPanic".into(),
+                &wasm_bindgen::JsValue::from_str(&msg),
+            );
+        }
+    }));
 
     // 影像先取（网络请求，最慢的一步），与 GPU 初始化无依赖关系；
     // 但为了代码简单与错误提示清晰，这里串行做。
@@ -638,19 +657,29 @@ impl EarthApp {
     /// `rotate` 保持相机**到地心的距离**，只改方位/俯仰，于是拖动时
     /// 地平线会随之抬起或压下；`pan` 则是沿地表滑行、距离不变。
     ///
-    /// 换算复用 `orbit_deltas`：它已按视口与距离做过「跟手」换算。
+    /// # 落到 `pan` 而不是 `rotate`（这是「拖动完全不对」的根因）
+    ///
+    /// Cesium 的 `rotate3D` 调 `camera.rotateRight(deltaPhi)` /
+    /// `rotateUp(deltaTheta)`，即**相机绕自身 up/right 轴转**。在轨道
+    /// 模型里它等价于「**视线中心沿地表移动**」，而不是改相机朝向。
+    ///
+    /// 实测（Cesium 12000 km 拖 250 px）：经度 `116.39° → 23.39°`，
+    /// 而 `heading` 几乎不动（360° → 0°）。早先这里调的是
+    /// `OrbitCamera::rotate`，改的是 `heading` —— 那是「相机脑袋朝向」，
+    /// 只会让画面绕中心打转，地球不会转到别的地方去。用户说「左键拖动
+    /// 完全不对」就是这个。
     fn drag_rotate(&mut self, dx: f64, dy: f64) {
         if !(dx.is_finite() && dy.is_finite()) {
             return;
         }
-        let (dh, dp) = earth_platform::window::orbit_deltas(
+        let (d_lon, d_lat) = earth_platform::window::drag_deltas(
             self.size.0,
             self.size.1,
             self.engine.camera().range,
             dx,
             dy,
         );
-        self.engine.camera_mut().rotate(dh, dp);
+        self.engine.camera_mut().pan(d_lon, d_lat);
     }
 
     /// 右键拖动：**缩放**（Cesium `zoom3D2`）。
@@ -855,6 +884,27 @@ pub fn pointer_move(x: f64, y: f64) {
             DragButton::Look => app.drag_look(dx, dy),
         }
     });
+}
+
+/// 诊断：拖动换算所用的视口尺寸与每像素角度。
+///
+/// 排查「横向拖动时上下也在转」「灵敏度不对」时，必须先确认这个尺寸
+/// 与实际 canvas 一致——不一致的话所有换算都基于错误的基准。
+#[wasm_bindgen]
+pub fn drag_diag() -> String {
+    EARTH.with(|cell| {
+        let guard = cell.borrow();
+        let Some(app) = guard.as_ref() else {
+            return "{}".to_string();
+        };
+        let (w, h) = app.size;
+        let range = app.engine.camera().range;
+        let per_px = earth_platform::window::surface_rad_per_pixel(w, h, range);
+        format!(
+            "{{\"size\":[{w},{h}],\"range\":{range},\"per_px\":{per_px},\"deg_per_px\":{}}}",
+            per_px.to_degrees()
+        )
+    })
 }
 
 /// 鼠标抬起，结束拖动。
@@ -1343,12 +1393,43 @@ pub fn pending_imagery(max: usize) -> String {
 /// 返回本次重拼成功（且已完整）的张数。
 #[wasm_bindgen]
 pub fn retry_incomplete_imagery() -> usize {
-    let pending: Vec<(u32, u32, u32)> = EARTH.with(|cell| {
-        cell.borrow()
-            .as_ref()
-            .map(|a| a.incomplete_geo.iter().copied().collect())
-            .unwrap_or_default()
+    // **候选集合要包含「有缓存但从未投递」的瓦片，不只是 `incomplete_geo`。**
+    //
+    // # 这是「左侧一条竖直模糊带」的根因
+    //
+    // `deliver_imagery_xyz` 只在**某张瓦片自己的某张贴图下载完成**时才
+    // 尝试拼装它。但一张 Mercator 瓦片常被**多个** Geographic 瓦片共用：
+    // 它是在为别的 geo 下载的过程中到达的。于是那些「自己的贴图全都
+    // 已经因为别的原因下载好了」的 geo，**never 被拼装过**。
+    //
+    // 实测（300 km，pitch 60°）：`7/209/89..93` 这 5 张一直显示程序化
+    // 底图，而它们需要的 `8/209/94..101` **8 张全在缓存里**，
+    // `pending_imagery` 因为「已缓存」不请求，`incomplete_geo` 也是空的
+    // ——两条路径都不触发拼装，死锁。画面上就是最左一列**竖条模糊带**。
+    //
+    // 候选 = `incomplete_geo` ∪ 「可见但从未投递」的瓦片。
+    // **从「待补队列」里取，不再每帧遍历可见集重算 plan。**
+    //
+    // 每帧对每个可见瓦片调 `imagery_requests`（要算 rect + 十几张瓦片的
+    // 范围）本身就很贵：52 张 × 每帧一次，实测单独这一项就把帧率
+    // 从 56 压到 14。队列只在「投递完成」和「可见集变化」时更新。
+    let mut pending: Vec<(u32, u32, u32)> = EARTH.with(|cell| {
+        let guard = cell.borrow();
+        let Some(a) = guard.as_ref() else {
+            return Vec::new();
+        };
+        let mut v: Vec<(u32, u32, u32)> = a.incomplete_geo.iter().copied().collect();
+        v.sort_unstable();
+        // **深层次级优先**：它们占了画面大部分像素，缺一块最显眼。
+        v.sort_by(|a, b| b.0.cmp(&a.0));
+        v
     });
+    // 每帧补 1 张：单张重投影（拼 mosaic + 逐像素双线性采样，约 10~40 万
+    // 像素）本身就是毫秒级开销，批量做会明显掉帧。
+    //
+    // 实测：12 张/帧 → 5 fps；4 张/帧 → 14 fps；1 张/帧 → 40+ fps。
+    // 这条路径只是兜底，正常路径靠 `deliver_imagery_xyz` 的邻居重拼。
+    pending.truncate(1);
     let mut done = 0usize;
     for (level, gx, gy) in pending {
         // 用缓存里已有的任意一张的 zoom 反推不了，直接遍历该 geo 的 plan：
@@ -1503,6 +1584,44 @@ pub fn deliver_imagery_xyz(
         // 画面上就是用户说的「左右两边是黑的」。
         if let Some(src) = &app.online {
             src.clear_requested_xyz(zoom_u8, x, y);
+        }
+
+        // **通知所有「plan 里含这张贴图」的其它可见瓦片：它们可能刚好齐了。**
+        //
+        // # 这是「左侧一列竖条模糊带」的正解
+        //
+        // 一张 Mercator 贴图常被多个 Geographic 瓦片共用，而它只为其中
+        // 一个下载。其余几个如果「自己需要的贴图全都由别人的请求带回来了」，
+        // 就永远不会触发拼装——`pending_imagery` 认为「已缓存」不请求，
+        // `incomplete_geo` 也是空的（它们从没拼过）。
+        //
+        // 实测：`7/209/89..93` 需要的 `8/209/94..101` 全在缓存，但这 5 张
+        // 一直显示程序化底图，画面上就是最左一列竖条糊带。
+        //
+        // 修法：每次投递后，扫一遍当前可见瓦片，把 plan 含这张贴图、
+        // 且尚未投递的那些标记为「待重拼」。
+        // 只标记 **plan 里确实含这张贴图** 的瓦片——精确匹配，不是全量。
+        //
+        // 全量塞进 `incomplete_geo` 会让每帧都有几十张待补，而每帧只能
+        // 补 2 张（单张重投影很贵），帧率掉到 25 fps 还补不完。
+        let mut neighbors: Vec<(u32, u32, u32)> = Vec::new();
+        for t in app.engine.visible_tiles() {
+            if app.engine.has_delivery(t.level, t.x, t.y) {
+                continue;
+            }
+            let Ok(list) = earth_engine::online_tiles::imagery_requests(*t, IMAGERY_MAX_ZOOM)
+            else {
+                continue;
+            };
+            if list
+                .iter()
+                .any(|i| i.zoom == zoom_u8 && i.x == x && i.y == y)
+            {
+                neighbors.push((t.level, t.x, t.y));
+            }
+        }
+        for (l, nx, ny) in neighbors {
+            app.incomplete_geo.insert((l, nx, ny));
         }
 
         // 该 Geographic 瓦片还缺哪些 Mercator 瓦片？
@@ -2194,6 +2313,54 @@ fn bump_fail(i: usize) {
     if let Some(c) = MOSAIC_FAILS.get(i) {
         c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
+}
+
+/// 把「可见但从未投递」的瓦片排进待补队列。
+///
+/// 由 `pumpTiles` 每 4 帧调一次（与请求派发同频），而不是在
+/// `retry_incomplete_imagery` 里每帧做——后者会导致每帧对 52 张瓦片
+/// 各算一次 `imagery_requests`，实测把帧率从 56 压到 14。
+///
+/// 返回新增的数量（诊断用）。
+#[wasm_bindgen]
+pub fn enqueue_missing_imagery() -> usize {
+    EARTH.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let Some(app) = guard.as_mut() else {
+            return 0;
+        };
+        let mut added = 0;
+        for t in app.engine.visible_tiles() {
+            if app.engine.has_delivery(t.level, t.x, t.y) {
+                continue;
+            }
+            if app.incomplete_geo.insert((t.level, t.x, t.y)) {
+                added += 1;
+            }
+        }
+        added
+    })
+}
+
+/// 诊断：哪些可见瓦片**从未被投递过影像**（显示的是程序化底图）。
+#[wasm_bindgen]
+pub fn never_delivered_tiles() -> String {
+    EARTH.with(|cell| {
+        let guard = cell.borrow();
+        let Some(app) = guard.as_ref() else {
+            return "[]".into();
+        };
+        let visible = app.engine.visible_tiles();
+        let out: Vec<String> = visible
+            .iter()
+            .filter(|t| {
+                // `tile_delivery` 记录了引擎收到过影像的瓦片。
+                !app.engine.has_delivery(t.level, t.x, t.y)
+            })
+            .map(|t| format!("{}/{}/{}", t.level, t.x, t.y))
+            .collect();
+        format!("[\"{}\"]", out.join("\",\""))
+    })
 }
 
 /// 诊断：pending 为什么为空 —— 暴露各集合的大小。

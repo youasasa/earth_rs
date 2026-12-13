@@ -24,6 +24,8 @@
 - 涉及 Cesium 的任何行为（默认值、公式、枚举、手势映射），**先读
   `node_modules/cesium/Build/CesiumUnminified/Cesium.js`**，或读它的
   公开 API 文档。不许凭印象、不许「大概是」。
+- 涉及**架构设计**（模块划分、数据模型、调度流程、生命周期），先读
+  **rocky**：`E:\myself\project\rust\temp\rocky-main`。见准则 6。
 - 涉及本项目的行为，先读现有实现和测试注释，再动手。
 - **找不到依据就停下来问**，不要用三次试错代替一次查证。
   （血泪：`pitch` 语义猜了 4 次、`SSE` 参数猜了 3 次、`geometric_error`
@@ -58,6 +60,43 @@
 
 - 任何 `sleep`、轮询超时、`TaskOutput` 的 `timeout` 一律 ≤ 20000 毫秒。
 - 需要等更久就拆成多次短轮询，或 `run_in_background` + 短间隔检查。
+
+## 准则 6：架构借鉴 rocky，行为对标 Cesium
+
+`E:\myself\project\rust\temp\rocky-main`（C++/VSG 的 3D 地理引擎）是本项目
+**架构**上的参照。Cesium 定「做到什么效果」，rocky 定「怎么组织代码」。
+
+### 分工
+
+| 参照 | 决定什么 | 例 |
+| --- | --- | --- |
+| **Cesium** | 外部行为：屏幕上的结果、交互手感、默认值 | 拖 200 px 转多少度、SSE 公式、LOD 层级 |
+| **rocky** | 内部分层：模块边界、数据模型、调度流程、生命周期 | Map/Layer 分离、TileKey 带 Profile、ECS 驱动 |
+
+**判据**：用户能"看见"的差异 → 找 Cesium；只有开发者能"看见"的差异
+（耦合、重复、状态机混乱）→ 找 rocky。
+
+### 必须对齐的 rocky 设计
+
+- **`TileKey = (level, x, y, Profile)`**，不是裸 `(level,x,y)`。
+  `Profile` 定义剖分方式（Geographic / Mercator / 自定义），`TileKey`
+  自己是**完整可比较、可哈希**的键。`src/rocky/TileKey.h`。
+- **`Map` 是纯数据模型**（有序 `Layer` 集合），**渲染由 ECS 系统驱动**。
+  数据与调度、数据与渲染三者分离。`src/rocky/Map.h`、`src/rocky/ECS.h`。
+  → **不许再把"数据 + 调度 + 上传"塞进同一个 `Engine` 里。**
+- **图层类型分层**：`ImageLayer` / `ElevationLayer` / `FeatureLayer`
+  各自有 `Layer` 基类与生命周期，数据源（`TMSImageLayer`、`GDALImageLayer`、
+  `MBTilesImageLayer`…）只是**图层的实现**，不是散落的函数。
+- **`TileKey` 体系贯穿全链条**：缓存、LOD 遍历、数据源请求、渲染提交
+  都用同一个 `TileKey`，不做坐标换算（换算只发生在**边界**：拼 URL 时）。
+
+### 借鉴时的纪律
+
+- **不照抄 C++ 语法**，抄的是**职责划分和对象边界**。Rust 有所有权和
+  trait，能表达得更严格（例：`Profile` 用枚举 + trait object 而非继承）。
+- 参考 rocky 时**先读再写**：涉及某个概念（Profile、Layer、ECS）就先
+  打开对应 `.h` 看它的字段和契约，不许凭"大概是这样"。
+- 每个模块落地时在注释里写清**对应 rocky 的哪个文件**，方便回头对照。
 
 ---
 

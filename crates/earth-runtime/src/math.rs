@@ -267,15 +267,49 @@ pub fn pan_deltas(width: u32, height: u32, range: f64, dx: f64, dy: f64) -> glam
     glam::DVec2::new(dx * per_px, dy * per_px * PAN_LAT_DAMPING)
 }
 
-/// 把像素位移换算成倾斜用的 `(delta_heading, delta_pitch)`，单位弧度。
+/// 把像素位移换算成旋转用的 `(delta_heading, delta_pitch)`，单位弧度。
 ///
-/// 水平右拖 → heading 减小（视角跟手转）。
+/// # 公式**逐字照抄** Cesium `ScreenSpaceCameraController.rotate3D`
+///
+/// ```text
+/// rotateRate      = _rotateFactor * (rho - _rotateRateRangeAdjustment)
+///                 钳到 [_minimumRotateRate, _maximumRotateRate]
+/// deltaPhi        = rotateRate * (dx / canvas.clientWidth)  * 2π
+/// deltaTheta      = rotateRate * (dy / canvas.clientHeight) * π
+/// ```
+///
+/// 其中 `_rotateFactor = 1/maximumRadius`、`_rotateRateRangeAdjustment =
+/// maximumRadius`、`_maximumRotateRate = 1.77`、`_minimumRotateRate =
+/// 1/5000`、`maximumMovementRatio = 0.1`（均见 Cesium 源码
+/// `CesiumUnminified/Cesium.js` 第 234403、234493~234494、235365 行附近）。
+///
+/// `rho` 是相机到**地心**距离，而本项目的 `range` 是到视线中心点，
+/// 所以 `rho - R == range`，化简为 `rotateRate = clamp(range/R, 1/5000, 1.77)`。
+///
+/// # 这是**唯一实现**
+///
+/// `earth-platform` 里的同名函数转调这里。早先两边各写一份，改了一边
+/// 另一边就静默不一致（有一条测试专门比对，改公式时才发现）。
 pub fn orbit_deltas(width: u32, height: u32, range: f64, dx: f64, dy: f64) -> glam::DVec2 {
     if !(dx.is_finite() && dy.is_finite()) {
         return glam::DVec2::ZERO;
     }
-    let per_px = surface_rad_per_pixel(width, height, range) * ORBIT_DAMPING;
-    glam::DVec2::new(-dx * per_px, dy * per_px)
+    let w = width.max(1) as f64;
+    let h = height.max(1) as f64;
+    let a = 6378137.0_f64;
+    let range = if range.is_finite() {
+        range.max(1.0)
+    } else {
+        1.0
+    };
+    let rate = (range / a).clamp(1.0 / 5000.0, 1.77);
+    let phi = (dx / w).clamp(-0.1, 0.1);
+    let theta = (dy / h).clamp(-0.1, 0.1);
+    // 符号以 Cesium 实测为准：同样 200 px 右拖，Cesium 经度变化 -108.55°。
+    glam::DVec2::new(
+        rate * phi * std::f64::consts::TAU,
+        -rate * theta * std::f64::consts::PI,
+    )
 }
 
 #[cfg(test)]

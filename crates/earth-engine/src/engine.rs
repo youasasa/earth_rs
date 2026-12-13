@@ -538,6 +538,17 @@ impl Engine {
     }
 
     /// 图集内容版本号（未启用图集时恒为 0）。
+    /// 这张瓦片是否已经收到过影像（诊断用）。
+    ///
+    /// `tile_delivery` 是引擎内部记录，外部看不到；「哪些瓦片一直显示
+    /// 程序化底图」必须靠它判断——不能靠猜坐标映射。
+    pub fn has_delivery(&self, level: u32, x: u32, y: u32) -> bool {
+        self.tile_delivery.keys().any(|k| {
+            let (l, tx, ty) = (k.level, k.x, k.y);
+            l == level && tx == x && ty == y
+        })
+    }
+
     pub fn atlas_generation(&self) -> u64 {
         self.tile_meshes.atlas_generation()
     }

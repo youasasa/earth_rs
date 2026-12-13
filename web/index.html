@@ -111,7 +111,8 @@ import init, {
   tileset_base_url, tiles3d_stats, camera_state,
   set_starfield, set_sun_time, probe_gpu_error, set_view, visible_tiles_json,
   camera_ecef, mosaic_fail_stats, imagery_pending_diag,
-  retry_incomplete_imagery, incomplete_imagery_count,
+  retry_incomplete_imagery, incomplete_imagery_count, drag_diag,
+  never_delivered_tiles, enqueue_missing_imagery,
 } from './pkg/earth_viewer_wasm.js';
 
 // ES module 的 import 只在本模块作用域可见，CDP / 控制台拿不到。
@@ -146,6 +147,18 @@ window.__earthPending = (n) => {
 };
 window.__earthPendingDiag = () => {
   try { return JSON.parse(imagery_pending_diag()); } catch (e) { return { error: String(e) }; }
+};
+// 打开原始坐标记录（自动化测试用）。
+window.__earthTraceMoves = (on) => {
+  window.__pmLog = on ? [] : null;
+  return true;
+};
+window.__earthMoves = () => window.__pmLog || [];
+window.__earthNeverDelivered = () => {
+  try { return JSON.parse(never_delivered_tiles()); } catch (e) { return []; }
+};
+window.__earthDragDiag = () => {
+  try { return JSON.parse(drag_diag()); } catch (e) { return { error: String(e) }; }
 };
 window.__earthIncomplete = () => {
   try { return incomplete_imagery_count(); } catch (e) { return -1; }
@@ -280,6 +293,14 @@ function pumpTiles() {
   // 先补那些「上次缺张」的瓦片：缺的那几张可能已经从别处命中缓存，
   // 此时下面拿不到任何 URL，不主动重拼的话黑块会永久留着。
   try {
+    // 只消费队列，不入队。
+    //
+    // **入队（`enqueue_missing_imagery`）已停用**：它每 4 帧遍历 52 张
+    // 可见瓦片，把「未投递」的全塞进待补，于是每帧都在重拼几十张——
+    // 实测帧率 14 fps、仍补不完。这个方向不可持续，根因在架构：
+    // 每张瓦片都要「拼 mosaic + 逐像素重投影」，成本与瓦片数成正比，
+    // 而 Cesium 根本不做这步（下载完直接当纹理用，Mercator→等距圆柱
+    // 的变换交给 GPU）。详见下一轮重构。
     retry_incomplete_imagery();
   } catch (e) {
     console.warn('retry_incomplete_imagery 失败：' + e);
@@ -425,8 +446,7 @@ async function boot() {
     // `init()` 加载并实例化 wasm 模块（wasm-bindgen 生成）。
     await init();
     // 目标 CSS 尺寸：留出上下状态栏的空间。
-    const w = Math.max(320, window.innerWidth - 48);
-    const h = Math.max(240, window.innerHeight - 140);
+    const { w, h } = stageSize();
     // 影像 URL 可被查询参数覆盖，方便换数据源时不用改代码：
     //   ?imagery=/path/to/other.png   或   ?imagery=  （空 = 用程序化底图）
     const qs = new URLSearchParams(location.search);
@@ -635,6 +655,34 @@ canvas.style.cursor = CURSOR_IDLE;
 // 消费：`contextmenu` 一到达就把标记清掉，下一个右键事件恢复正常。
 const stage = document.getElementById('stage');
 
+// **画布尺寸必须取自 `stage` 的实际布局尺寸，不能用窗口尺寸减边距。**
+//
+// # 这是「拖动灵敏度和 Cesium 对不上」的一个真原因
+//
+// 早先两处都写：
+//
+//     const w = window.innerWidth - 48;
+//     const h = window.innerHeight - 140;
+//
+// 这两个常数是照着某一次布局硬编码的估算，而 `stage` 用的是弹性布局
+// （上边有工具栏、下边有状态栏，高度随字体和窗口变化）。实测 1200×800
+// 窗口下 `stage` 是 **1174×580**，而估算给出 **1152×660** —— 宽差 22 px、
+// **高差 80 px**。
+//
+// 拖动换算里 `per_px = π / 视口高`，高度差 80 px 就是 14% 的灵敏度误差；
+// 而 `clientX/clientY` 是相对视口的坐标，用它去和错误的尺寸相除，
+// 基准本身就不一致。
+//
+// 用 `getBoundingClientRect()` 取真实尺寸，两者就对齐了。
+function stageSize() {
+  const r = stage.getBoundingClientRect();
+  return {
+    w: Math.max(320, Math.round(r.width)),
+    h: Math.max(240, Math.round(r.height)),
+  };
+}
+
+
 /// 右键手势产生的「待拦截」标记。
 ///
 /// - `pointerdown`（右键）时置 true；
@@ -737,6 +785,11 @@ stage.addEventListener('pointerdown', (e) => {
 stage.addEventListener('pointermove', (e) => {
   // 没有按下时也要转发：Rust 侧没有 `last_pointer` 会直接返回，
   // 这样将来要加悬停高亮时不用再改接口。
+  // 诊断：记录最近若干次原始坐标，供自动化确认「抖动是否真的传进来了」。
+  if (window.__pmLog) {
+    window.__pmLog.push([e.clientX, e.clientY]);
+    if (window.__pmLog.length > 64) window.__pmLog.shift();
+  }
   pointer_move(e.clientX, e.clientY);
 });
 
@@ -782,8 +835,7 @@ window.addEventListener('resize', () => {
   clearTimeout(resizeTimer);
   // 防抖：拖动窗口边缘会连续触发几十次，每次都重建 depth 纹理很浪费。
   resizeTimer = setTimeout(() => {
-    const w = Math.max(320, window.innerWidth - 48);
-    const h = Math.max(240, window.innerHeight - 140);
+    const { w, h } = stageSize();
     resize(w, h);
   }, 120);
 });
