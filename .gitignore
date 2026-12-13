@@ -54,3 +54,5 @@ web/cesium/
 
 # 逐帧验收产物（工具生成，不提交）
 tests/frames/
+tests/interact/
+tests/window/

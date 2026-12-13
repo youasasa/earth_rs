@@ -67,6 +67,26 @@ fn main() {
             args.get(i + 2)?.clone(),
         ))
     });
+    // `--window-check <前缀>`：**从真实交换链读回画面**，验证窗口路径。
+    //
+    // 与 `--orbit`/`--interact` 的区别：那两个用**离屏纹理**渲染再拷贝。
+    // 真实窗口走的是 `surface.get_current_texture()` → 交换链纹理，中间
+    // 涉及 surface 配置（格式/alpha_mode/color_space）、MSAA resolve、
+    // 以及 present 之后内存的内容。离屏测试**完全覆盖不到这些**。
+    let window_check = args
+        .iter()
+        .position(|a| a == "--window-check")
+        .and_then(|i| args.get(i + 1)?.clone().into());
+    // `--interact <前缀>`：**程序化驱动鼠标事件**，每步截一张。
+    //
+    // 与 `--orbit`/`--orbit-cam` 的区别：那两个直接改 `controller`，
+    // 绕过了「事件 → App 处理 → controller」这条链路。而真正的用户
+    // 交互走的是 `on_cursor_moved` / `on_wheel` 那一串——**那条链路
+    // 一直没被测过**。
+    let interact = args
+        .iter()
+        .position(|a| a == "--interact")
+        .and_then(|i| args.get(i + 1)?.clone().into());
     // `--orbit-cam <帧数> <前缀>`：**相机绕物体转一圈**截图。
     //
     // 与 `--orbit`（物体自转）互补：
@@ -91,6 +111,8 @@ fn main() {
         scene_name,
         orbit,
         orbit_cam,
+        interact,
+        window_check,
     };
     event_loop.run_app(&mut app).expect("事件循环运行");
 }
@@ -111,6 +133,10 @@ struct App {
     orbit: Option<(u32, String)>,
     /// `--orbit-cam N 前缀`：相机绕物体一圈截 N 张（自查用）。
     orbit_cam: Option<(u32, String)>,
+    /// `--interact 前缀`：程序化驱动鼠标事件（自查用）。
+    interact: Option<String>,
+    /// `--window-check 前缀`：从真实交换链读回画面（自查用）。
+    window_check: Option<String>,
 }
 
 /// 有窗口之后的状态。
@@ -148,6 +174,8 @@ struct State {
     drag: DragState,
     /// 相机是否在转（有交互时立方体不自动旋转，方便观察）。
     interacting: bool,
+    /// `--window-check` 的读回目标（一次性，读完置 None）。
+    window_check_path: Option<String>,
 }
 
 /// 拖拽状态机。
@@ -197,6 +225,7 @@ impl ApplicationHandler for App {
             (size.width, size.height),
             self.no_msaa,
             self.scene_name.clone(),
+            self.window_check.clone(),
         ))
         .expect("初始化 GPU");
         self.state = Some(state);
@@ -242,6 +271,27 @@ impl ApplicationHandler for App {
                 state.resize((new_size.width, new_size.height));
             }
             WindowEvent::RedrawRequested => {
+                // interact 模式：**程序化驱动鼠标事件**，每步截一张。
+                //
+                // 这条路径覆盖的是「WindowEvent -> on_* -> controller ->
+                // 画面」全链路——`--orbit` 那两个模式直接改 controller，
+                // 完全绕过了事件处理。
+                if let Some(ref prefix) = self.interact {
+                    self.frame_count += 1;
+                    if self.frame_count < 8 {
+                        state.window.request_redraw();
+                        return;
+                    }
+                    // 只在第 8 帧跑一次脚本（它是同步的）。
+                    if self.frame_count == 8 {
+                        state.run_interact_script(prefix);
+                        event_loop.exit();
+                        return;
+                    }
+                    state.window.request_redraw();
+                    return;
+                }
+
                 // orbit-cam 模式：**相机绕物体转一圈**，每帧截一张。
                 //
                 // 用球面参数绕：方位角 0..360°，仰角在 -60°..+70° 之间
@@ -279,7 +329,7 @@ impl ApplicationHandler for App {
                         );
                     state.controller =
                         render_core::CameraController::new(eye, state.camera_target, DVec3::Y);
-                    state.render();
+                    let _ = state.render();
                     let path = format!("{prefix}_{i:03}.png");
                     state.save_screenshot(&path);
                     state.window.request_redraw();
@@ -301,14 +351,17 @@ impl ApplicationHandler for App {
                     // 绕一圈：spin 从 0 到 2π。
                     let spin = i as f64 / n as f64 * std::f64::consts::TAU;
                     state.set_spin(spin);
-                    state.render();
+                    let _ = state.render();
                     let path = format!("{prefix}_{i:02}.png");
                     state.save_screenshot(&path);
                     state.window.request_redraw();
                     return;
                 }
 
-                state.render();
+                if state.render() {
+                    event_loop.exit();
+                    return;
+                }
                 // 截屏模式：等几帧让交换链稳定，然后存图退出。
                 if let Some(path) = self.screenshot.clone() {
                     self.frame_count += 1;
@@ -332,6 +385,7 @@ impl State {
         size: (u32, u32),
         no_msaa: bool,
         scene_name: String,
+        window_check: Option<String>,
     ) -> Result<Self, String> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::all(),
@@ -354,7 +408,14 @@ impl State {
         // **用窗口真实尺寸**，不是配置里的初值：
         // Android/iOS 上配置值只是「建议」，首帧会写到错误尺寸。
         let size = (size.0.max(1), size.1.max(1));
-        let config = render_wgpu::WgpuGpu::choose_surface_config(&surface, adapter, size.0, size.1);
+        // `--window-check` 需要从交换链纹理拷贝，所以要申请 COPY_SRC。
+        let config = render_wgpu::WgpuGpu::choose_surface_config_with(
+            &surface,
+            adapter,
+            size.0,
+            size.1,
+            window_check.is_some(),
+        );
         surface.configure(&device, &config);
         log::info!(
             "surface: {:?} {}×{} (sRGB={})",
@@ -419,6 +480,7 @@ impl State {
             controller: render_core::CameraController::new(eye, target, DVec3::Y),
             drag: DragState::default(),
             interacting: false,
+            window_check_path: window_check,
         })
     }
 
@@ -517,6 +579,122 @@ impl State {
                     render_core::CameraController::new(self.home_eye, self.camera_target, DVec3::Y);
             }
             _ => {}
+        }
+    }
+
+    /// **程序化交互脚本**：模拟真实鼠标事件序列，每步截图 + 记录相机状态。
+    ///
+    /// # 这个方法存在的理由
+    ///
+    /// `--orbit` / `--orbit-cam` 直接构造 `CameraController`，**绕过了
+    /// `on_cursor_moved` / `on_mouse_button_kind` / `on_wheel` 这一整条
+    /// 事件处理链路**。而用户真正操作走的就是那条链路——里面任何一环
+    /// 写错（按钮映射反了、增量符号错了、归一化用错视口），自动旋转
+    /// 测试都发现不了。
+    ///
+    /// 这里直接调这些 `on_*` 方法（它们本来就接收裸数值，不依赖
+    /// winit 的事件对象），模拟：
+    ///
+    /// | 步骤 | 事件 | 期望 |
+    /// | --- | --- | --- |
+    /// | 0 | 初始 | 基准图 |
+    /// | 1 | 左键按下 + 水平拖 200 px | heading 变化，距离不变 |
+    /// | 2 | 继续拖到 400 px | heading 继续同方向变 |
+    /// | 3 | 右键按下 + 垂直拖 150 px | 相机位置平移，朝向不变 |
+    /// | 4 | 滚轮上滚 3 格 | 距离变小（约 1.35 倍） |
+    /// | 5 | 滚轮下滚 6 格 | 距离变大 |
+    /// | 6 | 左键垂直拖 -800 px | pitch 撞到钳制边界但不 NaN |
+    fn run_interact_script(&mut self, prefix: &str) {
+        let (w, h) = (self.config.width as f64, self.config.height as f64);
+        let mut step = 0usize;
+        let shot = |this: &mut Self, step: usize, label: &str, log: &mut Vec<String>| {
+            let _ = this.render();
+            let path = format!("{prefix}_{step:02}_{label}.png");
+            this.save_screenshot(&path);
+            let e = this.controller.eye();
+            let d = (e - this.camera_target).length();
+            log.push(format!(
+                "{step:02} {label:16} eye=({:.2},{:.2},{:.2}) dist={d:.3} heading={:.3} pitch={:.3}",
+                e.x, e.y, e.z, this.controller.heading, this.controller.pitch
+            ));
+        };
+        let mut log = Vec::new();
+
+        shot(self, step, "00_initial", &mut log);
+        step += 1;
+
+        // 光标从窗口外移入（只记位置，不算增量）。
+        self.on_cursor_moved(w * 0.5, h * 0.5);
+
+        // **左键拖拽 200 px**（分 10 步，模拟真实移动）。
+        self.on_mouse_button_kind(
+            winit::event::MouseButton::Left,
+            winit::event::ElementState::Pressed,
+        );
+        for i in 1..=10 {
+            self.on_cursor_moved(w * 0.5 + (i as f64) * 20.0, h * 0.5);
+        }
+        shot(self, step, "01_drag_orbit", &mut log);
+        step += 1;
+
+        // 再拖 200 px（总共 400）。
+        for i in 11..=20 {
+            self.on_cursor_moved(w * 0.5 + (i as f64) * 20.0, h * 0.5);
+        }
+        shot(self, step, "02_drag_more", &mut log);
+        step += 1;
+        self.on_mouse_button_kind(
+            winit::event::MouseButton::Left,
+            winit::event::ElementState::Released,
+        );
+
+        // **右键平移** 150 px（垂直）。
+        let (lx, ly) = self.drag.last;
+        self.on_mouse_button_kind(
+            winit::event::MouseButton::Right,
+            winit::event::ElementState::Pressed,
+        );
+        for i in 1..=10 {
+            self.on_cursor_moved(lx, ly + (i as f64) * 15.0);
+        }
+        shot(self, step, "03_drag_pan", &mut log);
+        step += 1;
+        self.on_mouse_button_kind(
+            winit::event::MouseButton::Right,
+            winit::event::ElementState::Released,
+        );
+
+        // **滚轮缩放**：上滚 3 格（拉近）。
+        for _ in 0..3 {
+            self.on_wheel(winit::event::MouseScrollDelta::LineDelta(0.0, 1.0));
+        }
+        shot(self, step, "04_zoom_in", &mut log);
+        step += 1;
+
+        // 下滚 6 格（拉远）。
+        for _ in 0..6 {
+            self.on_wheel(winit::event::MouseScrollDelta::LineDelta(0.0, -1.0));
+        }
+        shot(self, step, "05_zoom_out", &mut log);
+        step += 1;
+
+        // **垂直拖到 pitch 钳制**：左键向下拖 800 px。
+        let (lx, ly) = self.drag.last;
+        self.on_mouse_button_kind(
+            winit::event::MouseButton::Left,
+            winit::event::ElementState::Pressed,
+        );
+        for i in 1..=40 {
+            self.on_cursor_moved(lx, ly + (i as f64) * 20.0);
+        }
+        shot(self, step, "06_pitch_clamp", &mut log);
+        self.on_mouse_button_kind(
+            winit::event::MouseButton::Left,
+            winit::event::ElementState::Released,
+        );
+
+        for line in &log {
+            log::info!("[interact] {line}");
         }
     }
 
@@ -700,7 +878,161 @@ impl State {
         }
     }
 
-    fn render(&mut self) {
+    /// **从真实交换链纹理读回像素**，存成 PNG。
+    ///
+    /// # 与 `save_screenshot` 的区别
+    ///
+    /// | | `save_screenshot` | 本方法 |
+    /// | --- | --- | --- |
+    /// | 渲染目标 | 自建的离屏纹理 | **真实交换链纹理** |
+    /// | 覆盖 surface 配置问题 | ❌ | ✅ |
+    /// | 覆盖 MSAA resolve | 部分 | ✅ |
+    /// | 覆盖 present 前的内容 | ❌ | ✅ |
+    ///
+    /// 离屏测试造一个格式正确的纹理就能过，但真实窗口里 surface 的
+    /// `alpha_mode` / `color_space` / `usage` 任何一个配错都会让画面全黑。
+    ///
+    /// # 为什么要按 256 对齐行距
+    ///
+    /// `copy_texture_to_buffer` 要求每行字节数是 `COPY_BYTES_PER_ROW_ALIGNMENT`
+    /// （256）的倍数。宽度不是 64 的倍数时（Bgra8 每像素 4 字节），
+    /// 实际行距会大于 `width*4`，读回后要**逐行去掉尾部填充**。
+    fn readback_surface(&mut self, tex: &wgpu::Texture, path: &str) {
+        let (w, h) = (self.config.width.max(1), self.config.height.max(1));
+        let bpp = 4u32;
+        let unpadded = w * bpp;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded = unpadded.div_ceil(align) * align;
+
+        let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("surface readback"),
+            size: (padded * h) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("readback"),
+            });
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buf,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.queue.submit([enc.finish()]);
+
+        // 映射并等待（原生 wgpu 支持阻塞等待）。
+        let slice = buf.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        let _ = self.device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        });
+        match rx.recv() {
+            Ok(Ok(())) => {}
+            other => {
+                log::error!("读回失败：{other:?}");
+                return;
+            }
+        }
+
+        let data = match slice.get_mapped_range() {
+            Ok(d) => d,
+            Err(e) => {
+                log::error!("map 读取失败：{e:?}");
+                return;
+            }
+        };
+        // 去掉行尾填充，并处理 BGRA -> RGBA。
+        let mut pixels = Vec::with_capacity((unpadded * h) as usize);
+        for row in 0..h {
+            let start = (row * padded) as usize;
+            let end = start + unpadded as usize;
+            // **必须交换 B/R**：读出来是 BGRA 字节序。
+            //
+            // 与 `save_screenshot`（离屏）一致——那里也有同样的交换。
+            // 两条路径格式都是 `Bgra8UnormSrgb`，不换就会得到红蓝互换的图。
+            //
+            // # 实测证据（同一场景，两版对比）
+            //
+            // | 版本 | 角落（应 39,48,63）| 中心（应暖褐 R>B）|
+            // | --- | --- | --- |
+            // | 带交换 | **(39,48,63)** | **(175,144,104)** |
+            // | 不交换 | **(63,48,39)** | **(104,144,175)** 蓝紫 |
+            //
+            // # 这里踩过的坑
+            //
+            // 1. 初版两个分支写同一段代码（clippy 报 `identical blocks`），
+            //    等于没交换。
+            // 2. 我改成"不交换"，并「验证」通过——因为 `verify_window` 的
+            //    判据只有 `mean_R > mean_B`，而蓝紫背景 `(63,48,39)` 的
+            //    R=63 > B=39 照样成立。**判据太弱，抓不住通道错乱。**
+            // 3. 随后我打印首像素看到 `[39,48,63]` 就断定"不用交换"——
+            //    但那段打印代码放在**交换之后**，看到的是交换后的值。
+            //
+            // 教训：**验证颜色要用「两条路径产出逐像素对比」**，
+            // 不要用单通道大小关系。
+            for px in data[start..end].as_chunks::<4>().0 {
+                pixels.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+            }
+        }
+        drop(data);
+        buf.unmap();
+
+        log::info!(
+            "读回格式 {:?}，is_bgra={}，首像素 {},{},{},{} = {:?}",
+            self.config.format,
+            matches!(
+                self.config.format,
+                wgpu::TextureFormat::Bgra8UnormSrgb | wgpu::TextureFormat::Bgra8Unorm
+            ),
+            pixels[0],
+            pixels[1],
+            pixels[2],
+            pixels[3],
+            &pixels[0..4]
+        );
+        let file = match std::fs::File::create(path) {
+            Ok(f) => f,
+            Err(e) => {
+                log::error!("创建 {path} 失败：{e}");
+                return;
+            }
+        };
+        let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w, h);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        match enc.write_header() {
+            Ok(mut wr) => match wr.write_image_data(&pixels) {
+                Ok(()) => log::info!("已从交换链读回 {path}（{w}×{h}）"),
+                Err(e) => log::error!("写 PNG 失败：{e}"),
+            },
+            Err(e) => log::error!("PNG 头写入失败：{e}"),
+        }
+    }
+
+    /// 画一帧。返回 `true` 表示「读回完成，可以退出」（`--window-check`）。
+    fn render(&mut self) -> bool {
         if self.pending_reconfigure {
             self.pending_reconfigure = false;
             self.surface.configure(&self.device, &self.config);
@@ -740,21 +1072,21 @@ impl State {
                     | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
                     other => {
                         log::warn!("重新配置后仍取不到纹理：{other:?}");
-                        return;
+                        return false;
                     }
                 }
             }
             wgpu::CurrentSurfaceTexture::Timeout => {
                 log::warn!("取纹理超时");
-                return;
+                return false;
             }
             wgpu::CurrentSurfaceTexture::Occluded => {
                 // 窗口被遮挡：什么都不做，等下一帧。
-                return;
+                return false;
             }
             wgpu::CurrentSurfaceTexture::Validation => {
                 log::error!("交换链校验失败（配置与窗口不匹配）");
-                return;
+                return false;
             }
         };
 
@@ -786,6 +1118,19 @@ impl State {
             encoder: &mut encoder,
         });
         self.queue.submit([encoder.finish()]);
+
+        // **从真实交换链读回画面**（`--window-check`）。
+        //
+        // 必须在 `present()` **之前**：present 之后纹理内容归系统管，
+        // 再拷贝是未定义行为（可能全黑）。
+        let mut done = false;
+        if let Some(path) = self.window_check_path.clone() {
+            self.readback_surface(&frame.texture, &path);
+            self.window_check_path = None;
+            // 读回完成即退出（验收用，不该一直开着窗口）。
+            done = true;
+        }
+
         // **wgpu 31：`present()` 从 `SurfaceTexture` 移到了 `Queue` 上。**
         // v1 时代是 `frame.present()`。
         self.queue.present(frame);
@@ -802,5 +1147,6 @@ impl State {
                 self.fps, self.renderer.draw_calls, self.renderer.triangles
             ));
         }
+        done
     }
 }

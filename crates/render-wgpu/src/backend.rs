@@ -155,11 +155,17 @@ impl WgpuGpu {
     /// `configure` 失败，症状是「画面全黑且不报错」（v1 实测）。
     ///
     /// 分级降级：sRGB 优先 → 非 sRGB（由着色器自己补 gamma）→ 第一个可用的。
-    pub fn choose_surface_config(
+    ///
+    /// `readback` 为 `true` 时额外申请 `COPY_SRC`，用于**从真实交换链
+    /// 纹理读回像素**做验收（`--window-check`）。默认 `false`——多数
+    /// 平台的交换链只保证 `RENDER_ATTACHMENT`，多要一个用途可能让
+    /// `configure` 失败。
+    pub fn choose_surface_config_with(
         surface: &wgpu::Surface<'_>,
         adapter: &wgpu::Adapter,
         width: u32,
         height: u32,
+        readback: bool,
     ) -> wgpu::SurfaceConfiguration {
         let caps = surface.get_capabilities(adapter);
         let prefer = [
@@ -193,8 +199,15 @@ impl WgpuGpu {
                 .unwrap_or(wgpu::CompositeAlphaMode::Auto)
         };
 
+        let mut usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
+        if readback && caps.usages.contains(wgpu::TextureUsages::COPY_SRC) {
+            usage |= wgpu::TextureUsages::COPY_SRC;
+        } else if readback {
+            log::warn!("交换链不支持 COPY_SRC，无法读回真实画面");
+        }
+
         wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            usage,
             format: chosen,
             width: width.max(1),
             height: height.max(1),
@@ -217,6 +230,16 @@ impl WgpuGpu {
             // 显式写 `Auto` 而不是 `Srgb`：部分平台只报 Auto 可解析的格式。
             color_space: wgpu::SurfaceColorSpace::Auto,
         }
+    }
+
+    /// `choose_surface_config_with` 的兼容版本（不申请 `COPY_SRC`）。
+    pub fn choose_surface_config(
+        surface: &wgpu::Surface<'_>,
+        adapter: &wgpu::Adapter,
+        width: u32,
+        height: u32,
+    ) -> wgpu::SurfaceConfiguration {
+        Self::choose_surface_config_with(surface, adapter, width, height, false)
     }
 }
 

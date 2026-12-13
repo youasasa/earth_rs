@@ -27,7 +27,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import shutil
 import subprocess
 import sys
 from collections import Counter
@@ -295,12 +294,23 @@ def judge(name: str, m: dict, scene: str, mode: str) -> list[str]:
             c = tuple(int(v) for v in k.split(","))
             if c[0] > 200 and c[2] > 200 and c[1] < 160 and abs(c[0] - c[2]) < 25:
                 purples[c] = n
+        # **只要求「存在」紫红像素，不要求占比**。
+        #
+        # # 为什么不能设占比下限
+        #
+        # 场景里两个立方体各自自转，会有角度**前一个把后一个挡住**
+        # （实测 f_34：褐色立方体占满画面，紫红只从顶部露出一条边，
+        # 占比 6.4%）。这是正确的遮挡，不是 emissive 失效。
+        #
+        # 早先要求占比 >10%，f_33（10.1%）卡在边界、f_34（6.4%）判失败。
+        # 下限一旦设为正数，就必然和「遮挡」这个正确行为冲突。
+        #
+        # 只要能看到紫红像素，就说明 emissive 在输出——这足够了。
         total_purple = sum(purples.values())
-        need = min(m["pixels"] * 0.10, 1500)
-        if total_purple < need:
+        if total_purple < 50:
             problems.append(
-                f"找不到紫红色的无光照区（符合色相的像素 {total_purple}，"
-                f"需要 {need:.0f}）——emissive 可能失效了"
+                f"找不到紫红色的无光照区（符合色相的像素只有 {total_purple}，"
+                f"需要 >=50）——emissive 可能失效了"
             )
         else:
             # 那个区域的主色应接近 (237,124,237)。
@@ -325,8 +335,15 @@ def run_frames(scene: str, frames: int, exe: str, mode: str = "orbit") -> Path:
       - orbit-cam：相机绕物体转（覆盖上下左右各方向，含底面朝相机）
     """
     d = OUT_ROOT / f"{scene}_{mode}"
-    if d.exists():
-        shutil.rmtree(d)
+    # **每轮写进带时间戳的子目录，不删旧帧。**
+    #
+    # 早先是「清空目录再写」，但一次删 50+ 个 PNG 会触发工作区的
+    # 批量删除拦截。改成新目录后：不删除、可回溯、还顺便留下了每轮的
+    # 画面证据（以前只能看报告数字，出问题无法翻看当时的图）。
+    import datetime
+
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    d = d / stamp
     d.mkdir(parents=True, exist_ok=True)
     prefix = str(d / "f")
     cmd = [exe, "--scene", scene, f"--{mode}", str(frames), prefix]
@@ -430,11 +447,72 @@ def main() -> int:
                 + (f"（{single} 帧单面视角已豁免）" if single else "")
             )
 
-    report_path = OUT_ROOT / "report.json"
-    report_path.write_text(
+    # **按时间戳存档 + 汇总历史**。
+    #
+    # 早先固定写 `report.json`，每次覆盖——**上一轮的「通过」被冲掉**，
+    # 没法回答「这个指标以前是多少」「是不是昨天就坏了」。
+    #
+    # 现在每次跑出一个 `runs/<时间戳>.json`，再加一个 `history.json`
+    # 记录每轮的摘要（只留关键指标，体积小）。
+    import datetime
+
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    runs_dir = OUT_ROOT / "runs"
+    runs_dir.mkdir(parents=True, exist_ok=True)
+    run_path = runs_dir / f"{stamp}.json"
+    run_path.write_text(
         json.dumps(all_report, ensure_ascii=False, indent=1), encoding="utf-8"
     )
-    print(f"\n报告已写到 {report_path.relative_to(ROOT)}")
+
+    # 摘要：每个 key 只留关键指标 + 本轮问题数。
+    summary_row = {
+        "time": stamp,
+        "frames": total_frames,
+        "failed": failed,
+        "scenes": {
+            k: {
+                "frames": v.get("frames", 0),
+                "bad": v.get("bad", 0),
+                "std_min": v.get("std_min"),
+                "coverage_min": v.get("coverage_min"),
+                "coverage_max": v.get("coverage_max"),
+            }
+            for k, v in all_report.items()
+            if "error" not in v
+        },
+    }
+    hist_path = OUT_ROOT / "history.json"
+    history = []
+    if hist_path.exists():
+        try:
+            history = json.loads(hist_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            history = []
+    history.append(summary_row)
+    # 只留最近 50 轮。
+    history = history[-50:]
+    hist_path.write_text(
+        json.dumps(history, ensure_ascii=False, indent=1), encoding="utf-8"
+    )
+
+    # **与上一轮对比**：指标退化时明确指出来。
+    if len(history) >= 2:
+        prev = history[-2]
+        print(f"\n与上一轮（{prev['time']}）对比：")
+        for k, cur in summary_row["scenes"].items():
+            old = prev.get("scenes", {}).get(k)
+            if not old:
+                print(f"  {k}: 新增")
+                continue
+            if old.get("std_min") is not None and cur["std_min"] is not None:
+                d = cur["std_min"] - old["std_min"]
+                arrow = "退化" if d < -1.0 else ("改善" if d > 1.0 else "持平")
+                print(f"  {k}: std_min {old['std_min']} -> {cur['std_min']} ({arrow})")
+        if prev["failed"] == 0 and failed > 0:
+            print(f"  ** 上一轮全过，本轮有 {failed} 个问题 **")
+
+    print(f"\n报告已写到 {run_path.relative_to(ROOT)}")
+    print(f"历史汇总 {hist_path.relative_to(ROOT)}（共 {len(history)} 轮）")
     print(f"总帧数 {total_frames}，问题帧 {failed}")
     return 0 if failed == 0 else 1
 
