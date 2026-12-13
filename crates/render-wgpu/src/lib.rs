@@ -24,7 +24,7 @@
 pub mod backend;
 pub mod format;
 
-pub use backend::WgpuGpu;
+pub use backend::{WgpuGpu, from_wgpu_format};
 pub use format::{
     to_wgpu_compare, to_wgpu_cull, to_wgpu_format, to_wgpu_topology, to_wgpu_vertex_format,
 };

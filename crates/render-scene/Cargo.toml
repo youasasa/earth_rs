@@ -1,0 +1,25 @@
+[package]
+name = "render-scene"
+description = "把场景图（render-core）绘制到 wgpu 后端（render-wgpu）。三端共用，不含平台代码。"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+# 分层说明：本 crate 是「场景」与「后端」的结合层，所以同时依赖两者。
+# 它不含平台代码（不碰窗口/事件），三端共用。
+render-core.workspace = true
+render-gpu.workspace = true
+render-wgpu.workspace = true
+wgpu.workspace = true
+bytemuck.workspace = true
+log.workspace = true
+pollster.workspace = true
+
+[dev-dependencies]
+# 离屏测试要用 pollster 同步等待 GPU 完成。
+glam.workspace = true
+
+[lints]
+workspace = true

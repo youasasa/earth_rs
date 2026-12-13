@@ -1,0 +1,24 @@
+[package]
+name = "cube-desktop"
+description = "第一个可跑的渲染示例：旋转立方体。验证「场景图 → GPU」整条链路。"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+render-core.workspace = true
+render-gpu.workspace = true
+render-wgpu.workspace = true
+render-scene.workspace = true
+wgpu.workspace = true
+winit.workspace = true
+pollster.workspace = true
+glam.workspace = true
+log.workspace = true
+env_logger = "0.11"
+# 只为了把帧存成 PNG（--screenshot 用）。纯 Rust，可编译到 wasm。
+png = "0.18"
+
+[lints]
+workspace = true
