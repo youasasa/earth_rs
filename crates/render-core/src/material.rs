@@ -335,6 +335,59 @@ impl Material {
             _ => None,
         }
     }
+
+    /// 任意材质 → `PhongMaterial`（用于「只有 Phong 管线」时兜底）。
+    ///
+    /// # 为什么需要这个
+    ///
+    /// VSG 对 glTF 用的是**独立的一套 PBR 着色器**
+    /// （`vsgXchange/src/gltf/Builder.cpp:478`
+    /// `vsg_material->shaderSet = getOrCreatePbrShaderSet()`），
+    /// 不是把 PBR 塞进 Phong 管线。
+    ///
+    /// 我们目前只有 Phong 管线（PBR 着色器是另一项工程），所以加载
+    /// glTF 时**只能把 PBR 参数近似映射成 Phong**，否则
+    /// `as_phong()` 返回 `None`、材质**静默退化成默认灰白**
+    /// （渲染器 `renderer.rs:848` 的 `unwrap_or_default`）。
+    ///
+    /// # 近似规则（来自 glTF 2.0 规范）
+    ///
+    /// | PBR → Phong | 依据 |
+    /// | --- | --- |
+    /// | `diffuse = baseColor.rgb` | 非金属的漫反射色就是基色 |
+    /// | `ambient = baseColor.rgb * 0.2` | 环境光取基色的小比例 |
+    /// | `specular = 白色 × (1 - roughness)` | 越光滑高光越亮 |
+    /// | `shininess = (1 - roughness)² × 256 + 1` | 粗糙度→高光指数 |
+    /// | `emissive = emissiveFactor` | 直接对应 |
+    ///
+    /// **这是近似，不是等价**：PBR 的金属度/能量守恒在 Phong 下没有
+    /// 对应物。要精确显示 PBR 需要真正的 PBR 着色器（后续工作）。
+    pub fn to_phong(&self) -> PhongMaterial {
+        match self {
+            Material::Phong(p) => *p,
+            Material::Pbr(p) => {
+                let base = p.base_color_factor;
+                let rough = p.roughness_factor.clamp(0.0, 1.0);
+
+                // 高光强度：粗糙度越高、高光越散。
+                let spec = 1.0 - rough;
+                // 高光指数：粗糙度 0 → 256（很亮的小点），1 → 1（几乎无高光）。
+                let shininess = spec * spec * 255.0 + 1.0;
+
+                PhongMaterial {
+                    // 环境光取基色的 20%，与其他光照一起决定暗部。
+                    ambient: [base[0] * 0.2, base[1] * 0.2, base[2] * 0.2, base[3]],
+                    diffuse: base,
+                    specular: [spec, spec, spec, 1.0],
+                    emissive: p.emissive_factor,
+                    shininess,
+                    alpha_mask: p.alpha_mask,
+                    alpha_mask_cutoff: p.alpha_mask_cutoff,
+                    _padding: 0.0,
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

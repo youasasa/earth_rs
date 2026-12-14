@@ -11,6 +11,7 @@ render-core.workspace = true
 render-gpu.workspace = true
 render-wgpu.workspace = true
 render-scene.workspace = true
+render-gltf.workspace = true
 wgpu.workspace = true
 # x11 feature 只在 Linux 上被用到，其他平台会忽略它（winit 内部按
 # target 条件编译），所以统一开启是安全的、也最省事。

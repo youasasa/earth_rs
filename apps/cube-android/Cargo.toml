@@ -14,6 +14,11 @@ render-core = { workspace = true }
 render-gpu = { workspace = true }
 render-wgpu = { workspace = true }
 render-scene = { workspace = true }
+# **不能用但必须留**：`pollster::block_on` 在 Android 的
+# `State::new` 里用（建 wgpu 设备是异步的）。clippy 在 host target 上
+# 会报「unused dependency」——那是误报，因为安卓代码被
+# `#![cfg(target_os = "android")]` 剥掉了。删掉这个依赖会直接编译失败。
+pollster = { workspace = true }
 wgpu = { workspace = true }
 glam = { workspace = true }
 log = { workspace = true }

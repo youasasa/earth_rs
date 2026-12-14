@@ -60,6 +60,16 @@ fn main() {
         .and_then(|i| args.get(i + 1))
         .cloned()
         .unwrap_or_else(|| "cube".to_string());
+    // `--model <路径>`：加载一个 glTF/GLB 文件（替代 `--scene`）。
+    //
+    // 存在的意义：用**真实模型**验证加载器 + 渲染链路，而不是只靠
+    // 我们自己拼的测试数据。
+    let model = args
+        .iter()
+        .position(|a| a == "--model")
+        .and_then(|i| args.get(i + 1))
+        .cloned();
+
     // `--orbit <帧数> <前缀>`：绕一圈截 N 张图，用来自查各角度下画得对不对。
     let orbit = args.iter().position(|a| a == "--orbit").and_then(|i| {
         Some((
@@ -109,6 +119,7 @@ fn main() {
         frame_count: 0,
         no_msaa,
         scene_name,
+        model,
         orbit,
         orbit_cam,
         interact,
@@ -129,6 +140,7 @@ struct App {
     no_msaa: bool,
     /// 要加载的场景名（`--scene`）。
     scene_name: String,
+    model: Option<String>,
     /// `--orbit N 前缀`：物体自转绕一圈截 N 张（自查用）。
     orbit: Option<(u32, String)>,
     /// `--orbit-cam N 前缀`：相机绕物体一圈截 N 张（自查用）。
@@ -214,6 +226,7 @@ impl ApplicationHandler for App {
             (size.width, size.height),
             self.no_msaa,
             self.scene_name.clone(),
+            self.model.clone(),
             self.window_check.clone(),
         ))
         .expect("初始化 GPU");
@@ -374,6 +387,7 @@ impl State {
         size: (u32, u32),
         no_msaa: bool,
         scene_name: String,
+        model: Option<String>,
         window_check: Option<String>,
     ) -> Result<Self, String> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
@@ -438,7 +452,13 @@ impl State {
             eye,
             target,
             description,
-        } = scenes::build(&scene_name);
+        } = match &model {
+            Some(path) => scenes::load_model(path).unwrap_or_else(|| {
+                log::error!("模型加载失败，退回默认场景");
+                scenes::build(&scene_name)
+            }),
+            None => scenes::build(&scene_name),
+        };
         log::info!("{description}");
         log::info!(
             "场景就绪：{} 个节点、{} 个几何、{} 个材质",

@@ -1,0 +1,19 @@
+[package]
+name = "render-gltf"
+description = "glTF 2.0 / GLB 加载器（纯 CPU，不含 GPU）。对应 vsgXchange 的 src/gltf/。"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+render-core.workspace = true
+render-gpu.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+glam.workspace = true
+thiserror.workspace = true
+png.workspace = true
+
+[lints]
+workspace = true

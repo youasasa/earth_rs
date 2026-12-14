@@ -23,6 +23,7 @@ members = [
     "crates/render-gpu",
     "crates/render-wgpu",
     "crates/render-scene",
+    "crates/render-gltf",
     # 其余 crate 逐步加进来，避免 workspace 引用不存在的目录。
     # "crates/geo-source",
     "apps/cube-desktop",
@@ -84,6 +85,7 @@ pollster = "0.4"
 # --- 序列化 ---
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["float_roundtrip"] }
+png = "0.18"
 
 # --- 图像解码（纯 Rust，可编译到 wasm）---
 # PNG：Terrain-RGB / Terrarium 瓦片都是 PNG。
@@ -152,6 +154,7 @@ render-core = { path = "crates/render-core" }
 render-gpu = { path = "crates/render-gpu" }
 render-wgpu = { path = "crates/render-wgpu" }
 render-scene = { path = "crates/render-scene" }
+render-gltf = { path = "crates/render-gltf" }
 render-ecs = { path = "crates/render-ecs" }
 
 # 第二任务：GIS（依赖渲染引擎）

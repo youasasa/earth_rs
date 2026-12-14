@@ -845,9 +845,18 @@ impl SceneRenderer {
             // 要在不破坏现有 API 的前提下支持完全继承，得把
             // `Geometry::material` 改成 `Option<Handle>`——那是更大的改动，
             // 留到确实需要时再做。
+            // **`to_phong()` 而不是 `as_phong()`**：
+            // `as_phong()` 对 `Material::Pbr` 返回 `None`，会让 glTF 的
+            // 材质**静默退化成默认灰白**（`unwrap_or_default`）。
+            //
+            // glTF 2.0 的材质全是 PBR（`pbrMetallicRoughness`），
+            // 没有 Phong 这种「传统光照」。VSG 的做法是切到独立的
+            // PBR 着色器（`vsgXchange/src/gltf/Builder.cpp:478`），
+            // 我们只有 Phong 管线，所以先做**近似映射**——见
+            // `Material::to_phong` 的注释（明确写了是近似、不是等价）。
             let mat = inherited_material
                 .and_then(|h| resources.material(h))
-                .and_then(|m| m.as_phong().copied())
+                .map(|m| m.to_phong())
                 .unwrap_or_default();
 
             // **深度 = 相机到物体中心的距离**。

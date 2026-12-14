@@ -119,6 +119,78 @@ fn checker_texture(size: u32, cells: u32) -> render_core::TextureMeta {
     }
 }
 
+/// 加载一个真实的 glTF / GLB 文件。
+///
+/// # 坐标系
+///
+/// glTF 是 **Y-up**，我们的场景也是 Y-up（相机 `eye=(2.2,1.6,3.0)`），
+/// **无需转换**。
+///
+/// 对照 VSG：它默认 Z-up，所以要多一层 `rootTransform`
+/// （`vsgXchange/src/gltf/Builder.cpp:1926` → `Y_UP→Z_UP` 矩阵）。
+///
+/// # 相机
+///
+/// 模型的包围盒未知，用「顶点坐标极值的最大绝对值 × 3」当观察距离，
+/// 保证无论模型多大都装得进画面。
+pub fn load_model(path: &str) -> Option<DemoScene> {
+    let bytes = std::fs::read(path).ok()?;
+    let dir = std::path::Path::new(path).parent();
+
+    let loaded = if path.to_ascii_lowercase().ends_with(".glb") {
+        render_gltf::load_glb(&bytes, dir)
+    } else {
+        let text = std::str::from_utf8(&bytes).ok()?;
+        render_gltf::load_gltf_json(text, dir)
+    };
+
+    let loaded = match loaded {
+        Ok(l) => l,
+        Err(e) => {
+            log::error!("glTF 加载失败：{e}");
+            return None;
+        }
+    };
+
+    // 用顶点极值估一个观察距离。
+    let mut extent: f64 = 0.0;
+    for (_, g) in loaded.resources.geometries() {
+        for v in &g.vertices {
+            for c in [v.position[0], v.position[1], v.position[2]] {
+                extent = extent.max((c as f64).abs());
+            }
+        }
+    }
+    if extent < 1e-6 {
+        extent = 1.0;
+    }
+    let dist = extent * 3.0;
+
+    let mut scene = loaded.scene;
+    add_lights(&mut scene);
+
+    log::info!(
+        "模型：{} 个几何、{} 顶点、观察距离 {:.3}",
+        loaded.resources.geometry_count(),
+        loaded
+            .resources
+            .geometries()
+            .map(|(_, g)| g.vertices.len())
+            .sum::<usize>(),
+        dist
+    );
+
+    Some(DemoScene {
+        scene,
+        resources: loaded.resources,
+        spinners: Vec::new(),
+        eye: DVec3::new(dist * 0.6, dist * 0.5, dist),
+        target: DVec3::ZERO,
+        description: "glTF 模型",
+        spin_offsets: Vec::new(),
+    })
+}
+
 fn texture_demo() -> DemoScene {
     let mut scene = Scene::new();
     let mut resources = Resources::new();
