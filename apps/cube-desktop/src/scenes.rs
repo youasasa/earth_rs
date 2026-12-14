@@ -119,6 +119,36 @@ fn checker_texture(size: u32, cells: u32) -> render_core::TextureMeta {
     }
 }
 
+/// 建一个**空的 3D Tiles 场景**（给调度器用）。
+///
+/// # 为什么不再一次性加载
+///
+/// `--tiles` 现在走**调度器**：按 SSE 只加载可见瓦片。
+/// 一次性把整棵树读进来会：
+/// 1. 和调度器重复加载（同一瓦片读两次）
+/// 2. 失去「按需加载」的意义
+///
+/// 所以这里只建**空场景 + 相机位置**（从 tileset 的根包围球算）。
+/// 瓦片由 `TilesRuntime::update` 每帧按需加载。
+pub fn empty_tiles_scene(dir: &str) -> Option<DemoScene> {
+    // 用根包围球算相机位置：从球外看过去。
+    let (center, radius) = render_tiles3d::read_tileset_root_sphere(std::path::Path::new(dir))?;
+    let c = DVec3::new(center[0], center[1], center[2]);
+
+    let mut scene = Scene::new();
+    add_lights(&mut scene);
+
+    Some(DemoScene {
+        scene,
+        resources: Resources::new(),
+        spinners: Vec::new(),
+        eye: c + DVec3::new(radius * 0.5, radius * 0.3, radius * 0.8),
+        target: c,
+        description: "3D Tiles（调度器）",
+        spin_offsets: Vec::new(),
+    })
+}
+
 /// 加载一个 3D Tiles 目录（读 `tileset.json` + 所有 b3dm）。
 ///
 /// # 一次性加载整棵树
@@ -131,6 +161,8 @@ fn checker_texture(size: u32, cells: u32) -> render_core::TextureMeta {
 /// 3D Tiles 的坐标是 **ECEF 米**（地球中心为原点），
 /// 远处的瓦片可能在几千公里外。这里用「所有顶点的包围盒中心」
 /// 当观察目标、包围盒尺寸 × 2 当距离。
+#[allow(dead_code)]
+/// 一次性加载整个 tileset（保留：离线预览/调试用；`--tiles` 走调度器）。
 pub fn load_tileset(dir: &str) -> Option<DemoScene> {
     let path = std::path::Path::new(dir);
     let loaded = match render_tiles3d::load_tileset(path) {

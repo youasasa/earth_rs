@@ -31,6 +31,7 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
 mod scenes;
+mod tiles_runtime;
 
 /// 立方体绕 Y 轴的旋转速度（弧度/秒）。
 const SPIN_SPEED: f64 = 0.7;
@@ -198,6 +199,11 @@ struct State {
     interacting: bool,
     /// `--window-check` 的读回目标（一次性，读完置 None）。
     window_check_path: Option<String>,
+    /// 3D Tiles 运行时（`--tiles` 时才有）。
+    ///
+    /// 调度器 + 瓦片↔节点映射。每帧 `update` 一次：
+    /// 按 SSE 决定可见集、加载新瓦片、切换节点 `visible`。
+    tiles: Option<tiles_runtime::TilesRuntime>,
 }
 
 /// 拖拽与滚轮的**统一实现**在 `render_core::interaction::InputState`。
@@ -464,8 +470,10 @@ impl State {
             target,
             description,
         } = if let Some(dir) = &tiles {
-            scenes::load_tileset(dir).unwrap_or_else(|| {
-                log::error!("3D Tiles 加载失败，退回默认场景");
+            // **--tiles 走调度器**：只建空场景，瓦片由
+            // `TilesRuntime::update` 每帧按 SSE 加载。
+            scenes::empty_tiles_scene(dir).unwrap_or_else(|| {
+                log::error!("3D Tiles 场景初始化失败，退回默认场景");
                 scenes::build(&scene_name)
             })
         } else if let Some(path) = &model {
@@ -477,6 +485,18 @@ impl State {
             scenes::build(&scene_name)
         };
         log::info!("{description}");
+
+        // **3D Tiles 运行时**：只建调度器（不加载任何瓦片）。
+        // 真正的瓦片加载发生在每帧 `render()` 里的 `tiles.update(...)`。
+        let tiles_runtime = tiles.as_ref().and_then(|dir| {
+            tiles_runtime::TilesRuntime::new(
+                std::path::Path::new(dir),
+                render_tiles3d::SchedulerConfig::default(),
+            )
+        });
+        if tiles_runtime.is_some() {
+            log::info!("3D Tiles 调度器已就绪（按 SSE 按需加载）");
+        }
         log::info!(
             "场景就绪：{} 个节点、{} 个几何、{} 个材质",
             scene.len(),
@@ -527,6 +547,7 @@ impl State {
             input: render_core::interaction::InputState::new((size.0, size.1)),
             interacting: false,
             window_check_path: window_check,
+            tiles: tiles_runtime,
         })
     }
 
@@ -771,6 +792,16 @@ impl State {
     /// 存完就丢——所以截图能证明「真实渲染路径是对的」，不是另写一条。
     fn save_screenshot(&mut self, path: &str) {
         let (w, h) = (self.config.width.max(1), self.config.height.max(1));
+        // 截屏时把调度器状态打出来——验证「按 SSE 只加载可见瓦片」
+        // 真的在工作（可见数 / 已加载数 / 累计请求）。
+        if let Some(t) = &self.tiles {
+            log::info!(
+                "3D Tiles 状态：可见 {} 个 / 已加载 {} 个 / 累计请求 {} 次",
+                t.visible_count(),
+                t.loaded_count(),
+                t.scheduler().stats().requests_total
+            );
+        }
         // **必须用与管线相同的格式**：管线按 surface 的格式建好，
         // 用不同格式的纹理当颜色目标会被 wgpu 拒绝（错误信息是
         // "Render pipeline targets are incompatible with render pass"）。
@@ -805,6 +836,19 @@ impl State {
             Camera::fov_y_from_horizontal(90f64.to_radians(), viewport),
             viewport,
         );
+
+        // **3D Tiles 调度也要在截图路径里跑**——否则 `--screenshot`
+        // 截到的是「什么都没加载」的空场景。
+        if let Some(tiles) = &mut self.tiles {
+            tiles.update(
+                camera.eye,
+                viewport.1 as f64,
+                camera.fov_y,
+                &mut self.scene,
+                &mut self.resources,
+            );
+        }
+
         let mut enc = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -1128,6 +1172,20 @@ impl State {
             Camera::fov_y_from_horizontal(90f64.to_radians(), viewport),
             viewport,
         );
+
+        // **3D Tiles 调度**：每帧按相机算可见集、加载新瓦片、
+        // 切换节点 `visible`。
+        //
+        // 放在相机算好之后（要用最新的 eye/fov），渲染之前（要立刻生效）。
+        if let Some(tiles) = &mut self.tiles {
+            tiles.update(
+                camera.eye,
+                viewport.1 as f64,
+                camera.fov_y,
+                &mut self.scene,
+                &mut self.resources,
+            );
+        }
 
         let mut encoder = self
             .device

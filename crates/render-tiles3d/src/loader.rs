@@ -190,6 +190,18 @@ pub fn load_content_to_scene(
     }
 }
 
+/// 只读 tileset.json，返回根瓦片的包围球 `(中心, 半径)`。
+///
+/// 给「只要相机位置、不要加载内容」的调用方用（比如桌面端
+/// 建空场景时用它算相机位置）。
+pub fn read_tileset_root_sphere(dir: &Path) -> Option<([f64; 3], f64)> {
+    let text = std::fs::read_to_string(dir.join("tileset.json")).ok()?;
+    let tileset: Tileset = serde_json::from_str(&text).ok()?;
+    let root = tileset.root.as_ref()?;
+    root.bounding_volume
+        .to_sphere(crate::wgs84::geodetic_to_ecef)
+}
+
 /// 加载一个 tileset 目录（读 `tileset.json` + 所有的 b3dm/i3dm）。
 ///
 /// **一次性加载整棵树**（见模块文档：这是加载器，不是调度器）。

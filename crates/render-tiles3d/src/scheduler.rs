@@ -205,6 +205,13 @@ impl TileScheduler {
         self.entries.get(id)
     }
 
+    /// 取一个瓦片的**几何句柄**（已加载时）。
+    ///
+    /// 渲染时用它确定「这个瓦片 id 对应场景里的哪个几何」。
+    pub fn geometry_of(&self, id: &str) -> Option<render_core::Handle> {
+        self.entries.get(id).and_then(|e| e.geometry)
+    }
+
     /// **一帧调度**：算出要画谁、要请求谁，并处理 LRU 释放。
     ///
     /// 这是调度器的核心。返回的 [`FrameUpdate::visible`] 就是本帧

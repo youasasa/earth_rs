@@ -48,7 +48,9 @@ pub mod lod;
 pub mod scheduler;
 pub mod tileset;
 
-pub use loader::{LoadError, LoadedTileset, Stats, load_content_to_scene, load_tileset};
+pub use loader::{
+    LoadError, LoadedTileset, Stats, load_content_to_scene, load_tileset, read_tileset_root_sphere,
+};
 pub use lod::{
     AllLoaded, CameraState, TileStatus, TraverseConfig, VisibleTile, screen_space_error, traverse,
 };

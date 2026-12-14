@@ -885,7 +885,9 @@ mod 端到端测试 {
     fn 缺省图元模式是三角形() {
         // 直接构造一份**不含 mode 字段**的最小文件。
         let base = triangle_gltf();
-        let json = base.replace("      \"mode\": 4\n", "");
+        // **注意连前面的逗号一起去掉**：JSON 里 `"indices": 1,` 的
+        // 逗号是给 `"mode": 4` 用的；只删 mode 会留下尾逗号 → 解析失败。
+        let json = base.replace(",\n      \"mode\": 4", "");
         // 确认真的删掉了（否则测试在验证一个带 mode 的文件，等于空转）。
         assert!(!json.contains("\"mode\""), "mode 字段应已删除");
 
