@@ -114,13 +114,32 @@ impl TilesRuntime {
                     .map(|(h, _)| h)
                     .collect();
 
+                // **如果这个瓦片之前加载过（LRU 释放后重载），先把旧节点
+                // 从场景里清掉**。
+                //
+                // 不清理的后果：`load_from_disk` 会再加一份新节点，
+                // `insert` 覆盖旧句柄 → **旧节点永远 visible**、
+                // 场景只增不减。每释放重载一次就多一份。
+                if let Some(old_handles) = self.nodes.insert(id.clone(), new_nodes) {
+                    for old in old_handles {
+                        scene.remove_subtree(old);
+                    }
+                    // **已知限制：`Resources` 没有删除 API，旧几何/材质
+                    // 只能留在池子里**（每次重载多一份）。
+                    //
+                    // 不影响正确性（没有节点引用它们了，不会被画）；
+                    // 但长时间漫游时内存会累积。
+                    // 要彻底解决得给 `render-core::Resources` 加
+                    // 「按句柄释放」的 API（并处理「还有别人引用」的
+                    // 情况），是另一层的事。
+                }
+
                 // 这里**不**设 visible——第 3 步的循环会统一处理
                 // （它遍历 `self.nodes` 并按 `visible_set` 设）。
                 //
                 // 新节点此时 `visible` 是 `Node::default()` 的 true，
                 // 但第 3 步紧接着就会把它设成 false（新瓦片不在这一帧的
                 // 可见集里）→ 下一帧才显示。
-                self.nodes.insert(id.clone(), new_nodes);
             }
         }
 
@@ -211,6 +230,53 @@ mod tests {
             rt.visible_count()
         );
         assert!(rt.loaded_count() > 0, "应该有瓦片加载进场景");
+    }
+
+    /// **LRU 释放后重新加载：旧节点不该留在场景里**。
+    ///
+    /// # 这条抓的是一个真 bug
+    ///
+    /// LRU 释放只删了调度器的 `entries`——`scene` 里的节点、`self.nodes`
+    /// 里的句柄都没清。
+    ///
+    /// 下一次同一瓦片被重新请求时：
+    /// - `load_from_disk` 再加载一份 → 场景里**多一份节点 + 几何**
+    /// - `self.nodes.insert` **覆盖**旧句柄 → 旧节点**永远 visible**
+    ///
+    /// 每释放重载一次就多一份，**scene 只增不减**。
+    #[test]
+    fn 重新加载时清旧节点() {
+        let dir = tileset_dir();
+        let Some(mut rt) = TilesRuntime::new(
+            std::path::Path::new(dir),
+            render_tiles3d::SchedulerConfig {
+                // 很小 → 一定会触发 LRU 释放。
+                max_cached_tiles: 1,
+                max_requests_per_frame: 100,
+                ..Default::default()
+            },
+        ) else {
+            return;
+        };
+        let mut scene = Scene::new();
+        let mut resources = render_core::Resources::new();
+        let (c, r) = render_tiles3d::read_tileset_root_sphere(std::path::Path::new(dir))
+            .expect("tileset 有根包围球");
+        let eye = DVec3::new(c[0], c[1], c[2]) + DVec3::new(r * 0.5, r * 0.3, r * 0.8);
+
+        // 跑几帧（触发 LRU 释放 + 重新加载）。
+        for _ in 0..6 {
+            rt.update(eye, 875.0, 1.2, &mut scene, &mut resources);
+        }
+
+        // **场景里的节点数不该随「释放-重载」单调上涨**。
+        let node_count = scene.nodes().iter().count();
+        // 上限：8 个瓦片的内容（每个 1 个几何节点）+ 少量开销。
+        // 如果 bug 在，会涨到几十上百个。
+        assert!(
+            node_count <= 30,
+            "节点数应受控（<=30），实际 {node_count} —— 重新加载时旧节点没清"
+        );
     }
 
     /// **新加载的瓦片节点默认不可见**（要等下一帧调度器纳入可见集）。
