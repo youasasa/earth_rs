@@ -395,25 +395,29 @@ fn merge_scene(
     // 节点：遍历 gltf 场景，把带几何的节点加到 parent 下（带偏移）。
     let mut visited = std::collections::HashSet::new();
     let root = gltf_scene.root();
-    copy_nodes(
-        &gltf_scene,
-        root,
-        scene,
-        parent,
-        offset,
-        &geo_map,
-        &mut visited,
-    );
+    let ctx = CopyCtx {
+        dst_resources: resources,
+        geo_map: &geo_map,
+    };
+    copy_nodes(&gltf_scene, root, scene, parent, offset, &ctx, &mut visited);
 }
 
 /// 递归复制 gltf 场景的节点。
+///
+/// `copy_nodes` 原先有 8 个参数，clippy 报「参数太多（8/7）」。
+/// 把「只读的上下文」打包成一个结构体来降参数。
+struct CopyCtx<'a> {
+    dst_resources: &'a render_core::Resources,
+    geo_map: &'a HashMap<render_core::Handle, render_core::Handle>,
+}
+
 fn copy_nodes(
     src_scene: &Scene,
     src_node: render_core::Handle,
     dst_scene: &mut Scene,
     dst_parent: render_core::Handle,
     offset: DVec3,
-    geo_map: &HashMap<render_core::Handle, render_core::Handle>,
+    ctx: &CopyCtx<'_>,
     visited: &mut std::collections::HashSet<render_core::Handle>,
 ) {
     if !visited.insert(src_node) {
@@ -433,13 +437,26 @@ fn copy_nodes(
     // 几何句柄重映射。
     // 用 let-chain 一次匹配（clippy 要求把两层 `if let` 折起来）。
     new_node.payload = match &new_node.payload {
-        Some(render_core::Payload::Geometry(gh)) => geo_map
+        Some(render_core::Payload::Geometry(gh)) => ctx
+            .geo_map
             .get(gh)
             .map(|nh| render_core::Payload::Geometry(*nh)),
         other => *other,
     };
 
-    let new_handle = dst_scene.add_child_with_radius(dst_parent, new_node, 10.0);
+    // **半径从几何的真实包围盒算**，不能写死 10.0。
+    //
+    // `radius` 用于视锥剔除（`camera.sphere_visible(center, radius)`）：
+    // 写死 10.0 对大模型会把它们错误剔除、对超小模型剔不掉。
+    let radius = match new_node.payload {
+        Some(render_core::Payload::Geometry(gh)) => ctx
+            .dst_resources
+            .geometry(gh)
+            .map(|g| g.bounding_radius())
+            .unwrap_or(10.0),
+        _ => 10.0,
+    };
+    let new_handle = dst_scene.add_child_with_radius(dst_parent, new_node, radius);
 
     for &c in &n.children {
         copy_nodes(
@@ -448,7 +465,7 @@ fn copy_nodes(
             dst_scene,
             new_handle,
             DVec3::ZERO,
-            geo_map,
+            ctx,
             visited,
         );
     }

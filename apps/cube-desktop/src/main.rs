@@ -496,6 +496,10 @@ impl State {
         });
         if tiles_runtime.is_some() {
             log::info!("3D Tiles 调度器已就绪（按 SSE 按需加载）");
+        } else if tiles.is_some() {
+            // `--tiles` 给了但调度器建不起来：场景是空的，**明确告知**
+            // 并说明原因（否则用户只看到一片黑）。
+            log::error!("3D Tiles 调度器初始化失败 —— 场景为空（检查 tileset.json 是否存在）");
         }
         log::info!(
             "场景就绪：{} 个节点、{} 个几何、{} 个材质",

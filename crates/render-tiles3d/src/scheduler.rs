@@ -513,6 +513,49 @@ mod tests {
         assert!(!u.deferred.is_empty(), "剩下的应进 deferred");
     }
 
+    /// **被限速推迟的瓦片，下一帧必须重新被收集**。
+    ///
+    /// # 这条为什么要有
+    ///
+    /// `deferred` 只是「这一帧没发出去的」，调度器**没有**把它存起来
+    /// 下一帧再发。它是靠「没写进 entries → `needs_request` 仍为 true
+    /// → 下一帧重新收集」来工作的。
+    ///
+    /// 如果哪天有人给 `deferred` 的瓦片也写 entries（标成 Loading），
+    /// 那它们就永远发不出去（Loading 不会被 `needs_request` 选中）。
+    #[test]
+    fn 被限速推迟的瓦片下一帧重新收集() {
+        let mut s = TileScheduler::new(
+            make_tree(),
+            ".",
+            SchedulerConfig {
+                max_requests_per_frame: 2,
+                ..Default::default()
+            },
+        );
+        let cam = CameraState::new(DVec3::new(10.0, 0.0, 0.0), 1080.0, 1.0);
+
+        let u1 = s.update(&cam);
+        assert_eq!(u1.to_request.len(), 2, "第一帧限速 2 个");
+        assert_eq!(u1.deferred.len(), 2, "剩下 2 个被推迟");
+
+        // **第一帧没加载任何东西**（模拟异步 IO 还没回来）。
+        // 第二帧：被推迟的那些应该重新出现在 to_request 里。
+        let u2 = s.update(&cam);
+        assert!(
+            !u2.to_request.is_empty(),
+            "第二帧应重新收集被推迟的瓦片，实际 {:?}",
+            u2.to_request
+        );
+        // 且应该是第一帧 deferred 里的那些。
+        for id in &u1.deferred {
+            assert!(
+                u2.to_request.contains(id) || u1.to_request.contains(id),
+                "瓦片 {id} 被推迟后应重新出现"
+            );
+        }
+    }
+
     /// **回退**：子瓦片没加载时，可见集里应该是根。
     #[test]
     fn 子没加载时可见集是根() {
