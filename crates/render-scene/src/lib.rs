@@ -27,9 +27,11 @@
 
 pub mod offscreen;
 pub mod renderer;
+pub mod texture;
 
 pub use offscreen::{FrameMetrics, frame_metrics, render_to_buffer};
 pub use renderer::{FrameContext, SceneRenderer, SceneRendererStats};
+pub use texture::{GpuTexture, TextureUploadError, upload_texture};
 
 #[cfg(test)]
 mod tests {

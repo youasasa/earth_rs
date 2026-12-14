@@ -19,6 +19,7 @@
 use crate::arena::{Arena, Handle};
 use bytemuck::{Pod, Zeroable};
 use render_gpu::RawVertex;
+use thiserror::Error;
 
 /// 几何体。
 #[derive(Debug, Clone, PartialEq)]
@@ -140,6 +141,67 @@ pub enum MeshError {
     },
 }
 
+/// 纹理数据与描述不符。
+///
+/// # 为什么必须校验
+///
+/// 像素数和 `width × height × 每像素字节数` 对不上，`wgpu` 会在
+/// `write_texture` 时 panic（**不是返回 Err**），而且是在渲染线程里，
+/// 栈信息基本看不出来源。VSG 靠 `Data::valueCount()` 与
+/// `Properties::stride` 在内部算总长（`TransferTask::_transferImageInfo`），
+/// 我们在这里显式挡掉。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum TextureError {
+    /// 尺寸为 0。
+    #[error("纹理尺寸不能为 0（{}×{}）", .0, .1)]
+    ZeroSize(u32, u32),
+    /// 像素字节数不符。
+    #[error("像素数据 {actual} 字节，但 {width}×{height}×{bpp} 应为 {expected}")]
+    SizeMismatch {
+        /// 实际长度。
+        actual: usize,
+        /// 期望长度。
+        expected: usize,
+        /// 宽。
+        width: u32,
+        /// 高。
+        height: u32,
+        /// 每像素字节数。
+        bpp: usize,
+    },
+}
+
+impl TextureMeta {
+    /// 每像素字节数。
+    pub fn bytes_per_pixel(&self) -> usize {
+        match self.format {
+            render_gpu::TextureFormat::Rgba8Unorm | render_gpu::TextureFormat::Rgba8UnormSrgb => 4,
+            render_gpu::TextureFormat::Bgra8Unorm | render_gpu::TextureFormat::Bgra8UnormSrgb => 4,
+            render_gpu::TextureFormat::Depth32Float => 4,
+            render_gpu::TextureFormat::Depth24PlusStencil8 => 4,
+        }
+    }
+
+    /// 校验尺寸与数据长度是否自洽。
+    pub fn validate(&self) -> Result<(), TextureError> {
+        if self.width == 0 || self.height == 0 {
+            return Err(TextureError::ZeroSize(self.width, self.height));
+        }
+        let bpp = self.bytes_per_pixel();
+        let expected = self.width as usize * self.height as usize * bpp;
+        if self.data.len() != expected {
+            return Err(TextureError::SizeMismatch {
+                actual: self.data.len(),
+                expected,
+                width: self.width,
+                height: self.height,
+                bpp,
+            });
+        }
+        Ok(())
+    }
+}
+
 // 材质已移到 `crate::material`（对齐 VSG `include/vsg/state/material.h`）。
 // 这里只 re-export，保持旧路径可用。
 pub use crate::material::Material;
@@ -165,7 +227,7 @@ pub struct Resources {
 }
 
 /// 纹理元信息（实际 GPU 纹理由后端持有，这里只记尺寸与格式）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TextureMeta {
     /// 宽。
     pub width: u32,
@@ -173,6 +235,106 @@ pub struct TextureMeta {
     pub height: u32,
     /// 格式。
     pub format: render_gpu::TextureFormat,
+    /// **像素数据**（紧排，无行填充）。
+    ///
+    /// # 对应 VSG
+    ///
+    /// VSG 的 `vsg::Image::data` 是一个 `vsg::Data*`（`include/vsg/state/Image.h:37`），
+    /// 像素、尺寸、格式都挂在 `Data` 上。这里把「数据」和「描述」合进
+    /// 一个结构——Rust 没有 VSG 那套 `Inherit<Object, Data>` 的深继承，
+    /// 合在一起更直接。
+    ///
+    /// 长度必须等于 `width * height * format 每像素字节数`，
+    /// 由 [`TextureMeta::validate`] 检查。**不做行对齐填充**：
+    /// 上传时由后端自己做 staging 拷贝（见 `render-scene::texture`）。
+    pub data: Vec<u8>,
+    /// 采样方式。
+    pub sampler: TextureSampler,
+}
+
+/// 纹理采样参数。
+///
+/// # 对应 VSG
+///
+/// 字段逐个照 `vsg::Sampler`（`include/vsg/state/Sampler.h:30-45`）。
+/// **默认值也照抄 VSG 的成员初值**，不是我们自己拍的：
+///
+/// | 字段 | VSG 默认 | 这里默认 |
+/// | --- | --- | --- |
+/// | `mag_filter` / `min_filter` | `VK_FILTER_LINEAR` | `Linear` |
+/// | `mipmap_mode` | `VK_SAMPLER_MIPMAP_MODE_LINEAR` | `Linear` |
+/// | `address_mode_*` | `VK_SAMPLER_ADDRESS_MODE_REPEAT` | `Repeat` |
+/// | `anisotropy_enable` | `VK_FALSE` | `false` |
+/// | `border_color` | `VK_BORDER_COLOR_INT_OPAQUE_BLACK` | `OpaqueBlack` |
+///
+/// **影像瓦片必须用 `ClampToEdge`**：相邻瓦片的 UV 若走 `Repeat`
+/// 会在边缘采到对侧像素，接缝处出现细线。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextureSampler {
+    /// 放大过滤。
+    pub mag_filter: FilterMode,
+    /// 缩小过滤。
+    pub min_filter: FilterMode,
+    /// mipmap 之间如何插值。
+    pub mipmap_filter: FilterMode,
+    /// U 方向越界处理。
+    pub address_u: AddressMode,
+    /// V 方向越界处理。
+    pub address_v: AddressMode,
+}
+
+/// 过滤模式（对应 `VkFilter`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FilterMode {
+    /// 最近邻。
+    Nearest,
+    /// 线性插值。VSG 默认。
+    #[default]
+    Linear,
+}
+
+/// 越界寻址（对应 `VkSamplerAddressMode`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AddressMode {
+    /// 重复平铺。VSG 的默认值。
+    #[default]
+    Repeat,
+    /// 钳到边缘。
+    ///
+    /// **影像瓦片应该用这个**：瓦片是整颗地球的一块，边缘不该和对侧接。
+    ClampToEdge,
+    /// 镜像重复。
+    MirrorRepeat,
+    /// 越界返回边框色。
+    ClampToBorder,
+}
+
+impl Default for TextureSampler {
+    /// 与 `vsg::Sampler` 的成员初值一致。
+    fn default() -> Self {
+        Self {
+            mag_filter: FilterMode::Linear,
+            min_filter: FilterMode::Linear,
+            mipmap_filter: FilterMode::Linear,
+            address_u: AddressMode::Repeat,
+            address_v: AddressMode::Repeat,
+        }
+    }
+}
+
+impl TextureSampler {
+    /// **影像瓦片**的采样配置：线性过滤 + 钳边。
+    ///
+    /// 单列出来是因为这个组合在 GIS 里出现频率极高，且**用错就会出接缝**。
+    pub fn for_imagery_tile() -> Self {
+        Self {
+            mag_filter: FilterMode::Linear,
+            min_filter: FilterMode::Linear,
+            mipmap_filter: FilterMode::Linear,
+            address_u: AddressMode::ClampToEdge,
+            address_v: AddressMode::ClampToEdge,
+        }
+    }
 }
 
 impl Resources {

@@ -46,7 +46,10 @@ pub use arena::{Arena, Handle};
 pub use camera::{Camera, CameraError};
 pub use command::{Command, CommandList};
 pub use controller::{CameraController, Viewpoint};
-pub use geometry::{Geometry, MeshError, Resources, TextureMeta, unit_cube};
+pub use geometry::{
+    AddressMode, FilterMode, Geometry, MeshError, Resources, TextureError, TextureMeta,
+    TextureSampler, unit_cube,
+};
 pub use light::{Light, LightSet};
 pub use material::{Material, PbrMaterial, PhongMaterial, TexCoordIndices};
 pub use scene::{Node, Payload, Scene};
