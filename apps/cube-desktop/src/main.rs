@@ -417,7 +417,7 @@ impl State {
         // 用设备探测到的最高 MSAA（不是写死 4）。
         let info = gpu.adapter_info();
         let want_samples = if no_msaa { 1 } else { info.max_sample_count };
-        let renderer = SceneRenderer::new(&device, config.format, size, want_samples);
+        let mut renderer = SceneRenderer::new(&device, &queue, config.format, size, want_samples);
         log::info!(
             "抗锯齿：{}x MSAA（设备最高支持 {}x{}）",
             renderer.sample_count(),
@@ -446,6 +446,26 @@ impl State {
             resources.geometry_count(),
             resources.material_count()
         );
+
+        // **把所有纹理一次性传到 GPU**（对应 VSG 的 `TransferTask` 阶段）。
+        //
+        // 放在这里而不是 `draw` 里：上传是昂贵的一次性动作（分配 GPU
+        // 内存 + 拷贝像素），放进每帧路径会让漫游时反复检查几千个几何。
+        //
+        // 上传失败**只记日志不中断**：一张瓦片纹理失败不该让整个场景
+        // 起不来（那张图会退化成白色兜底）。
+        for (handle, meta) in resources.textures_iter() {
+            if let Err(e) = renderer.upload_texture(&device, &queue, handle, meta) {
+                log::error!("纹理上传失败（句柄 {:?}）：{e}", handle);
+            }
+        }
+        if resources.texture_count() > 0 {
+            log::info!(
+                "纹理：{} 张，已上传 {} 张",
+                resources.texture_count(),
+                renderer.cached_textures()
+            );
+        }
 
         Ok(Self {
             window,

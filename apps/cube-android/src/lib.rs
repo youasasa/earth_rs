@@ -109,7 +109,7 @@ impl State {
             config.desired_maximum_frame_latency
         );
 
-        let renderer = SceneRenderer::new(&device, config.format, size, 4);
+        let renderer = SceneRenderer::new(&device, &queue, config.format, size, 4);
 
         // 场景：与 desktop 的 `--scene cube` 一致。
         let mut scene = Scene::new();

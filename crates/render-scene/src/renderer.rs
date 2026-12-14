@@ -81,6 +81,19 @@ pub struct SceneRenderer {
     /// 共享的绑定组布局（每个物体的 bind group 都用它创建）。
     frame_bgl: wgpu::BindGroupLayout,
 
+    /// **已上传的纹理**（按 `render_core::Handle`）。
+    ///
+    /// 与 `uploaded`（几何）同样按句柄缓存。纹理上传比几何更贵
+    /// （要分配 GPU 内存 + 拷贝像素），更不能每帧重传。
+    uploaded_textures: std::collections::HashMap<Handle, crate::texture::GpuTexture>,
+
+    /// **白色兜底纹理**（1×1）。
+    ///
+    /// 没有纹理的几何也必须绑一个，因为描述符集合的每个槽都要有值
+    /// ——这是 Vulkan/WebGPU 的硬性要求，不能「空着不绑」。
+    /// 白色相乘后等于不改变材质本色。
+    white_texture: crate::texture::GpuTexture,
+
     /// 已上传的几何缓存（按 `render_core::Handle`）。
     uploaded: std::collections::HashMap<Handle, UploadedMesh>,
     /// **渲染桶**（对齐 VSG `RecordTraversal` 的 `bins`）。
@@ -192,6 +205,14 @@ struct Frame {
 
 @group(0) @binding(0) var<uniform> frame: Frame;
 
+// **基础色纹理**（对应 VSG `vsg::DescriptorImage`）。
+//
+// 没有纹理的物体也绑 here：绑的是一张 1×1 的**白色**纹理，
+// 相乘后等于不改变本色。这是 VSG 的常规做法——描述符集合里
+// 每个槽都必须有值，不能「空着」，所以用默认纹理兜底。
+@group(0) @binding(1) var base_tex: texture_2d<f32>;
+@group(0) @binding(2) var base_sampler: sampler;
+
 struct VsIn {
     @location(0) position: vec3<f32>,
     @location(1) normal: vec3<f32>,
@@ -295,7 +316,16 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     //
     // 对应 VSG 的 `materialValue`：材质是「状态」，由 StateGroup 挂在
     // 场景图上，遍历时推进 uniform。
-    let base = frame.mat_diffuse.rgb;
+    // **基础色 = 材质色 × 纹理色**。
+    //
+    // 对应 VSG 的采样路径：`vsg::DescriptorImage` 把纹理绑到片元的
+    // `sampler2D`，材质里的 `diffuse` 与采样结果相乘。
+    //
+    // 用 `textureSampleLevel(.., 0.0)` 而**不是** `textureSample`：
+    // 后者要靠屏幕空间导数算 LOD，不能出现在「提前 return 的分支」之后，
+    // WebGPU 会直接判编译失败（原生 wgpu 却容忍）。这条坑本项目踩过。
+    let texel = textureSampleLevel(base_tex, base_sampler, in.uv, 0.0);
+    let base = frame.mat_diffuse.rgb * texel.rgb;
     let mat_ambient = frame.mat_ambient.rgb;
     let mat_specular = frame.mat_specular.rgb;
     let emissive = frame.mat_emissive.rgb;
@@ -346,8 +376,11 @@ impl SceneRenderer {
     /// `max_sample_count` 来自 `render_gpu::AdapterInfo::max_sample_count`
     /// （设备实际支持的最高值）。**不要传 4 了事**：Web / 低端 Android
     /// 上可能只有 1，写死会让纹理创建失败、整帧空白。
+    /// `queue` 用来建那张 1×1 白色兜底纹理（`create_texture_with_data`
+    /// 需要一个 queue）。渲染器本身用它，后续的纹理热更新也一样。
     pub fn new(
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         color_format: wgpu::TextureFormat,
         size: (u32, u32),
         max_sample_count: u32,
@@ -359,16 +392,42 @@ impl SceneRenderer {
         // 每帧 uniform 的绑定组布局（每个物体各建一份 bind group）。
         let frame_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("frame bgl"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
                 },
-                count: None,
-            }],
+                // **基础色纹理**。
+                //
+                // `visibility` 只给 `FRAGMENT`：VSG 的
+                // `DescriptorSetLayoutBinding::stageFlags` 在这里就是
+                // `VK_SHADER_STAGE_FRAGMENT_BIT`（见
+                // `TransferTask.cpp` 里 `dstStageMask` 的注释与用法）。
+                //
+                // 给成 `NONE` 或漏掉 → 着色器读不到，**整幅黑且不报错**。
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
         });
 
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -463,6 +522,8 @@ impl SceneRenderer {
             size: (0, 0),
             pipeline,
             frame_bgl,
+            uploaded_textures: std::collections::HashMap::new(),
+            white_texture: create_white_texture(device, queue),
             uploaded: std::collections::HashMap::new(),
             bins: render_core::bins::default_bins(),
             commands: render_core::command::CommandList::new(),
@@ -581,13 +642,30 @@ impl SceneRenderer {
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
+            // 有贴图就用自己的，没有就用共享的白色兜底图。
+            //
+            // **必须绑定**：描述符集合里不能有空槽。白色相乘等于不变。
+            let tex = geo
+                .texture
+                .and_then(|h| self.uploaded_textures.get(&h))
+                .unwrap_or(&self.white_texture);
             let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("object frame bg"),
                 layout: &self.frame_bgl,
-                entries: &[wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: frame_buffer.as_entire_binding(),
-                }],
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: frame_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&tex.view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(&tex.sampler),
+                    },
+                ],
             });
             e.insert(UploadedMesh {
                 vertex_buffer: vbuf,
@@ -598,6 +676,38 @@ impl SceneRenderer {
             });
         }
         self.uploaded.get(&handle)
+    }
+
+    /// 上传一张纹理（按句柄缓存，重复调用直接复用）。
+    ///
+    /// # 为什么要显式调用而不是在 `draw` 里自动上传
+    ///
+    /// 上传要 `queue.write_texture`，是**昂贵的**一次性动作（分配 GPU
+    /// 内存 + 拷贝像素）。放在 `draw` 里意味着每帧都要检查一遍所有
+    /// 几何的纹理——地球漫游时几何有几千个，每帧遍历一遍纯属浪费。
+    ///
+    /// 由调用方在「加载完瓦片 / 改完贴图」时调一次，之后 `draw`
+    /// 只按句柄取。
+    ///
+    /// 对应 VSG 的 `TransferTask`：上传是**独立阶段**，不在录制遍历里。
+    pub fn upload_texture(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        handle: Handle,
+        meta: &render_core::TextureMeta,
+    ) -> Result<(), crate::texture::TextureUploadError> {
+        if self.uploaded_textures.contains_key(&handle) {
+            return Ok(());
+        }
+        let tex = crate::texture::upload_texture(device, queue, meta)?;
+        self.uploaded_textures.insert(handle, tex);
+        Ok(())
+    }
+
+    /// 已缓存的纹理数（诊断用）。
+    pub fn cached_textures(&self) -> usize {
+        self.uploaded_textures.len()
     }
 
     /// 丢弃某个几何的 GPU 资源。
@@ -1104,6 +1214,68 @@ fn create_scene_pipeline(
     // 平台条件编译，否则 Web/原生迟早各长一套。
     drop(scope.pop());
     pipeline
+}
+
+/// 造一张 1×1 的白色纹理，供没有贴图的物体兜底使用。
+///
+/// # 为什么必须有
+///
+/// Vulkan / WebGPU 的描述符集合里**每个槽都必须绑一个有效资源**，
+/// 不能「这个物体没纹理就不绑」。所以要么给每个无纹理物体单独造一张
+/// 白图（浪费），要么共享一张（这里）。
+///
+/// 白色 × 材质色 = 材质色，等于不改变外观。
+///
+/// # 为什么不用 `queue.write_texture`
+///
+/// `SceneRenderer::new` 的签名里没有 `queue`，而且加参数会波及
+/// 三端所有调用点。`create_texture_with_data` 在创建时就带数据，
+/// 不需要 queue。
+fn create_white_texture(device: &wgpu::Device, queue: &wgpu::Queue) -> crate::texture::GpuTexture {
+    use wgpu::util::DeviceExt as _;
+    let meta = render_core::TextureMeta {
+        width: 1,
+        height: 1,
+        // 兜底图是**颜色**，用 sRGB 格式与真实贴图保持一致——
+        // 格式不同会导致管线在切物体时状态变化更多。
+        format: render_gpu::TextureFormat::Rgba8UnormSrgb,
+        data: vec![255, 255, 255, 255],
+        sampler: render_core::TextureSampler::for_imagery_tile(),
+    };
+    let texture = device.create_texture_with_data(
+        queue,
+        &wgpu::TextureDescriptor {
+            label: Some("white fallback"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        },
+        wgpu::util::TextureDataOrder::LayerMajor,
+        &meta.data,
+    );
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("white fallback sampler"),
+        address_mode_u: wgpu::AddressMode::ClampToEdge,
+        address_mode_v: wgpu::AddressMode::ClampToEdge,
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        ..Default::default()
+    });
+    crate::texture::GpuTexture {
+        view,
+        sampler,
+        size: (1, 1),
+    }
 }
 
 /// 渲染统计。

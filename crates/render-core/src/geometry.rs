@@ -30,6 +30,25 @@ pub struct Geometry {
     pub indices: Vec<u32>,
     /// 材质句柄。
     pub material: Handle,
+    /// 纹理句柄（可选）。
+    ///
+    /// # 为什么挂在 `Geometry` 而不是 `PhongMaterial`
+    ///
+    /// `PhongMaterial` 是 `#[repr(C)] + Pod`，**整块按字节传给 GPU**
+    /// （对应它只承载 `vsg::PhongMaterial` 那 8 个 vec4 加参数）。
+    /// 往里塞一个 `Handle` 会破坏 POD，也会让材质大小随引擎内部
+    /// 细节变化。
+    ///
+    /// VSG 里这两件事也是分开的：
+    ///
+    /// - `vsg::PhongMaterial` → `mat_ambient/diffuse/specular/emissive`
+    ///   四个 vec4（`include/vsg/state/material.h`）
+    /// - `vsg::DescriptorImage` → 纹理绑定，挂在 `StateGroup` 的
+    ///   `stateCommands` 里（`include/vsg/state/DescriptorImage.h`）
+    ///
+    /// 我们这里 `Geometry` 承担了「这张网格怎么画」的角色，所以纹理
+    /// 挂在它上面。
+    pub texture: Option<Handle>,
     /// 图元类型（由 `render-gpu` 定义）。
     pub topology: render_gpu::PrimitiveTopology,
     /// 调试名。
@@ -42,6 +61,7 @@ impl Default for Geometry {
             vertices: Vec::new(),
             indices: Vec::new(),
             material: Handle::INVALID,
+            texture: None,
             topology: render_gpu::PrimitiveTopology::TriangleList,
             name: String::new(),
         }
@@ -359,6 +379,26 @@ impl Resources {
         self.textures.insert(t)
     }
 
+    /// 遍历所有纹理（句柄 + 数据）。
+    ///
+    /// # 为什么要这个入口
+    ///
+    /// 渲染器在初始化时要**一次性**把所有纹理传到 GPU（对应 VSG 的
+    /// `TransferTask` 阶段——上传是独立于绘制遍历的）。没有这个遍历
+    /// 入口，调用方就只能自己记着「我加过哪些纹理」，容易漏。
+    ///
+    /// # 为什么返回迭代器而不是 `Vec`
+    ///
+    /// 纹理数据可能有几百 MB（影像瓦片），不能为了遍历复制一份。
+    pub fn textures_iter(&self) -> impl Iterator<Item = (Handle, &TextureMeta)> {
+        self.textures.iter()
+    }
+
+    /// 纹理数量。
+    pub fn texture_count(&self) -> usize {
+        self.textures.len()
+    }
+
     /// 加入一组状态命令（供 `Payload::StateGroup` 引用）。
     pub fn add_state_group(&mut self, cmds: Vec<crate::state::StateCommand>) -> Handle {
         self.state_groups.insert(cmds)
@@ -461,6 +501,7 @@ pub fn unit_cube() -> Geometry {
         vertices,
         indices,
         material: Handle::INVALID,
+        texture: None,
         topology: render_gpu::PrimitiveTopology::TriangleList,
         name: "unit_cube".into(),
     }

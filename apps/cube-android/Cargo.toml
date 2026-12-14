@@ -17,7 +17,6 @@ render-scene = { workspace = true }
 wgpu = { workspace = true }
 glam = { workspace = true }
 log = { workspace = true }
-pollster = { workspace = true }
 
 # Android 上必须启用 `android-native-activity`——winit 靠它把
 # `android_main` 接进 `NativeActivity`。workspace 里 winit 是

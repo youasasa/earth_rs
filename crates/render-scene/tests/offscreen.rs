@@ -59,6 +59,20 @@ fn build_scene() -> (Scene, Resources) {
 /// **实现已提到 crate 里**（`render_scene::render_to_buffer`）——
 /// Android 端要用同一份，不能各写一遍。这里只保留这个薄壳，
 /// 让 18 条既有测试的调用点一行都不用改。
+fn render_to_buffer_with_textures(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    scene: &Scene,
+    resources: &Resources,
+    camera: &Camera,
+    size: (u32, u32),
+    textures: &[(render_core::Handle, &render_core::TextureMeta)],
+) -> Vec<u8> {
+    render_scene::render_to_buffer_with_textures(
+        device, queue, scene, resources, camera, size, textures,
+    )
+}
+
 fn render_to_buffer(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -322,7 +336,7 @@ fn msaa产生边缘过渡像素() {
             texture_binding_view_dimension: None,
         });
         let view = color.create_view(&wgpu::TextureViewDescriptor::default());
-        let mut renderer = SceneRenderer::new(&device, format, size, samples);
+        let mut renderer = SceneRenderer::new(&device, &queue, format, size, samples);
         assert_eq!(
             renderer.sample_count(),
             samples.max(1).min(renderer.sample_count().max(samples)),
@@ -408,20 +422,20 @@ fn msaa产生边缘过渡像素() {
 /// 上的正常路径，不能崩。
 #[test]
 fn 采样数降级() {
-    let Some((device, _queue)) = try_device() else {
+    let Some((device, queue)) = try_device() else {
         return;
     };
     let format = wgpu::TextureFormat::Rgba8UnormSrgb;
     // 设备声称只支持 1。
-    let r = SceneRenderer::new(&device, format, (64, 64), 1);
+    let r = SceneRenderer::new(&device, &queue, format, (64, 64), 1);
     assert_eq!(r.sample_count(), 1, "设备只支持 1 时应降级到 1");
 
     // 设备支持 8、我们只要 4 → 4。
-    let r = SceneRenderer::new(&device, format, (64, 64), 8);
+    let r = SceneRenderer::new(&device, &queue, format, (64, 64), 8);
     assert_eq!(r.sample_count(), 4, "要求 4、支持 8 时应取 4");
 
     // 要求 3 → 只能是 1 或 4，取 1（宁可不开，也不要创建失败）。
-    let r = SceneRenderer::new(&device, format, (64, 64), 3);
+    let r = SceneRenderer::new(&device, &queue, format, (64, 64), 3);
     assert!(
         r.sample_count() == 1 || r.sample_count() == 4,
         "采样数只能是 1 或 4（WebGPU 规范保证），实际 {}",
@@ -1292,7 +1306,7 @@ fn 渲染器走command路径() {
     });
     let view = color.create_view(&wgpu::TextureViewDescriptor::default());
 
-    let mut renderer = SceneRenderer::new(&device, format, size, 1);
+    let mut renderer = SceneRenderer::new(&device, &queue, format, size, 1);
     let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("cmd-path"),
     });
@@ -1337,4 +1351,113 @@ fn 渲染器走command路径() {
     // 统计必须从命令列表推导（不是录制时另外累加）。
     assert_eq!(renderer.draw_calls, 1, "draw_calls 应由命令列表推导");
     assert_eq!(renderer.triangles, 12, "立方体 12 个三角形");
+}
+
+/// **纹理真的进了着色器**：材质白 + 纹理红 → 立方体应该是红的。
+///
+/// # 判据为什么这样选
+///
+/// - 材质给白色 `(1,1,1)`：白色 × 纹理色 = 纹理色，排除了材质干扰
+/// - 纹理给纯红 `(255,0,0)`：如果纹理**没生效**（走进白色兜底），
+///   物体就是白的，红通道和蓝通道会**一样大**；生效后才会有
+///   「R 明显大于 B」
+/// - 用「差异」而不是「绝对值」：光照强度、阴影面、环境光都会改变
+///   具体数值，但 `R - B` 的**符号**只由纹理决定
+///
+/// 对照组：同一场景不上传纹理（走白色兜底），`R-B` 应该接近 0。
+#[test]
+fn 纹理颜色真的影响着色() {
+    let Some((device, queue)) = try_device() else {
+        return;
+    };
+
+    let size = (256u32, 256u32);
+    let camera = Camera::new(
+        DVec3::new(2.2, 1.6, 3.0),
+        DVec3::ZERO,
+        DVec3::Y,
+        Camera::fov_y_from_horizontal(90f64.to_radians(), size),
+        size,
+    );
+
+    // 材质纯白，确保看到的变化全部来自纹理。
+    let mut scene = Scene::new();
+    let mut res = Resources::new();
+    let mat = res.add_material(Material::solid(glam::Vec4::new(1.0, 1.0, 1.0, 1.0)));
+    let tex_handle = res.add_texture(render_core::TextureMeta {
+        width: 4,
+        height: 4,
+        format: render_gpu::TextureFormat::Rgba8UnormSrgb,
+        // 纯红。
+        data: [255u8, 0, 0, 255].repeat(16),
+        sampler: render_core::TextureSampler::for_imagery_tile(),
+    });
+    let geo = res
+        .add_geometry(Geometry {
+            material: mat,
+            texture: Some(tex_handle),
+            ..render_core::unit_cube()
+        })
+        .expect("立方体合法");
+    scene.add(Node {
+        payload: Some(Payload::Geometry(geo)),
+        ..Default::default()
+    });
+
+    // 对照组：不上传纹理 → 走白色兜底。
+    let no_tex = render_to_buffer(&device, &queue, &scene, &res, &camera, size);
+
+    // 实验组：上传红色纹理。
+    let red_tex = render_core::TextureMeta {
+        width: 4,
+        height: 4,
+        format: render_gpu::TextureFormat::Rgba8UnormSrgb,
+        data: [255u8, 0, 0, 255].repeat(16),
+        sampler: render_core::TextureSampler::for_imagery_tile(),
+    };
+    let with_tex = render_to_buffer_with_textures(
+        &device,
+        &queue,
+        &scene,
+        &res,
+        &camera,
+        size,
+        &[(tex_handle, &red_tex)],
+    );
+
+    // 只统计「有明显的物体像素」——背景是深蓝，R 远小于 B。
+    let red_bias = |px: &[u8]| -> f64 {
+        let mut sum = 0i64;
+        let mut n = 0i64;
+        for p in px.as_chunks::<4>().0 {
+            // 只看亮起来的像素（避开背景）。
+            let luma = p[0] as i32 + p[1] as i32 + p[2] as i32;
+            if luma > 150 {
+                sum += p[0] as i64 - p[2] as i64;
+                n += 1;
+            }
+        }
+        if n == 0 { 0.0 } else { sum as f64 / n as f64 }
+    };
+
+    let bias_no_tex = red_bias(&no_tex);
+    let bias_with_tex = red_bias(&with_tex);
+    eprintln!("无纹理 R-B 偏置 {bias_no_tex:.1} | 有红纹理 R-B 偏置 {bias_with_tex:.1}");
+
+    // 对照组应当是白色 → R 与 B 接近（|偏置| 小）。
+    assert!(
+        bias_no_tex.abs() < 12.0,
+        "白色兜底时 R 与 B 应接近，实际偏置 {bias_no_tex:.1}"
+    );
+    // 实验组必须是红色 → R 明显大于 B。阈值 40 远超抖动范围。
+    assert!(
+        bias_with_tex > 40.0,
+        "贴红色纹理后 R 应明显大于 B，实际偏置 {bias_with_tex:.1}（纹理没生效？）"
+    );
+    // 两组必须有明显差异，否则说明「有没有纹理都一样」。
+    assert!(
+        bias_with_tex - bias_no_tex > 40.0,
+        "上传纹理前后的差异太小（{:.1}），纹理可能没绑上",
+        bias_with_tex - bias_no_tex
+    );
 }

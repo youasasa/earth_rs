@@ -220,7 +220,7 @@ impl WebApp {
         surface.configure(&device, &config);
 
         let surface_format = config.format;
-        let renderer = SceneRenderer::new(&device, surface_format, size, 4);
+        let renderer = SceneRenderer::new(&device, &queue, surface_format, size, 4);
 
         // 场景：与 desktop 的 `--scene cube` 完全一致。
         let mut scene = Scene::new();

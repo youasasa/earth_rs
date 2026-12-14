@@ -38,6 +38,28 @@ pub fn render_to_buffer(
     camera: &Camera,
     size: (u32, u32),
 ) -> Vec<u8> {
+    render_to_buffer_with_textures(device, queue, scene, resources, camera, size, &[])
+}
+
+/// 带纹理上传的离屏渲染。
+///
+/// `textures` 是 `(句柄, 纹理数据)` —— 在 `draw` 之前逐张上传。
+/// 几何的 `texture` 字段指向的句柄必须在这里出现过，否则会退化成
+/// 白色兜底（**不会报错**，只是看起来「没贴图」）。
+///
+/// # 为什么是独立函数而不是给原函数加参数
+///
+/// 原函数的 18 个调用点都不需要纹理；加必填参数会让它们全都要改
+/// （而且改的全是无关噪音）。
+pub fn render_to_buffer_with_textures(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    scene: &Scene,
+    resources: &Resources,
+    camera: &Camera,
+    size: (u32, u32),
+    textures: &[(render_core::Handle, &render_core::TextureMeta)],
+) -> Vec<u8> {
     let format = wgpu::TextureFormat::Rgba8UnormSrgb;
     let color = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("offscreen color"),
@@ -58,7 +80,14 @@ pub fn render_to_buffer(
 
     // 固定用 4x：既能验证 MSAA 路径，又不依赖设备。
     // 不支持 4x 的设备上 `pick_sample_count` 会降到 1，仍然能跑。
-    let mut renderer = crate::SceneRenderer::new(device, format, size, 4);
+    let mut renderer = crate::SceneRenderer::new(device, queue, format, size, 4);
+    // **上传必须在 draw 之前**：`draw` 是按句柄取已上传的纹理，
+    // 没上传就用白色兜底。
+    for (handle, meta) in textures {
+        renderer
+            .upload_texture(device, queue, *handle, meta)
+            .expect("测试纹理应能上传");
+    }
     let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("offscreen"),
     });

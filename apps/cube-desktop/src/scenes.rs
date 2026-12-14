@@ -48,13 +48,22 @@ pub struct DemoScene {
 }
 
 /// 可用的场景名（供 `--help` 和错误提示）。
-pub const SCENE_NAMES: &[&str] = &["cube", "materials", "unlit", "culling", "lights", "matte"];
+pub const SCENE_NAMES: &[&str] = &[
+    "cube",
+    "materials",
+    "unlit",
+    "culling",
+    "lights",
+    "matte",
+    "texture",
+];
 
 /// 搭一个场景。
 ///
 /// 未知名字时回退到 `cube` 并打警告——示例程序不该因为参数写错就退出。
 pub fn build(name: &str) -> DemoScene {
     match name {
+        "texture" => texture_demo(),
         "materials" => materials_demo(),
         "unlit" => unlit_demo(),
         "culling" => culling_demo(),
@@ -69,6 +78,81 @@ pub fn build(name: &str) -> DemoScene {
             }
             cube_demo()
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 纹理：棋盘格贴图
+// ---------------------------------------------------------------------------
+
+/// 生成一张棋盘格 RGBA8 纹理。
+///
+/// # 为什么用棋盘格而不是纯色
+///
+/// 纯色只能验证「纹理通道通不通」，看不出 **UV 是否正确**。
+/// 棋盘格的格子边界能直接暴露三类问题：
+///
+/// - UV 上下颠倒（格子错位）
+/// - UV 缩放错（格子大小不均）
+/// - 采样器寻址错（边缘出现拉伸条纹）
+fn checker_texture(size: u32, cells: u32) -> render_core::TextureMeta {
+    let cell_px = size / cells;
+    let mut data = Vec::with_capacity((size * size * 4) as usize);
+    for y in 0..size {
+        for x in 0..size {
+            let dark = ((x / cell_px) + (y / cell_px)).is_multiple_of(2);
+            if dark {
+                // 深蓝灰，与背景区分开。
+                data.extend_from_slice(&[40, 60, 90, 255]);
+            } else {
+                // 暖白。
+                data.extend_from_slice(&[235, 220, 190, 255]);
+            }
+        }
+    }
+    render_core::TextureMeta {
+        width: size,
+        height: size,
+        format: render_gpu::TextureFormat::Rgba8UnormSrgb,
+        data,
+        sampler: render_core::TextureSampler::for_imagery_tile(),
+    }
+}
+
+fn texture_demo() -> DemoScene {
+    let mut scene = Scene::new();
+    let mut resources = Resources::new();
+    add_lights(&mut scene);
+
+    // **材质给纯白**：白色 × 纹理色 = 纹理色，看到的就是贴图本身。
+    let mat = resources.add_material(Material::solid(Vec4::new(1.0, 1.0, 1.0, 1.0)));
+    let tex = resources.add_texture(checker_texture(256, 8));
+
+    let geo = resources
+        .add_geometry(Geometry {
+            material: mat,
+            texture: Some(tex),
+            ..render_core::unit_cube()
+        })
+        .expect("立方体几何合法");
+    let cube = scene.add_child_with_radius(
+        scene.root(),
+        Node {
+            payload: Some(Payload::Geometry(geo)),
+            name: "textured_cube".into(),
+            ..Default::default()
+        },
+        render_core::unit_cube().bounding_radius(),
+    );
+
+    DemoScene {
+        scene,
+        resources,
+        spinners: vec![cube],
+        eye: DVec3::new(2.2, 1.6, 3.0),
+        target: DVec3::ZERO,
+        description: "纹理：棋盘格贴图（验证 UV 与采样器）",
+        spin_offsets: vec![0.0],
     }
 }
 

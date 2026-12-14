@@ -382,7 +382,6 @@ version = "0.1.0"
 dependencies = [
  "glam",
  "log",
- "pollster",
  "render-core",
  "render-gpu",
  "render-scene",

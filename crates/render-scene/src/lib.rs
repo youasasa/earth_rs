@@ -29,7 +29,9 @@ pub mod offscreen;
 pub mod renderer;
 pub mod texture;
 
-pub use offscreen::{FrameMetrics, frame_metrics, render_to_buffer};
+pub use offscreen::{
+    FrameMetrics, frame_metrics, render_to_buffer, render_to_buffer_with_textures,
+};
 pub use renderer::{FrameContext, SceneRenderer, SceneRendererStats};
 pub use texture::{GpuTexture, TextureUploadError, upload_texture};
 
