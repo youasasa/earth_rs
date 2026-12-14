@@ -67,6 +67,8 @@ struct State {
     input: InputState,
     size: (u32, u32),
     spin: f64,
+    /// 交换链超时计数（用于日志去重）。
+    timeouts: u32,
 }
 
 impl State {
@@ -94,11 +96,17 @@ impl State {
         let size = (size.0.max(1), size.1.max(1));
         let config = render_wgpu::WgpuGpu::choose_surface_config(&surface, adapter, size.0, size.1);
         surface.configure(&device, &config);
+        // 把 surface 的**完整**配置打出来：真机上报「取纹理超时」时，
+        // 这三项是首要排查对象（present_mode 是否被接受、alpha_mode
+        // 有没有降级、frame_latency 是否过大）。
         log::info!(
-            "Android surface: {:?} {}×{}",
+            "Android surface: {:?} {}×{} present={:?} alpha={:?} latency={}",
             config.format,
             config.width,
-            config.height
+            config.height,
+            config.present_mode,
+            config.alpha_mode,
+            config.desired_maximum_frame_latency
         );
 
         let renderer = SceneRenderer::new(&device, config.format, size, 4);
@@ -134,6 +142,7 @@ impl State {
             input: InputState::new(size),
             size,
             spin: 0.0,
+            timeouts: 0,
         })
     }
 
@@ -180,6 +189,7 @@ impl State {
             &camera,
             size,
         );
+        log::info!("[自检] render_to_buffer 返回 {} 字节", px.len());
         let m = render_scene::frame_metrics(&px);
         format!(
             "离屏自检：{}×{} 非背景 {:.1}%（{} px）平均亮度 {:.1} 背景 {:?}",
@@ -214,7 +224,16 @@ impl State {
                 }
             }
             wgpu::CurrentSurfaceTexture::Timeout => {
-                log::warn!("取纹理超时");
+                // **去重**：模拟器上会每秒一次无限刷屏，把真正有用的日志
+                // 挤出缓冲区。前 3 次提示，之后静默。
+                //
+                // 已知：Android 模拟器（SwiftShader 或 -gpu host）的
+                // SurfaceFlinger 拿不到交换链 buffer，screencap 也是纯黑。
+                // 这是模拟器限制，不是代码问题（桌面/Web 都正常）。
+                self.timeouts += 1;
+                if self.timeouts <= 3 {
+                    log::warn!("取纹理超时（第 {} 次）—— 模拟器上属已知限制", self.timeouts);
+                }
                 return;
             }
             wgpu::CurrentSurfaceTexture::Occluded => return,
