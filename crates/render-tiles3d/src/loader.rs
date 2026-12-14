@@ -91,6 +91,105 @@ pub struct Stats {
     pub errors: Vec<String>,
 }
 
+/// 加载**单个瓦片内容**（b3dm / i3dm / cmpt / glb）并合并进场景。
+///
+/// 这是给调度器用的：调度器按 SSE 决定「要请求哪个瓦片」，然后调用
+/// 这个函数去读那个瓦片的文件。
+///
+/// 返回合并进来的**第一个几何的句柄**（可能为 None：没有几何）。
+/// 之后 `TileScheduler::on_loaded(id, handle)` 会把它记进缓存。
+///
+/// # 为什么返回句柄而不是 `()`
+///
+/// 调度器要记住「这个瓦片加载出来的几何是哪个」，以便：
+/// - 可见集直接引用它去画
+/// - LRU 释放时知道要 `forget` 哪些几何
+pub fn load_content_to_scene(
+    path: &Path,
+    scene: &mut Scene,
+    resources: &mut render_core::Resources,
+) -> Result<render_core::Handle, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("读文件失败：{e}"))?;
+    if bytes.len() < 4 {
+        return Err("文件太短".into());
+    }
+    let magic = &bytes[0..4];
+    let parent = scene.root();
+
+    // 记录合并前后的几何数，最后返回新加入的最后一个句柄。
+    let before = resources.geometry_count();
+
+    match magic {
+        b"b3dm" => {
+            let c = b3dm::parse(&bytes).map_err(|e| e.to_string())?;
+            let rtc = c.rtc_center.unwrap_or([0.0, 0.0, 0.0]);
+            let world = DVec3::new(rtc[0], rtc[1], rtc[2]);
+            let gltf = render_gltf::load_glb(&c.gltf_glb, path.parent())
+                .map_err(|e| format!("gltf: {e}"))?;
+            merge_scene(gltf.scene, gltf.resources, scene, resources, parent, world);
+        }
+        b"i3dm" => {
+            let c = i3dm::parse(&bytes).map_err(|e| e.to_string())?;
+            let inst = c.first_instance.unwrap_or(i3dm::Instance {
+                position: [0.0, 0.0, 0.0],
+                scale: 1.0,
+            });
+            let rtc = c.rtc_center.unwrap_or([0.0, 0.0, 0.0]);
+            let world = DVec3::new(
+                inst.position[0] + rtc[0],
+                inst.position[1] + rtc[1],
+                inst.position[2] + rtc[2],
+            );
+            let gltf = render_gltf::load_glb(&c.gltf_glb, path.parent())
+                .map_err(|e| format!("gltf: {e}"))?;
+            merge_scene(gltf.scene, gltf.resources, scene, resources, parent, world);
+        }
+        b"cmpt" => {
+            let (_, tiles) = cmpt::parse(&bytes).map_err(|e| e.to_string())?;
+            for t in tiles {
+                if t.magic == *b"b3dm" {
+                    let c = b3dm::parse(&t.bytes).map_err(|e| e.to_string())?;
+                    let rtc = c.rtc_center.unwrap_or([0.0, 0.0, 0.0]);
+                    let world = DVec3::new(rtc[0], rtc[1], rtc[2]);
+                    let gltf = render_gltf::load_glb(&c.gltf_glb, path.parent())
+                        .map_err(|e| format!("gltf: {e}"))?;
+                    merge_scene(gltf.scene, gltf.resources, scene, resources, parent, world);
+                }
+            }
+        }
+        b"glTF" => {
+            let gltf =
+                render_gltf::load_glb(&bytes, path.parent()).map_err(|e| format!("gltf: {e}"))?;
+            merge_scene(
+                gltf.scene,
+                gltf.resources,
+                scene,
+                resources,
+                parent,
+                DVec3::ZERO,
+            );
+        }
+        _ => {
+            return Err(format!(
+                "不认识的 magic：{:?}",
+                String::from_utf8_lossy(magic)
+            ));
+        }
+    }
+
+    if resources.geometry_count() > before {
+        // 返回最后加入的那个几何的句柄（`geometries()` 迭代器给句柄）。
+        let handle = resources
+            .geometries()
+            .map(|(h, _)| h)
+            .last()
+            .unwrap_or(render_core::Handle::INVALID);
+        Ok(handle)
+    } else {
+        Err("内容里没有几何".into())
+    }
+}
+
 /// 加载一个 tileset 目录（读 `tileset.json` + 所有的 b3dm/i3dm）。
 ///
 /// **一次性加载整棵树**（见模块文档：这是加载器，不是调度器）。

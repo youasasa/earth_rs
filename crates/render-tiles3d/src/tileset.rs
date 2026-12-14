@@ -81,6 +81,36 @@ pub struct Tile {
     pub transform: Option<[f64; 16]>,
     /// 是否可见（用于调试）。
     pub viewer_request_volume: Option<BoundingVolume>,
+    /// **瓦片标识**（由 `assign_ids` 填写）。
+    ///
+    /// # 为什么需要
+    ///
+    /// 调度器要维护「哪些瓦片已加载」的集合，需要一个**稳定的 key**。
+    ///
+    /// 不能用 `content.uri`：真实 tileset 里**多个瓦片可以引用同一个
+    /// uri**（比如 `assets/tileset_demo` 的 `L3/25000.b3dm` 出现了
+    /// 几十次）。用 uri 当 key 会碰撞，导致「一块加载了，另一块也
+    /// 以为加载了」。
+    ///
+    /// 用「从根到该瓦片的路径」当 id，保证唯一。
+    ///
+    /// **deref 后是空的**——`load_tileset` 会调用 `assign_ids` 填上。
+    #[serde(skip)]
+    pub id: String,
+}
+
+impl Tile {
+    /// 给整棵树分配 id（从根到该瓦片的路径）。
+    ///
+    /// 形式：`"0"`、`"0/1"`、`"0/1/2"`——每个 `child` 下标用 `/` 连。
+    /// 根是 `"0"`。
+    pub fn assign_ids(&mut self, prefix: &str) {
+        self.id = prefix.to_string();
+        for (i, c) in self.children.iter_mut().enumerate() {
+            let child_id = format!("{prefix}/{i}");
+            c.assign_ids(&child_id);
+        }
+    }
 }
 
 impl Tile {

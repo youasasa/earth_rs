@@ -45,10 +45,14 @@ pub mod cmpt;
 pub mod i3dm;
 pub mod loader;
 pub mod lod;
+pub mod scheduler;
 pub mod tileset;
 
-pub use loader::{LoadError, LoadedTileset, Stats, load_tileset};
-pub use lod::{CameraState, TraverseConfig, VisibleTile, screen_space_error, traverse};
+pub use loader::{LoadError, LoadedTileset, Stats, load_content_to_scene, load_tileset};
+pub use lod::{
+    AllLoaded, CameraState, TileStatus, TraverseConfig, VisibleTile, screen_space_error, traverse,
+};
+pub use scheduler::{FrameUpdate, SchedulerConfig, SchedulerStats, TileScheduler, TileState};
 pub use tileset::{BoundingVolume, Refine, Tile, Tileset};
 
 /// WGS84 椭球参数。

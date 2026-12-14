@@ -89,6 +89,63 @@ impl Default for TraverseConfig {
     }
 }
 
+/// 瓦片加载状态（调度器实现）。
+///
+/// # 为什么 traverse 需要这个
+///
+/// **只看 SSE 决定画谁是不够的**：SSE 说「该细化到子瓦片了」，
+/// 但子瓦片可能**还没加载**（异步 IO 在路上）。
+///
+/// 这时候如果按 SSE 画子瓦片，那个位置就是**空的**（空洞）。
+/// Cesium 的做法是：**子瓦片没齐就回退画父瓦片**，
+/// 保证「可见集永远是不重叠的完整覆盖」。
+///
+/// 对应 `geo-tiles/src/config.rs:142` 的 `TileStatus` trait。
+pub trait TileStatus {
+    /// 这块瓦片现在有可用数据吗？
+    ///
+    /// 参数是瓦片的 `id`（`Tile::assign_ids` 分配的路径字符串，
+    /// 根是 `"0"`，子节点是 `"0/1"` 这样）。
+    fn has_data(&self, id: &str) -> bool;
+
+    /// **这块瓦片是否「已经有了结果」**（用来判断能否细化）。
+    ///
+    /// # 与 `has_data` 的区别（踩过）
+    ///
+    /// `has_data` 是「有没有**可画的几何**」；`is_ready` 是「**还需不需要等它**」。
+    ///
+    /// 一块瓦片可能**加载失败**（文件缺失、格式不支持如 pnts）。
+    /// 此时 `has_data` 是 false（没几何可画），但它**再也不会来了**
+    /// ——不该阻塞父瓦片的细化。
+    ///
+    /// 如果细化判断用 `has_data`：**一个坏瓦片会拖垮整棵树**——父永远
+    /// 等不到「全部子已加载」，只能一直画父，永远细化不了。
+    ///
+    /// `web/tiles3d` 就踩到了：8 个子瓦片里 `cloud.pnts` 加载失败，
+    /// 用 `has_data` 时根永远细化不到其余 7 个。
+    ///
+    /// 默认实现就是 `has_data`（不区分读/写失败）。
+    fn is_ready(&self, id: &str) -> bool {
+        self.has_data(id)
+    }
+}
+
+/// 闭包也可以当 [`TileStatus`]。
+impl<F: Fn(&str) -> bool> TileStatus for F {
+    fn has_data(&self, id: &str) -> bool {
+        self(id)
+    }
+}
+
+/// 「全部已加载」——用于不关心加载状态的场景（比如一次性加载完）。
+pub struct AllLoaded;
+
+impl TileStatus for AllLoaded {
+    fn has_data(&self, _id: &str) -> bool {
+        true
+    }
+}
+
 /// 算一个瓦片的 SSE（像素）。
 ///
 /// 对照 Cesium 的 `Cesium3DTile._screenSpaceError`。
@@ -134,12 +191,29 @@ pub fn traverse<'a>(
     camera: &CameraState,
     cfg: &TraverseConfig,
     to_ecef: impl Fn(f64, f64, f64) -> [f64; 3] + Copy,
+    status: &impl TileStatus,
 ) -> Vec<VisibleTile<'a>> {
     let mut out = Vec::new();
     for r in roots {
-        visit(r, camera, cfg, to_ecef, 0, &mut out);
+        visit(r, camera, cfg, to_ecef, 0, &mut out, status);
     }
     out
+}
+
+/// 「这个瓦片的子瓦片是否全部已加载」。
+///
+/// # 为什么是「全部」而不是「任一个」
+///
+/// 回退的单位是**整个瓦片**：要么画父，要么画全部子。如果一个子
+/// 已加载、一个没加载，画父（保守）——那个已加载的子在父的覆盖
+/// 之内，不会丢画面。
+///
+/// 画「父 + 已加载的子」会让已加载的子被父重复覆盖（ADD 下是叠加，
+/// REPLACE 下是错乱）。
+fn all_children_loaded(tile: &Tile, status: &impl TileStatus) -> bool {
+    // 用 `is_ready` 而不是 `has_data`：失败（再也不会来）的瓦片
+    // 不该阻塞细化。理由见 `TileStatus::is_ready` 的注释。
+    tile.children.iter().all(|c| status.is_ready(&c.id))
 }
 
 fn visit<'a>(
@@ -149,6 +223,7 @@ fn visit<'a>(
     to_ecef: impl Fn(f64, f64, f64) -> [f64; 3] + Copy,
     depth: usize,
     out: &mut Vec<VisibleTile<'a>>,
+    status: &impl TileStatus,
 ) {
     let Some(bound) = tile.bounding_volume.to_sphere(to_ecef) else {
         return;
@@ -161,8 +236,19 @@ fn visit<'a>(
     let refine = tile.refine();
 
     // 需要细化吗？
-    let should_refine =
-        sse > cfg.maximum_screen_space_error && !tile.children.is_empty() && depth < cfg.max_depth;
+    //
+    // **四个条件缺一不可**：
+    // 1. SSE 超过阈值（确实需要更精细）
+    // 2. 有子瓦片
+    // 3. 没到深度上限
+    // 4. **子瓦片全部已加载**（否则细化会留空洞——回退画父）
+    //
+    // 第 4 条是「按需加载」能工作的关键：子瓦片在加载中时，
+    // 这里返回 false，画父瓦片，画面不会缺块。
+    let should_refine = sse > cfg.maximum_screen_space_error
+        && !tile.children.is_empty()
+        && depth < cfg.max_depth
+        && all_children_loaded(tile, status);
 
     if should_refine {
         if refine == Refine::Add {
@@ -175,7 +261,7 @@ fn visit<'a>(
             });
         }
         for child in &tile.children {
-            visit(child, camera, cfg, to_ecef, depth + 1, out);
+            visit(child, camera, cfg, to_ecef, depth + 1, out, status);
         }
         return;
     }
@@ -293,7 +379,13 @@ mod tests {
         };
         // 相机在 1e9 远处：SSE ≈ 0 → 不细化。
         let cam = CameraState::new(DVec3::new(1e9, 0.0, 0.0), 1080.0, 1.0);
-        let got = traverse(&[&root], &cam, &TraverseConfig::default(), noop_ecef);
+        let got = traverse(
+            &[&root],
+            &cam,
+            &TraverseConfig::default(),
+            noop_ecef,
+            &AllLoaded,
+        );
         assert_eq!(got.len(), 1, "远处只画根");
         assert!(got[0].tile.children.len() == 1, "画的是根（它有 children）");
     }
@@ -323,7 +415,13 @@ mod tests {
         };
         // 相机在 20 米远处：SSE = 100*1080/(20*2*tan(0.5)) ≈ 5400 像素 >> 16。
         let cam = CameraState::new(DVec3::new(20.0, 0.0, 0.0), 1080.0, 1.0);
-        let got = traverse(&[&root], &cam, &TraverseConfig::default(), noop_ecef);
+        let got = traverse(
+            &[&root],
+            &cam,
+            &TraverseConfig::default(),
+            noop_ecef,
+            &AllLoaded,
+        );
         assert_eq!(got.len(), 1, "REPLACE 下细化后只画子");
         assert_eq!(got[0].tile.geometric_error, 0.0, "画的是子（叶子）");
     }
@@ -353,11 +451,23 @@ mod tests {
         let cam = CameraState::new(DVec3::new(20.0, 0.0, 0.0), 1080.0, 1.0);
 
         let r = make("REPLACE");
-        let got = traverse(&[&r], &cam, &TraverseConfig::default(), noop_ecef);
+        let got = traverse(
+            &[&r],
+            &cam,
+            &TraverseConfig::default(),
+            noop_ecef,
+            &AllLoaded,
+        );
         assert_eq!(got.len(), 1, "REPLACE：只画子，父不画");
 
         let a = make("ADD");
-        let got = traverse(&[&a], &cam, &TraverseConfig::default(), noop_ecef);
+        let got = traverse(
+            &[&a],
+            &cam,
+            &TraverseConfig::default(),
+            noop_ecef,
+            &AllLoaded,
+        );
         assert_eq!(got.len(), 2, "ADD：父和子都画");
     }
 
@@ -392,11 +502,126 @@ mod tests {
             max_depth: 5,
             ..Default::default()
         };
-        let got = traverse(&[&root], &cam, &cfg, noop_ecef);
+        let got = traverse(&[&root], &cam, &cfg, noop_ecef, &AllLoaded);
         // 不应无限递归/爆栈。
         assert!(
             got.len() <= 6,
             "深度上限 5，最多返回 6 个（含到达上限那层）"
         );
+    }
+
+    /// **子瓦片没加载 → 回退画父瓦片**（不出现空洞）。
+    ///
+    /// # 这是「按需加载」最关键的保证
+    ///
+    /// SSE 说该细化，但子瓦片还在路上。此时如果按 SSE 画子瓦片，
+    /// 那个位置就是空的。正确做法是**回退画父**。
+    #[test]
+    fn 子瓦片没加载时回退画父() {
+        let child = Tile {
+            id: "0/0".into(),
+            bounding_volume: crate::tileset::BoundingVolume {
+                sphere: Some(vec![0.0, 0.0, 0.0, 1.0]),
+                ..Default::default()
+            },
+            geometric_error: 0.0,
+            ..Default::default()
+        };
+        let root = Tile {
+            id: "0".into(),
+            bounding_volume: crate::tileset::BoundingVolume {
+                sphere: Some(vec![0.0, 0.0, 0.0, 10.0]),
+                ..Default::default()
+            },
+            geometric_error: 100.0,
+            refine: Some("REPLACE".into()),
+            children: vec![child],
+            ..Default::default()
+        };
+        let cam = CameraState::new(DVec3::new(20.0, 0.0, 0.0), 1080.0, 1.0);
+        let status = |_id: &str| false;
+        let got = traverse(
+            &[&root],
+            &cam,
+            &TraverseConfig::default(),
+            noop_ecef,
+            &status,
+        );
+        assert_eq!(got.len(), 1, "子瓦片没加载时应画父瓦片（不是空洞）");
+        assert_eq!(got[0].tile.geometric_error, 100.0, "画的是父");
+    }
+
+    /// **子瓦片全加载 → 正常细化到子**。
+    #[test]
+    fn 子瓦片全加载时细化() {
+        let child = Tile {
+            id: "0/0".into(),
+            bounding_volume: crate::tileset::BoundingVolume {
+                sphere: Some(vec![0.0, 0.0, 0.0, 1.0]),
+                ..Default::default()
+            },
+            geometric_error: 0.0,
+            ..Default::default()
+        };
+        let root = Tile {
+            id: "0".into(),
+            bounding_volume: crate::tileset::BoundingVolume {
+                sphere: Some(vec![0.0, 0.0, 0.0, 10.0]),
+                ..Default::default()
+            },
+            geometric_error: 100.0,
+            refine: Some("REPLACE".into()),
+            children: vec![child],
+            ..Default::default()
+        };
+        let cam = CameraState::new(DVec3::new(20.0, 0.0, 0.0), 1080.0, 1.0);
+        let status = |id: &str| id == "0/0";
+        let got = traverse(
+            &[&root],
+            &cam,
+            &TraverseConfig::default(),
+            noop_ecef,
+            &status,
+        );
+        assert_eq!(got.len(), 1, "子瓦片加载后细化到子");
+        assert_eq!(got[0].tile.geometric_error, 0.0, "画的是子");
+    }
+
+    /// **部分子瓦片加载 → 回退画父**（不能只画已加载的那个）。
+    ///
+    /// 回退单位是整个瓦片：要么画父，要么画全部子。
+    #[test]
+    fn 部分子加载时回退画父() {
+        let make_child = |id: &str| Tile {
+            id: id.into(),
+            bounding_volume: crate::tileset::BoundingVolume {
+                sphere: Some(vec![0.0, 0.0, 0.0, 1.0]),
+                ..Default::default()
+            },
+            geometric_error: 0.0,
+            ..Default::default()
+        };
+        let root = Tile {
+            id: "0".into(),
+            bounding_volume: crate::tileset::BoundingVolume {
+                sphere: Some(vec![0.0, 0.0, 0.0, 10.0]),
+                ..Default::default()
+            },
+            geometric_error: 100.0,
+            refine: Some("REPLACE".into()),
+            children: vec![make_child("0/0"), make_child("0/1")],
+            ..Default::default()
+        };
+        let cam = CameraState::new(DVec3::new(20.0, 0.0, 0.0), 1080.0, 1.0);
+        let status = |id: &str| id == "0/0";
+        let got = traverse(
+            &[&root],
+            &cam,
+            &TraverseConfig::default(),
+            noop_ecef,
+            &status,
+        );
+        assert_eq!(got.len(), 1, "部分子加载时应回退画父");
+        assert_eq!(got[0].tile.geometric_error, 100.0, "画的是父");
     }
 }
