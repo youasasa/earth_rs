@@ -1,0 +1,344 @@
+//! tileset 加载与场景合并。
+//!
+//! # 对应 vsgXchange
+//!
+//! `vsgXchange-1.1.13/src/3DTiles/Builder.cpp`（480 行）。
+//!
+//! # 与 VSG 的关键差异
+//!
+//! | VSG | 这里 | 原因 |
+//! | --- | --- | --- |
+//! | 多线程加载（`OperationThreads`） | 同步 | 先把逻辑做对 |
+//! | `PagedLOD` / 动态调度 | **一次性加载整棵树** | 还没有瓦片调度器 |
+//! | 支持实例化 | 只取第一个实例 | 渲染器没有实例化 |
+//!
+//! # 当前的简化（明确记录）
+//!
+//! 这是「**加载器**」，不是「调度器」。它把 tileset 里**所有**内容
+//! 一次性加载并合并成一个场景。真正的按需调度（根据 SSE 只加载可见
+//! 瓦片）是上层要做的事——`lod::traverse` 提供了判定，但这里不驱动它。
+//!
+//! 这样做的原因：先验证「能正确读懂文件」这件事。调度是另一层的事
+//! （需要异步 IO、缓存、释放）。
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use glam::DVec3;
+use render_core::Scene;
+
+use crate::b3dm;
+use crate::cmpt;
+use crate::i3dm;
+use crate::tileset::{Tile, Tileset};
+
+/// 加载错误。
+#[derive(Debug, thiserror::Error)]
+pub enum LoadError {
+    /// 读文件失败。
+    #[error("读不到 {path}：{source}")]
+    Io {
+        /// 路径。
+        path: String,
+        /// 底层错误。
+        #[source]
+        source: std::io::Error,
+    },
+    /// tileset.json 解析失败。
+    #[error("tileset.json 解析失败：{0}")]
+    Json(#[from] serde_json::Error),
+    /// tileset 没有 root。
+    #[error("tileset 没有 root 瓦片")]
+    NoRoot,
+    /// 容器解析失败。
+    #[error("容器解析失败（{path}）：{reason}")]
+    Container {
+        /// 路径。
+        path: String,
+        /// 原因。
+        reason: String,
+    },
+    /// glTF 加载失败。
+    #[error("glTF 加载失败（{path}）：{reason}")]
+    Gltf {
+        /// 路径。
+        path: String,
+        /// 原因。
+        reason: String,
+    },
+}
+
+/// 加载结果。
+pub struct LoadedTileset {
+    /// 合并后的场景。
+    pub scene: Scene,
+    /// 资源池。
+    pub resources: render_core::Resources,
+    /// 加载统计。
+    pub stats: Stats,
+}
+
+/// 加载统计（诊断用）。
+#[derive(Debug, Clone, Default)]
+pub struct Stats {
+    /// 访问过的瓦片数。
+    pub tiles_visited: usize,
+    /// 成功加载内容的瓦片数。
+    pub contents_loaded: usize,
+    /// 跳过的（没有 content 的或加载失败的）。
+    pub skipped: usize,
+    /// 加载失败的。
+    pub errors: Vec<String>,
+}
+
+/// 加载一个 tileset 目录（读 `tileset.json` + 所有的 b3dm/i3dm）。
+///
+/// **一次性加载整棵树**（见模块文档：这是加载器，不是调度器）。
+pub fn load_tileset(dir: &Path) -> Result<LoadedTileset, LoadError> {
+    let json_path = dir.join("tileset.json");
+    let text = std::fs::read_to_string(&json_path).map_err(|source| LoadError::Io {
+        path: json_path.display().to_string(),
+        source,
+    })?;
+    let tileset: Tileset = serde_json::from_str(&text)?;
+
+    let root = tileset.root.as_ref().ok_or(LoadError::NoRoot)?;
+
+    let mut scene = Scene::new();
+    let mut resources = render_core::Resources::new();
+    let mut stats = Stats::default();
+
+    let root_handle = scene.root();
+    visit_tile(
+        root,
+        dir,
+        &mut scene,
+        &mut resources,
+        &mut stats,
+        root_handle,
+        DVec3::ZERO,
+    );
+
+    Ok(LoadedTileset {
+        scene,
+        resources,
+        stats,
+    })
+}
+
+/// 递归访问一个瓦片。
+///
+/// `offset` 是累积的平移（来自父瓦片的 `transform` 或 `RTC_CENTER`）。
+fn visit_tile(
+    tile: &Tile,
+    dir: &Path,
+    scene: &mut Scene,
+    resources: &mut render_core::Resources,
+    stats: &mut Stats,
+    parent: render_core::Handle,
+    offset: DVec3,
+) {
+    stats.tiles_visited += 1;
+
+    // 瓦片的 `transform`（若有）：列主序 4×4。
+    //
+    // 3D Tiles 的 transform 作用在**子树**上——要把它的平移累积下去。
+    // 这里只取平移分量（旋转/缩放暂不处理：多数 tileset 的 transform
+    // 要么没有，要么是纯平移）。
+    let my_offset = match &tile.transform {
+        Some(m) => offset + DVec3::new(m[12], m[13], m[14]),
+        None => offset,
+    };
+
+    if let Some(content) = &tile.content
+        && let Some(uri) = &content.uri
+    {
+        let path = dir.join(uri);
+        match load_content(&path, my_offset, scene, resources, parent) {
+            Ok(()) => stats.contents_loaded += 1,
+            Err(e) => {
+                stats.skipped += 1;
+                stats.errors.push(format!("{uri}: {e}"));
+            }
+        }
+    }
+
+    for child in &tile.children {
+        visit_tile(child, dir, scene, resources, stats, parent, my_offset);
+    }
+}
+
+/// 加载一个瓦片内容（b3dm / i3dm / cmpt / 直接 glb）。
+fn load_content(
+    path: &Path,
+    offset: DVec3,
+    scene: &mut Scene,
+    resources: &mut render_core::Resources,
+    parent: render_core::Handle,
+) -> Result<(), String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("读文件失败：{e}"))?;
+
+    if bytes.len() < 4 {
+        return Err("文件太短".into());
+    }
+    let magic = &bytes[0..4];
+
+    match magic {
+        b"b3dm" => {
+            let c = b3dm::parse(&bytes).map_err(|e| e.to_string())?;
+            // **RTC_CENTER 是相对中心**（b3dm.cpp:188 把它包成平移）。
+            let rtc = c.rtc_center.unwrap_or([0.0, 0.0, 0.0]);
+            let world = offset + DVec3::new(rtc[0], rtc[1], rtc[2]);
+            let gltf = render_gltf::load_glb(&c.gltf_glb, path.parent())
+                .map_err(|e| format!("gltf: {e}"))?;
+            merge_scene(gltf.scene, gltf.resources, scene, resources, parent, world);
+            Ok(())
+        }
+        b"i3dm" => {
+            let c = i3dm::parse(&bytes).map_err(|e| e.to_string())?;
+            // **仅取第一个实例**（渲染器没有实例化，见 i3dm.rs 文档）。
+            let inst = c.first_instance.unwrap_or(i3dm::Instance {
+                position: [0.0, 0.0, 0.0],
+                scale: 1.0,
+            });
+            let rtc = c.rtc_center.unwrap_or([0.0, 0.0, 0.0]);
+            let world = offset
+                + DVec3::new(
+                    inst.position[0] + rtc[0],
+                    inst.position[1] + rtc[1],
+                    inst.position[2] + rtc[2],
+                );
+            let gltf = render_gltf::load_glb(&c.gltf_glb, path.parent())
+                .map_err(|e| format!("gltf: {e}"))?;
+            merge_scene(gltf.scene, gltf.resources, scene, resources, parent, world);
+            Ok(())
+        }
+        b"cmpt" => {
+            let (_, tiles) = cmpt::parse(&bytes).map_err(|e| e.to_string())?;
+            for t in tiles {
+                if t.magic == *b"b3dm" {
+                    let c = b3dm::parse(&t.bytes).map_err(|e| e.to_string())?;
+                    let rtc = c.rtc_center.unwrap_or([0.0, 0.0, 0.0]);
+                    let world = offset + DVec3::new(rtc[0], rtc[1], rtc[2]);
+                    let gltf = render_gltf::load_glb(&c.gltf_glb, path.parent())
+                        .map_err(|e| format!("gltf: {e}"))?;
+                    merge_scene(gltf.scene, gltf.resources, scene, resources, parent, world);
+                }
+                // 其他内嵌类型（i3dm / pnts）：暂不处理。
+            }
+            Ok(())
+        }
+        b"glTF" => {
+            // 直接是 GLB 的情况。
+            let gltf =
+                render_gltf::load_glb(&bytes, path.parent()).map_err(|e| format!("gltf: {e}"))?;
+            merge_scene(gltf.scene, gltf.resources, scene, resources, parent, offset);
+            Ok(())
+        }
+        _ => Err(format!(
+            "不认识的 magic：{:?}",
+            String::from_utf8_lossy(magic)
+        )),
+    }
+}
+
+/// 把一个加载好的 gltf 场景（资源池 + 节点）合并进大场景。
+///
+/// 需要把 gltf 里的 `Handle` 重新映射到新资源池的 `Handle`
+/// （两个 `Resources` 是不同的实例）。
+fn merge_scene(
+    gltf_scene: Scene,
+    gltf_resources: render_core::Resources,
+    scene: &mut Scene,
+    resources: &mut render_core::Resources,
+    parent: render_core::Handle,
+    offset: DVec3,
+) {
+    // 建立旧句柄 → 新句柄的映射。
+    let mut mat_map: HashMap<render_core::Handle, render_core::Handle> = HashMap::new();
+    let mut tex_map: HashMap<render_core::Handle, render_core::Handle> = HashMap::new();
+
+    // 纹理先入池（几何会引用它们）。
+    for (h, t) in gltf_resources.textures_iter() {
+        let nh = resources.add_texture(t.clone());
+        tex_map.insert(h, nh);
+    }
+
+    // 材质。
+    for (h, m) in gltf_resources.materials() {
+        let nh = resources.add_material(*m);
+        mat_map.insert(h, nh);
+    }
+
+    // 几何：重映射材质与纹理句柄。
+    let mut geo_map: HashMap<render_core::Handle, render_core::Handle> = HashMap::new();
+    for (h, g) in gltf_resources.geometries() {
+        let mut g2 = g.clone();
+        g2.material = mat_map.get(&g.material).copied().unwrap_or(g.material);
+        g2.texture = g.texture.and_then(|t| tex_map.get(&t).copied());
+        if let Ok(nh) = resources.add_geometry(g2) {
+            geo_map.insert(h, nh);
+        }
+    }
+
+    // 节点：遍历 gltf 场景，把带几何的节点加到 parent 下（带偏移）。
+    let mut visited = std::collections::HashSet::new();
+    let root = gltf_scene.root();
+    copy_nodes(
+        &gltf_scene,
+        root,
+        scene,
+        parent,
+        offset,
+        &geo_map,
+        &mut visited,
+    );
+}
+
+/// 递归复制 gltf 场景的节点。
+fn copy_nodes(
+    src_scene: &Scene,
+    src_node: render_core::Handle,
+    dst_scene: &mut Scene,
+    dst_parent: render_core::Handle,
+    offset: DVec3,
+    geo_map: &HashMap<render_core::Handle, render_core::Handle>,
+    visited: &mut std::collections::HashSet<render_core::Handle>,
+) {
+    if !visited.insert(src_node) {
+        return;
+    }
+    let Some(n) = src_scene.get(src_node) else {
+        return;
+    };
+
+    let mut new_node = n.clone();
+    // 加上瓦片的平移偏移。
+    let t = new_node.local_transform;
+    let new_t = glam::DMat4::from_translation(offset) * t;
+    new_node.local_transform = new_t;
+    new_node.children.clear();
+
+    // 几何句柄重映射。
+    // 用 let-chain 一次匹配（clippy 要求把两层 `if let` 折起来）。
+    new_node.payload = match &new_node.payload {
+        Some(render_core::Payload::Geometry(gh)) => geo_map
+            .get(gh)
+            .map(|nh| render_core::Payload::Geometry(*nh)),
+        other => *other,
+    };
+
+    let new_handle = dst_scene.add_child_with_radius(dst_parent, new_node, 10.0);
+
+    for &c in &n.children {
+        copy_nodes(
+            src_scene,
+            c,
+            dst_scene,
+            new_handle,
+            DVec3::ZERO,
+            geo_map,
+            visited,
+        );
+    }
+}

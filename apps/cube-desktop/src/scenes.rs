@@ -119,6 +119,77 @@ fn checker_texture(size: u32, cells: u32) -> render_core::TextureMeta {
     }
 }
 
+/// 加载一个 3D Tiles 目录（读 `tileset.json` + 所有 b3dm）。
+///
+/// # 一次性加载整棵树
+///
+/// 这是**加载器**不是调度器：一次性把所有瓦片读进来画出来。
+/// 真正的按需调度要等瓦片调度器（那是另一层）。
+///
+/// # 相机
+///
+/// 3D Tiles 的坐标是 **ECEF 米**（地球中心为原点），
+/// 远处的瓦片可能在几千公里外。这里用「所有顶点的包围盒中心」
+/// 当观察目标、包围盒尺寸 × 2 当距离。
+pub fn load_tileset(dir: &str) -> Option<DemoScene> {
+    let path = std::path::Path::new(dir);
+    let loaded = match render_tiles3d::load_tileset(path) {
+        Ok(l) => l,
+        Err(e) => {
+            log::error!("3D Tiles 加载失败：{e}");
+            return None;
+        }
+    };
+
+    log::info!(
+        "3D Tiles：{} 瓦片访问 / {} 内容加载 / {} 跳过 / {} 几何",
+        loaded.stats.tiles_visited,
+        loaded.stats.contents_loaded,
+        loaded.stats.skipped,
+        loaded.resources.geometry_count()
+    );
+    for e in &loaded.stats.errors {
+        log::warn!("  跳过：{e}");
+    }
+
+    // 求包围盒：遍历所有顶点位置。
+    let mut min = DVec3::splat(f64::INFINITY);
+    let mut max = DVec3::splat(f64::NEG_INFINITY);
+    let mut any = false;
+    for (_, g) in loaded.resources.geometries() {
+        for v in &g.vertices {
+            let p = DVec3::new(
+                v.position[0] as f64,
+                v.position[1] as f64,
+                v.position[2] as f64,
+            );
+            min = min.min(p);
+            max = max.max(p);
+            any = true;
+        }
+    }
+    if !any {
+        min = DVec3::splat(-1.0);
+        max = DVec3::splat(1.0);
+    }
+    let center = (min + max) * 0.5;
+    let extent = ((max - min).length()).max(1e-6);
+
+    let mut scene = loaded.scene;
+    add_lights(&mut scene);
+
+    Some(DemoScene {
+        scene,
+        resources: loaded.resources,
+        spinners: Vec::new(),
+        // 从包围盒外看过去。
+        eye: center + DVec3::new(extent * 0.3, extent * 0.2, extent * 0.9),
+        target: center,
+        description: "3D Tiles",
+        spin_offsets: Vec::new(),
+    })
+}
+
 /// 加载一个真实的 glTF / GLB 文件。
 ///
 /// # 坐标系

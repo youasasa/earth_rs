@@ -70,6 +70,13 @@ fn main() {
         .and_then(|i| args.get(i + 1))
         .cloned();
 
+    // `--tiles <tileset 目录>`：加载 3D Tiles（替代 `--scene` / `--model`）。
+    let tiles = args
+        .iter()
+        .position(|a| a == "--tiles")
+        .and_then(|i| args.get(i + 1))
+        .cloned();
+
     // `--orbit <帧数> <前缀>`：绕一圈截 N 张图，用来自查各角度下画得对不对。
     let orbit = args.iter().position(|a| a == "--orbit").and_then(|i| {
         Some((
@@ -120,6 +127,7 @@ fn main() {
         no_msaa,
         scene_name,
         model,
+        tiles,
         orbit,
         orbit_cam,
         interact,
@@ -141,6 +149,7 @@ struct App {
     /// 要加载的场景名（`--scene`）。
     scene_name: String,
     model: Option<String>,
+    tiles: Option<String>,
     /// `--orbit N 前缀`：物体自转绕一圈截 N 张（自查用）。
     orbit: Option<(u32, String)>,
     /// `--orbit-cam N 前缀`：相机绕物体一圈截 N 张（自查用）。
@@ -227,6 +236,7 @@ impl ApplicationHandler for App {
             self.no_msaa,
             self.scene_name.clone(),
             self.model.clone(),
+            self.tiles.clone(),
             self.window_check.clone(),
         ))
         .expect("初始化 GPU");
@@ -388,6 +398,7 @@ impl State {
         no_msaa: bool,
         scene_name: String,
         model: Option<String>,
+        tiles: Option<String>,
         window_check: Option<String>,
     ) -> Result<Self, String> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
@@ -452,12 +463,18 @@ impl State {
             eye,
             target,
             description,
-        } = match &model {
-            Some(path) => scenes::load_model(path).unwrap_or_else(|| {
+        } = if let Some(dir) = &tiles {
+            scenes::load_tileset(dir).unwrap_or_else(|| {
+                log::error!("3D Tiles 加载失败，退回默认场景");
+                scenes::build(&scene_name)
+            })
+        } else if let Some(path) = &model {
+            scenes::load_model(path).unwrap_or_else(|| {
                 log::error!("模型加载失败，退回默认场景");
                 scenes::build(&scene_name)
-            }),
-            None => scenes::build(&scene_name),
+            })
+        } else {
+            scenes::build(&scene_name)
         };
         log::info!("{description}");
         log::info!(

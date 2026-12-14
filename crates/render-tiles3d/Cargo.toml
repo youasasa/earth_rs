@@ -1,0 +1,18 @@
+[package]
+name = "render-tiles3d"
+description = "3D Tiles 1.0 加载器（tileset + b3dm/i3dm/cmpt 容器，纯 CPU）。对应 vsgXchange 的 src/3DTiles/。"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+render-core.workspace = true
+render-gltf.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+glam.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

@@ -404,6 +404,7 @@ dependencies = [
  "render-gltf",
  "render-gpu",
  "render-scene",
+ "render-tiles3d",
  "render-wgpu",
  "wgpu",
  "winit",
@@ -1759,6 +1760,18 @@ dependencies = [
  "render-gpu",
  "render-wgpu",
  "wgpu",
+]
+
+[[package]]
+name = "render-tiles3d"
+version = "0.1.0"
+dependencies = [
+ "glam",
+ "render-core",
+ "render-gltf",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
