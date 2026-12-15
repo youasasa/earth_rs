@@ -77,6 +77,15 @@ pub struct Tile {
     pub children: Vec<Tile>,
     /// 内容（可能没有——纯容器瓦片）。
     pub content: Option<Content>,
+    /// **多个内容**（`3DTILES_multiple_contents` 扩展）。
+    ///
+    /// 扩展允许一个瓦片挂多个 `content`（比如 3D 模型 + 点云）。
+    /// 规范里 `contents` 字段是 `Content[]`；与单个 `content` 可以
+    /// 同时存在（规范建议二选一，但读到都加载）。
+    ///
+    /// 位置：`tile`（3D Tiles 1.0 的 `3DTILES_multiple_contents`）。
+    #[serde(default)]
+    pub contents: Vec<Content>,
     /// 4×4 变换矩阵（**列主序**，16 个数）。
     pub transform: Option<[f64; 16]>,
     /// 是否可见（用于调试）。

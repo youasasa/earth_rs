@@ -32,6 +32,7 @@
 //! - **cmpt**：16 字节头 + 内嵌 b3dm
 //! - **pnts 点云**：28 字节头 + feature table（`POINTS_LENGTH` / `POSITION` /
 //!   `RGBA` / `RTC_CENTER`）→ `Geometry` 拓扑 `PointList`；颜色走**顶点色**
+//! - **`3DTILES_multiple_contents`**：瓦片的 `contents`（多个内容）都加载
 //! - **SSE 屏幕空间误差**（Cesium 公式）
 //!
 //! **瓦片调度（按需加载）**：
@@ -44,8 +45,8 @@
 //! - i3dm 的 **GPU instancing**（现在是复制节点共享几何——几十个实例
 //!   没问题，几十万个会卡；渲染器没有 instance buffer）
 //! - i3dm 的旋转（`NORMAL_UP` / `NORMAL_RIGHT`——只用了位置 + 缩放）
-//! - `3DTILES_multiple_contents` 等扩展
 //! - `viewerRequestVolume`
+//! - 其他扩展（`3DTILES_metadata` 等）
 //! - pnts 的 `BATCH_ID` / batch table（点云属性，暂不解析）
 
 #![deny(missing_docs)]

@@ -386,23 +386,45 @@ impl TileScheduler {
             self.on_failed(id, "找不到瓦片");
             return None;
         };
-        let Some(uri) = tile.content.as_ref().and_then(|c| c.uri.clone()) else {
+        // 单 content + multiple_contents 的 contents 都加载。
+        let mut uris: Vec<String> = Vec::new();
+        if let Some(uri) = tile.content.as_ref().and_then(|c| c.uri.clone()) {
+            uris.push(uri);
+        }
+        for c in &tile.contents {
+            if let Some(uri) = c.uri.clone() {
+                uris.push(uri);
+            }
+        }
+        if uris.is_empty() {
             self.on_failed(id, "没有 content.uri");
             return None;
-        };
+        }
 
-        let path = self.dir.join(&uri);
         // **累积 transform**：这个瓦片以及它所有祖先的 `transform` 乘积。
         let transform = find_tile_transform(&self.root, id);
-        match load_content_to_scene(&path, transform, scene, resources) {
-            Ok(handle) => {
-                self.on_loaded(id, handle);
-                Some(handle)
+        let mut last: Option<render_core::Handle> = None;
+        let mut err: Option<String> = None;
+        for uri in &uris {
+            let path = self.dir.join(uri);
+            match load_content_to_scene(&path, transform, scene, resources) {
+                Ok(handle) => last = Some(handle),
+                Err(e) => {
+                    err = Some(e);
+                    break;
+                }
             }
-            Err(e) => {
-                self.on_failed(id, e);
-                None
-            }
+        }
+        if let Some(e) = err {
+            self.on_failed(id, e);
+            return None;
+        }
+        if let Some(handle) = last {
+            self.on_loaded(id, handle);
+            Some(handle)
+        } else {
+            self.on_failed(id, "没有内容");
+            None
         }
     }
 }

@@ -275,9 +275,17 @@ fn visit_tile(
         None => transform,
     };
 
-    if let Some(content) = &tile.content
-        && let Some(uri) = &content.uri
-    {
+    // 单个 `content` + `3DTILES_multiple_contents` 的 `contents` 都加载。
+    let mut uris: Vec<&str> = Vec::new();
+    if let Some(uri) = tile.content.as_ref().and_then(|c| c.uri.as_deref()) {
+        uris.push(uri);
+    }
+    for c in &tile.contents {
+        if let Some(uri) = c.uri.as_deref() {
+            uris.push(uri);
+        }
+    }
+    for uri in uris {
         let path = dir.join(uri);
         match load_content(&path, my_transform, scene, resources, parent) {
             Ok(()) => stats.contents_loaded += 1,
@@ -693,6 +701,52 @@ mod tests {
             has_inst >= 9,
             "3 个 i3dm 瓦片 × 3 个实例 = 9 个实例节点，实际找到 {has_inst} 个"
         );
+    }
+
+    /// **`3DTILES_multiple_contents`**：一个瓦片挂多个 `contents` 都加载。
+    ///
+    /// 造一个临时 tileset：root 的 `contents` 里放两个 b3dm（红+蓝），
+    /// 加载后场景应有 2 个几何节点。
+    #[test]
+    fn multiple_contents都加载() {
+        let tmp = std::env::temp_dir().join("earth_rs_multiple_contents");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("建临时目录");
+        // 复制两个真实 b3dm。
+        for (src, dst) in [("red.b3dm", "a.b3dm"), ("blue.b3dm", "b.b3dm")] {
+            let from = std::path::Path::new(tiles3d_dir()).join(src);
+            let to = tmp.join(dst);
+            std::fs::copy(&from, &to).expect("拷贝 b3dm");
+        }
+        let tileset = r#"{
+            "asset": {"version": "1.0"},
+            "extensionsUsed": ["3DTILES_multiple_contents"],
+            "root": {
+                "boundingVolume": {"sphere": [0, 0, 0, 10000000]},
+                "geometricError": 0,
+                "contents": [
+                    {"uri": "a.b3dm"},
+                    {"uri": "b.b3dm"}
+                ]
+            }
+        }"#;
+        std::fs::write(tmp.join("tileset.json"), tileset).expect("写 tileset.json");
+
+        let loaded = load_tileset(&tmp).expect("加载成功");
+        assert_eq!(loaded.stats.contents_loaded, 2, "两个 contents 都应加载");
+        assert!(
+            loaded.stats.errors.is_empty(),
+            "不应有错误：{:?}",
+            loaded.stats.errors
+        );
+        // 场景里有 2 个带几何的节点。
+        let n = loaded
+            .scene
+            .nodes()
+            .iter()
+            .filter(|(_, n)| n.payload.is_some())
+            .count();
+        assert!(n >= 2, "应有 >= 2 个几何节点，实际 {n}");
     }
 
     /// pnts 也能通过 `load_tileset`（一次性加载）加载。
