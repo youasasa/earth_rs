@@ -30,6 +30,7 @@ use render_core::Scene;
 use crate::b3dm;
 use crate::cmpt;
 use crate::i3dm;
+use crate::pnts;
 use crate::tileset::{Tile, Tileset};
 
 /// 加载错误。
@@ -168,6 +169,16 @@ pub fn load_content_to_scene(
                 parent,
                 DVec3::ZERO,
             );
+        }
+        b"pnts" => {
+            // **点云**：解析出 N 个点 → 一个 `Geometry`（PointList 拓扑）。
+            let c = pnts::parse(&bytes).map_err(|e| e.to_string())?;
+            let rtc = c.rtc_center.unwrap_or([0.0, 0.0, 0.0]);
+            let world = DVec3::new(rtc[0], rtc[1], rtc[2]);
+            let handle = add_point_cloud(&c, scene, resources, parent, world);
+            // 注意：`before` 判断在函数末尾是 `geometry_count > before`
+            // （点云也算一个几何），所以这里会走「成功」分支。
+            let _ = handle;
         }
         _ => {
             return Err(format!(
@@ -351,6 +362,89 @@ fn load_content(
             String::from_utf8_lossy(magic)
         )),
     }
+}
+
+/// 把一个 pnts 点云加进场景（`Geometry` 拓扑 = `PointList`）。
+///
+/// # 节点结构
+///
+/// ```text
+/// parent（场景根）
+///   └─ node（local_transform = 平移 RTC_CENTER，radius = 包围半径）
+///         └─ payload = Geometry(点云几何)
+/// ```
+///
+/// 点的位置是**相对 RTC_CENTER** 写的，所以要包一层平移——和
+/// b3dm 的 `merge_scene(..., offset)` 同理。
+///
+/// # 颜色
+///
+/// pnts 的 `RGBA` 写进 `RawVertex.color`（顶点色），着色器里
+/// `base = mat_diffuse * texel * vertex_color` —— 于是点的颜色生效。
+/// 材质用白色 `diffuse_only`，不抢顶点色。
+fn add_point_cloud(
+    contents: &pnts::Contents,
+    scene: &mut Scene,
+    resources: &mut render_core::Resources,
+    parent: render_core::Handle,
+    offset: DVec3,
+) -> render_core::Handle {
+    let n = contents.point_count;
+    let mut vertices = Vec::with_capacity(n);
+    for i in 0..n {
+        let p = contents.positions[i];
+        // 颜色：没有 RGBA 时用白色（不改变本色）。
+        let color = match contents.colors.get(i) {
+            Some(c) => [
+                c[0] as f32 / 255.0,
+                c[1] as f32 / 255.0,
+                c[2] as f32 / 255.0,
+                c[3] as f32 / 255.0,
+            ],
+            None => [1.0, 1.0, 1.0, 1.0],
+        };
+        vertices.push(render_gpu::RawVertex {
+            position: p,
+            // 点没有法线（不是面）。给个朝上的（0,0,1）——点云不参与
+            // 光照（材质 emissive），这个值只满足顶点布局。
+            normal: [0.0, 0.0, 1.0],
+            uv: [0.0, 0.0],
+            color,
+        });
+    }
+
+    // 索引：点云的每个点一条「点」记录（顶点索引 0..n）。
+    let indices: Vec<u32> = (0..n as u32).collect();
+
+    // **unlit**：点云不受光照影响（没有法线，不该吃 Lambert）。
+    // 颜色由顶点色提供（`material.unlit` 是白色底，乘顶点色出真颜色）。
+    let material = render_core::Material::unlit(glam::Vec4::new(1.0, 1.0, 1.0, 1.0));
+    let material_handle = resources.add_material(material);
+    let geometry = render_core::Geometry {
+        vertices,
+        indices,
+        material: material_handle,
+        texture: None,
+        topology: render_gpu::PrimitiveTopology::PointList,
+        name: "pnts".into(),
+    };
+    let radius = geometry.bounding_radius();
+    let geo_handle = match resources.add_geometry(geometry) {
+        Ok(h) => h,
+        Err(e) => {
+            log::warn!("pnts 几何校验失败：{e}");
+            return render_core::Handle::INVALID;
+        }
+    };
+
+    // 节点：平移 RTC_CENTER。
+    let node = render_core::Node {
+        local_transform: glam::DMat4::from_translation(offset),
+        payload: Some(render_core::Payload::Geometry(geo_handle)),
+        name: "pnts".into(),
+        ..Default::default()
+    };
+    scene.add_child_with_radius(parent, node, radius)
 }
 
 /// 把一个加载好的 gltf 场景（资源池 + 节点）合并进大场景。

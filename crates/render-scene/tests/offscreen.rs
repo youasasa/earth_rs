@@ -1461,3 +1461,85 @@ fn 纹理颜色真的影响着色() {
         bias_with_tex - bias_no_tex
     );
 }
+
+/// **点云（`PointList`）真的画出来了，且顶点色生效。**
+///
+/// # 这条测什么
+///
+/// 1. 点云走**第三条管线**（`PointList`，不是三角形）。
+///    如果渲染器没按 `Geometry.topology` 选管线，点云会落到不透明
+///    三角形管线里 —— 要么不画、要么按三角形拓扑去解释点索引。
+/// 2. **顶点色真的参与了着色**：4 个点的顶点色是**红色**。如果顶点色
+///    没被乘进颜色，画出来的是材质色（白），"红像素"就为 0。
+///
+/// # 判据
+///
+/// 点在原点附近，相机在 `(0, 0, 3)` 正对原点。**只有 1 个点**、红色顶点色。
+///
+/// # 为什么只用 1 个点（而不是 4 个）
+///
+/// 用 4 个点 + 4 个索引时，如果点云被误分到三角形管线（TriangleList），
+/// 索引 0,1,2 刚好组成一个三角形 —— **照样画出 52 个红像素**，测试
+/// 抓不住「管线选错」。1 个点只有 1 个索引，TriangleList 下画不出
+/// 任何三角形（0 像素），PointList 下画 1 个点（≥1 像素）。
+///
+/// 实测 PointList 下 12 个红色像素（1 个点渲染成约 3×3 像素）。
+#[test]
+fn 点云真的画出来了() {
+    let Some((device, queue)) = try_device() else {
+        return;
+    };
+    let mut scene = Scene::new();
+    let mut res = Resources::new();
+    // **unlit 材质**（点云不受光照）：白色 emissive 是「底」，
+    // 顶点色乘上去出真颜色。
+    let mat = res.add_material(Material::unlit(glam::Vec4::new(1.0, 1.0, 1.0, 1.0)));
+    // **1 个红色点**（见上面的说明：多点会被三角形误画掩盖）。
+    let pts = [[0.0f32, 0.0, 0.0]];
+    let verts: Vec<render_gpu::RawVertex> = pts
+        .iter()
+        .map(|p| render_gpu::RawVertex {
+            position: *p,
+            normal: [0.0, 0.0, 1.0],
+            uv: [0.0, 0.0],
+            color: [1.0, 0.0, 0.0, 1.0],
+        })
+        .collect();
+    let geo = res
+        .add_geometry(Geometry {
+            vertices: verts,
+            indices: vec![0],
+            material: mat,
+            texture: None,
+            topology: render_gpu::PrimitiveTopology::PointList,
+            name: "pnts".into(),
+        })
+        .expect("点云合法");
+    scene.add(Node {
+        payload: Some(Payload::Geometry(geo)),
+        ..Default::default()
+    });
+
+    let size = (256u32, 256u32);
+    let camera = Camera::new(
+        DVec3::new(0.0, 0.0, 3.0),
+        DVec3::ZERO,
+        DVec3::Y,
+        Camera::fov_y_from_horizontal(90f64.to_radians(), size),
+        size,
+    );
+    let pixels = render_to_buffer(&device, &queue, &scene, &res, &camera, size);
+
+    // 红色像素：R 明显大于 G 和 B。
+    let red = pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| px[0] as i32 > px[1] as i32 + 40 && px[0] as i32 > px[2] as i32 + 40)
+        .count();
+    eprintln!("点云红色像素数 {red}");
+    assert!(
+        red >= 1,
+        "点云没画出来（红色像素 {red} 个）——PointList 管线或顶点色没生效"
+    );
+}

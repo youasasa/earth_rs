@@ -78,6 +78,11 @@ pub struct SceneRenderer {
     /// 混合参数与 VSG `ColorBlendState` 一致；见 `create_scene_pipeline`
     /// 调用处的注释。
     transparent_pipeline: wgpu::RenderPipeline,
+    /// **点云管线**（`PrimitiveTopology::PointList`）。
+    ///
+    /// 点没有正反面，所以 `cull: CullMode::None`。
+    /// 其余与不透明管线一样（写深度、REPLACE）。
+    point_pipeline: wgpu::RenderPipeline,
     /// 共享的绑定组布局（每个物体的 bind group 都用它创建）。
     frame_bgl: wgpu::BindGroupLayout,
 
@@ -217,6 +222,9 @@ struct VsIn {
     @location(0) position: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) uv: vec2<f32>,
+    // 顶点色（RGBA，0..1）。默认白色 `[1,1,1,1]`：与材质色相乘时不改变本色。
+    // 点云（pnts）用它做逐点上色。
+    @location(3) color: vec4<f32>,
 }
 
 struct VsOut {
@@ -224,6 +232,7 @@ struct VsOut {
     @location(0) normal: vec3<f32>,
     @location(1) uv: vec2<f32>,
     @location(2) world_pos: vec3<f32>,
+    @location(3) color: vec4<f32>,
 }
 
 @vertex
@@ -237,6 +246,7 @@ fn vs_main(in: VsIn) -> VsOut {
     out.normal = (frame.model * vec4<f32>(in.normal, 0.0)).xyz;
     out.uv = in.uv;
     out.world_pos = world.xyz;
+    out.color = in.color;
     return out;
 }
 
@@ -325,10 +335,17 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // 后者要靠屏幕空间导数算 LOD，不能出现在「提前 return 的分支」之后，
     // WebGPU 会直接判编译失败（原生 wgpu 却容忍）。这条坑本项目踩过。
     let texel = textureSampleLevel(base_tex, base_sampler, in.uv, 0.0);
-    let base = frame.mat_diffuse.rgb * texel.rgb;
+    // 顶点色（RGBA，默认白色 → 不改变本色）也乘进来：
+    // 这样点云可以用逐点颜色；普通模型（白色顶点色）不受影响。
+    let base = frame.mat_diffuse.rgb * texel.rgb * in.color.rgb;
     let mat_ambient = frame.mat_ambient.rgb;
     let mat_specular = frame.mat_specular.rgb;
-    let emissive = frame.mat_emissive.rgb;
+    // 自发光同样乘**顶点色**：`Material::unlit` 的颜色只放在 emissive
+    // （diffuse 全 0），点云的 `base` 因 `mat_diffuse=0` 恒为 0——
+    // 顶点色若只乘 base，unlit 的点云就只能是材质色（白），点云颜色丢失。
+    // 乘上 vertex color 后：unlit 材质 + 顶点色 → 真正的逐点颜色。
+    // 普通材质的 emissive 多为 0，乘白色顶点色不影响。
+    let emissive = frame.mat_emissive.rgb * in.color.rgb;
     let shininess = max(frame.mat_params.x, 1.0);
 
     // 直射光：颜色 × 强度 × 法线夹角。
@@ -514,6 +531,26 @@ impl SceneRenderer {
             }),
         );
 
+        // **点云管线**（PointList）：点没有正反面 → 不剔除。
+        let point_pipeline = create_scene_pipeline(
+            device,
+            &layout,
+            color_format,
+            sample_count,
+            RenderPipelineDesc {
+                label: "scene-point",
+                shader: SCENE_WGSL.to_string(),
+                vs_entry: "vs_main".into(),
+                fs_entry: "fs_main".into(),
+                vertex_layout: RawVertex::layout(),
+                color_format: our_format,
+                depth: DepthState::reverse_z(),
+                topology: PrimitiveTopology::PointList,
+                cull: CullMode::None,
+            },
+            None,
+        );
+
         let mut s = Self {
             color_format: our_format,
             depth: None,
@@ -528,6 +565,7 @@ impl SceneRenderer {
             bins: render_core::bins::default_bins(),
             commands: render_core::command::CommandList::new(),
             transparent_pipeline,
+            point_pipeline,
             draw_calls: 0,
             triangles: 0,
         };
@@ -896,15 +934,36 @@ impl SceneRenderer {
         let mut batches: Vec<DrawBatch> = Vec::with_capacity(self.bins.len());
         for bin in self.bins.iter_mut() {
             let is_transparent = bin.bin_number == render_core::bins::BIN_TRANSPARENT;
-            let mut items = Vec::with_capacity(bin.len());
+            // 该桶里可能既有三角形又有**点云**（PointList）——按
+            // 几何的 `topology` 分流到不同批次：
+            // 三角形的走 Opaque/Transparent，点云走 Point。
+            let mut tri_items = Vec::with_capacity(bin.len());
+            let mut point_items = Vec::new();
             for (matrix, _node, slot) in bin.sort() {
                 let Some((h, mat)) = payload.get(slot as usize) else {
                     continue;
                 };
-                items.push((*h, matrix, *mat));
+                // 查几何的 topology：点云（pnts）是 PointList。
+                let is_point = resources
+                    .geometry(*h)
+                    .map(|g| g.topology == PrimitiveTopology::PointList)
+                    .unwrap_or(false);
+                if is_point {
+                    point_items.push((*h, matrix, *mat));
+                } else {
+                    tri_items.push((*h, matrix, *mat));
+                }
             }
-            if !items.is_empty() {
-                batches.push((is_transparent, items));
+            if !tri_items.is_empty() {
+                let kind = if is_transparent {
+                    PipelineKind::Transparent
+                } else {
+                    PipelineKind::Opaque
+                };
+                batches.push((kind, tri_items));
+            }
+            if !point_items.is_empty() {
+                batches.push((PipelineKind::Point, point_items));
             }
         }
 
@@ -934,7 +993,7 @@ impl SceneRenderer {
         //
         // 在 pass 记录期间调 `queue.write_buffer` 是不行的：写入会被推迟
         // 到 submit 之前，所有 draw 都读到最后一次写入的值。
-        for (_is_transparent, items) in &batches {
+        for (_kind, items) in &batches {
             for (handle, model, mat) in items {
                 if let Some(mesh) = self.uploaded.get(handle) {
                     let uniform = FrameUniform {
@@ -1012,11 +1071,16 @@ impl SceneRenderer {
         //   不必在录制过程中额外累加
         // - 将来接 `Commands` 节点（`vsg::Commands`）时不用再改渲染器
         self.commands.clear();
-        for (is_transparent, items) in &batches {
-            // 管线用句柄区分：0 = 不透明，1 = 透明。
+        for (kind, items) in &batches {
+            // 管线用句柄索引区分：0 = 不透明，1 = 透明，2 = 点云。
+            let pipeline_idx = match kind {
+                PipelineKind::Opaque => 0,
+                PipelineKind::Transparent => 1,
+                PipelineKind::Point => 2,
+            };
             self.commands
                 .push(render_core::command::Command::BindPipeline(
-                    Handle::from_index_generation(if *is_transparent { 1 } else { 0 }, 0),
+                    Handle::from_index_generation(pipeline_idx, 0),
                 ));
             for (handle, _, _) in items {
                 if self.uploaded.contains_key(handle) {
@@ -1054,10 +1118,10 @@ impl SceneRenderer {
         for cmd in self.commands.commands() {
             match cmd {
                 render_core::command::Command::BindPipeline(which) => {
-                    pass.set_pipeline(if which.index() == 1 {
-                        &self.transparent_pipeline
-                    } else {
-                        &self.pipeline
+                    pass.set_pipeline(match which.index() {
+                        1 => &self.transparent_pipeline,
+                        2 => &self.point_pipeline,
+                        _ => &self.pipeline,
                     });
                 }
                 render_core::command::Command::BindDescriptorSet { set, .. } => {
@@ -1091,12 +1155,26 @@ impl SceneRenderer {
     }
 }
 
-/// 一个绘制批次：`(是否透明, 该桶里排好序的绘制项)`。
+/// 绘制批次的管线种类。
 ///
-/// 按桶分组是因为不同桶要用**不同的管线**（不透明 REPLACE / 透明混合），
-/// 录制时要中途 `set_pipeline`。
+/// 原先用 `bool`（是否透明）区分两种管线；点云（`PointList`）是第三种，
+/// 所以改成枚举。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PipelineKind {
+    /// 不透明三角形（REPLACE，写深度）。
+    Opaque,
+    /// 透明三角形（alpha 混合，不写深度）。
+    Transparent,
+    /// 点云（`PointList`，不剔除）。
+    Point,
+}
+
+/// 一个绘制批次：`(管线种类, 该桶里排好序的绘制项)`。
+///
+/// 按管线种类分组是因为不同种类要用**不同的管线**，录制时要中途
+/// `set_pipeline`。
 type DrawBatch = (
-    bool,
+    PipelineKind,
     Vec<(Handle, [[f32; 4]; 4], render_core::PhongMaterial)>,
 );
 

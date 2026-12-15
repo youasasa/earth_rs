@@ -403,6 +403,17 @@ pub struct RawVertex {
     pub normal: [f32; 3],
     /// UV。
     pub uv: [f32; 2],
+    /// **顶点色**（RGBA，0..1）。
+    ///
+    /// 用来给顶点单独上色——点云（pnts）每个点有 RGB(A)，
+    /// 它不属于「材质」而是「几何数据」。
+    ///
+    /// 默认是白色 `[1, 1, 1, 1]`：与材质色**相乘**时不改变本色，
+    /// 对没用顶点色的几何（地球、glTF 模型）无影响。
+    ///
+    /// 不放进 `Material` 的原因：材质是「整块几何共享」的，
+    /// 而顶点色是**逐顶点**的——同一块点云的 512 个点颜色各不相同。
+    pub color: [f32; 4],
 }
 
 impl RawVertex {
@@ -425,6 +436,12 @@ impl RawVertex {
                     location: 2,
                     format: VertexFormat::Float32x2,
                     offset: 24,
+                },
+                // 顶点色（RGBA）：偏移 32，16 字节。
+                VertexAttribute {
+                    location: 3,
+                    format: VertexFormat::Float32x4,
+                    offset: 32,
                 },
             ],
         }
@@ -560,12 +577,16 @@ mod tests {
             std::mem::size_of::<RawVertex>() as u64,
             "步长必须等于结构体大小"
         );
-        assert_eq!(layout.stride, 32, "3+3+2 个 f32 = 32 字节");
+        // 3+3+2 个 f32（position/normal/uv = 32 字节）+ **4 个 f32 顶点色**
+        // （16 字节）= 48 字节。
+        assert_eq!(layout.stride, 48, "3+3+2+4 个 f32 = 48 字节");
         layout.validate().expect("布局应合法");
         // 属性偏移与字段布局一致。
         assert_eq!(layout.attributes[0].offset, 0, "position 在 0");
         assert_eq!(layout.attributes[1].offset, 12, "normal 在 12");
         assert_eq!(layout.attributes[2].offset, 24, "uv 在 24");
+        assert_eq!(layout.attributes[3].offset, 32, "color 在 32");
+        assert_eq!(layout.attributes.len(), 4, "4 个属性（含顶点色）");
     }
 
     /// 属性越界的布局被拒。

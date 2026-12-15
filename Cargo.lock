@@ -1767,8 +1767,10 @@ name = "render-tiles3d"
 version = "0.1.0"
 dependencies = [
  "glam",
+ "log",
  "render-core",
  "render-gltf",
+ "render-gpu",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

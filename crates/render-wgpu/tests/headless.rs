@@ -110,11 +110,13 @@ fn 真实创建顶点缓冲() {
             position: [0.0, 0.0, 0.0],
             normal: [0.0, 0.0, 1.0],
             uv: [0.0, 0.0],
+            color: [1.0, 1.0, 1.0, 1.0],
         },
         RawVertex {
             position: [1.0, 0.0, 0.0],
             normal: [0.0, 0.0, 1.0],
             uv: [1.0, 0.0],
+            color: [1.0, 1.0, 1.0, 1.0],
         },
     ];
     let bytes = bytemuck::cast_slice(&verts);

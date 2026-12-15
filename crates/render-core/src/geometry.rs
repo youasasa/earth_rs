@@ -493,6 +493,7 @@ pub fn unit_cube() -> Geometry {
                 position: pos,
                 normal: n,
                 uv,
+                color: [1.0, 1.0, 1.0, 1.0],
             });
         }
         indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
@@ -527,16 +528,19 @@ mod tests {
                     position: [0.0, 0.0, 0.0],
                     normal: [0.0, 0.0, 1.0],
                     uv: [0.0, 0.0],
+                    color: [1.0, 1.0, 1.0, 1.0],
                 },
                 RawVertex {
                     position: [1.0, 0.0, 0.0],
                     normal: [0.0, 0.0, 1.0],
                     uv: [1.0, 0.0],
+                    color: [1.0, 1.0, 1.0, 1.0],
                 },
                 RawVertex {
                     position: [0.0, 1.0, 0.0],
                     normal: [0.0, 0.0, 1.0],
                     uv: [0.0, 1.0],
+                    color: [1.0, 1.0, 1.0, 1.0],
                 },
             ],
             indices: vec![0, 1, 2],

@@ -536,6 +536,7 @@ fn build_primitive(
             position: [p[0], p[1], p[2]],
             normal: n,
             uv,
+            color: [1.0, 1.0, 1.0, 1.0],
         });
     }
 

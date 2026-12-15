@@ -9,6 +9,8 @@ license.workspace = true
 [dependencies]
 render-core.workspace = true
 render-gltf.workspace = true
+render-gpu.workspace = true
+log.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 glam.workspace = true

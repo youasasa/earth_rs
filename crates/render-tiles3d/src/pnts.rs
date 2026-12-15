@@ -1,0 +1,353 @@
+//! pnts（Point Cloud）容器解析。
+//!
+//! # 对应 3D Tiles 1.0 规范
+//!
+//! `pnts` 是一个「点云瓦片」。格式与 b3dm 几乎同构，只是没有 glTF——
+//! feature table 里直接带点数据。
+//!
+//! ```text
+//! 28 字节头（与 b3dm 相同）：
+//!   char[4] magic                       = "pnts"
+//!   u32     version                     = 1
+//!   u32     byteLength
+//!   u32     featureTableJSONByteLength
+//!   u32     featureTableBinaryByteLength
+//!   u32     batchTableJSONByteLength
+//!   u32     batchTableBinaryByteLength
+//! 之后：
+//!   featureTable JSON  （含 POINTS_LENGTH / POSITION / RGBA / ...）
+//!   featureTable binary（点数据本体）
+//!   batchTable JSON / binary（一般不用）
+//! ```
+//!
+//! # feature table 的关键字段
+//!
+//! | 字段 | 必需 | 说明 |
+//! | --- | --- | --- |
+//! | `POINTS_LENGTH` | **是** | 点数 |
+//! | `POSITION` | **是** | `{"byteOffset":N}` → binary 段里的 `[f32;3]`×N |
+//! | `RGBA` | 否 | `{"byteOffset":N}` → `[u8;4]`×N（颜色） |
+//! | `RTC_CENTER` | 否 | 相对中心（同 b3dm 的语义） |
+//!
+//! `POSITION` 的 `componentType` 按规范固定是 `5126`（FLOAT），
+//! `RGBA` 的 `componentType` 固定是 `5121`（UNSIGNED_BYTE）——规范里
+//! 它们有固定类型，所以这里不必通用地支持「任意 componentType」。
+
+use thiserror::Error;
+
+/// pnts 解析错误。
+#[derive(Debug, Error)]
+pub enum PntsError {
+    /// 文件太短。
+    #[error("pnts 文件只有 {0} 字节，不足 28 字节头")]
+    TooShort(usize),
+    /// magic 不对。
+    #[error("magic 不是 \"pnts\"，而是 {0:?}")]
+    BadMagic([u8; 4]),
+    /// 声明的长度越界。
+    #[error("pnts 声明的 byteLength {declared} 超过实际 {actual}")]
+    LengthOutOfRange {
+        /// 声明的长度。
+        declared: u32,
+        /// 实际长度。
+        actual: usize,
+    },
+    /// feature table 缺 `POINTS_LENGTH` 或 `POSITION`。
+    #[error("feature table 缺必需字段：{0}")]
+    MissingField(&'static str),
+    /// JSON 解析失败。
+    #[error("feature table JSON 解析失败：{0}")]
+    BadJson(String),
+    /// binary 段越界（`byteOffset` + 所需字节超过段长）。
+    #[error("点数据越界：offset {offset} + 需要 {need} 字节，但 binary 段只有 {len} 字节")]
+    OutOfRange {
+        /// 越界的偏移。
+        offset: usize,
+        /// 需要的字节数。
+        need: usize,
+        /// binary 段长度。
+        len: usize,
+    },
+}
+
+/// pnts 的 28 字节头（与 b3dm 同构）。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Header {
+    /// 版本（1）。
+    pub version: u32,
+    /// 整个文件字节数。
+    pub byte_length: u32,
+    /// featureTable JSON 字节数。
+    pub feature_table_json_len: u32,
+    /// featureTable binary 字节数。
+    pub feature_table_bin_len: u32,
+    /// batchTable JSON 字节数。
+    pub batch_table_json_len: u32,
+    /// batchTable binary 字节数。
+    pub batch_table_bin_len: u32,
+}
+
+impl Header {
+    /// 头部字节数（7 个 u32 = 28）。
+    pub const SIZE: usize = 28;
+}
+
+/// 解析结果。
+#[derive(Debug, Clone, Default)]
+pub struct Contents {
+    /// 头部。
+    pub header: Header,
+    /// **点数**（`POINTS_LENGTH`）。
+    pub point_count: usize,
+    /// **点位置**（相对 `RTC_CENTER`，每个点是 `[x, y, z]`，单位米）。
+    pub positions: Vec<[f32; 3]>,
+    /// **点颜色**（`RGBA`，每点 4 字节）。若文件里没有 `RGBA` 则是空。
+    pub colors: Vec<[u8; 4]>,
+    /// `RTC_CENTER`（若有）。加到每个点上才是绝对位置。
+    pub rtc_center: Option<[f64; 3]>,
+}
+
+/// 解析 pnts。
+pub fn parse(bytes: &[u8]) -> Result<Contents, PntsError> {
+    if bytes.len() < Header::SIZE {
+        return Err(PntsError::TooShort(bytes.len()));
+    }
+
+    let magic: [u8; 4] = bytes[0..4].try_into().expect("4 字节");
+    if &magic != b"pnts" {
+        return Err(PntsError::BadMagic(magic));
+    }
+
+    let header = Header {
+        version: u32::from_le_bytes(bytes[4..8].try_into().expect("4 字节")),
+        byte_length: u32::from_le_bytes(bytes[8..12].try_into().expect("4 字节")),
+        feature_table_json_len: u32::from_le_bytes(bytes[12..16].try_into().expect("4 字节")),
+        feature_table_bin_len: u32::from_le_bytes(bytes[16..20].try_into().expect("4 字节")),
+        batch_table_json_len: u32::from_le_bytes(bytes[20..24].try_into().expect("4 字节")),
+        batch_table_bin_len: u32::from_le_bytes(bytes[24..28].try_into().expect("4 字节")),
+    };
+
+    if header.byte_length as usize > bytes.len() {
+        return Err(PntsError::LengthOutOfRange {
+            declared: header.byte_length,
+            actual: bytes.len(),
+        });
+    }
+
+    // 按顺序切 featureTable JSON / binary。
+    let mut pos = Header::SIZE;
+    let mut cut = |len: u32| -> &[u8] {
+        let n = len as usize;
+        let s = &bytes[pos..(pos + n).min(bytes.len())];
+        pos += n;
+        s
+    };
+    let ft_json = cut(header.feature_table_json_len);
+    let ft_bin = cut(header.feature_table_bin_len);
+
+    let json_text = String::from_utf8_lossy(ft_json);
+    let v: serde_json::Value =
+        serde_json::from_str(&json_text).map_err(|e| PntsError::BadJson(e.to_string()))?;
+
+    let point_count = v
+        .get("POINTS_LENGTH")
+        .and_then(|x| x.as_u64())
+        .ok_or(PntsError::MissingField("POINTS_LENGTH"))? as usize;
+
+    // POSITION：JSON 里是 {"byteOffset": N}；offset 指向 binary 段。
+    let pos_off = v
+        .get("POSITION")
+        .and_then(|x| x.get("byteOffset"))
+        .and_then(|x| x.as_u64())
+        .ok_or(PntsError::MissingField("POSITION.byteOffset"))? as usize;
+
+    let pos_need = point_count * 12; // 3 个 f32
+    if pos_off + pos_need > ft_bin.len() {
+        return Err(PntsError::OutOfRange {
+            offset: pos_off,
+            need: pos_need,
+            len: ft_bin.len(),
+        });
+    }
+    let mut positions = Vec::with_capacity(point_count);
+    for i in 0..point_count {
+        let o = pos_off + i * 12;
+        let f = |k: usize| f32::from_le_bytes(ft_bin[o + k..o + k + 4].try_into().expect("4 字节"));
+        positions.push([f(0), f(4), f(8)]);
+    }
+
+    // RGBA（可选）：{"byteOffset": N}，4 字节一个点。
+    let mut colors = Vec::new();
+    if let Some(off) = v
+        .get("RGBA")
+        .and_then(|x| x.get("byteOffset"))
+        .and_then(|x| x.as_u64())
+    {
+        let off = off as usize;
+        let need = point_count * 4;
+        if off + need > ft_bin.len() {
+            return Err(PntsError::OutOfRange {
+                offset: off,
+                need,
+                len: ft_bin.len(),
+            });
+        }
+        colors.reserve(point_count);
+        for i in 0..point_count {
+            let o = off + i * 4;
+            colors.push([ft_bin[o], ft_bin[o + 1], ft_bin[o + 2], ft_bin[o + 3]]);
+        }
+    }
+
+    // RTC_CENTER（可选，JSON 数组）。
+    let rtc_center = v
+        .get("RTC_CENTER")
+        .and_then(|x| x.as_array())
+        .and_then(|a| {
+            if a.len() == 3 {
+                Some([
+                    a[0].as_f64().unwrap_or(0.0),
+                    a[1].as_f64().unwrap_or(0.0),
+                    a[2].as_f64().unwrap_or(0.0),
+                ])
+            } else {
+                None
+            }
+        });
+
+    Ok(Contents {
+        header,
+        point_count,
+        positions,
+        colors,
+        rtc_center,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 构造一个最小的 pnts：N 个点（位置 + 可选 RGBA）。
+    fn make_pnts(
+        positions: &[[f32; 3]],
+        colors: Option<&[[u8; 4]]>,
+        rtc: Option<[f64; 3]>,
+    ) -> Vec<u8> {
+        let n = positions.len();
+        let mut bin = Vec::new();
+        for p in positions {
+            for c in p {
+                bin.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        let rgba_off = bin.len();
+        if let Some(cs) = colors {
+            for c in cs {
+                bin.extend_from_slice(c);
+            }
+        }
+        let mut ft = String::from("{");
+        ft.push_str(&format!("\"POINTS_LENGTH\":{n}"));
+        if let Some(r) = rtc {
+            ft.push_str(&format!(",\"RTC_CENTER\":[{},{},{}]", r[0], r[1], r[2]));
+        }
+        ft.push_str(",\"POSITION\":{\"byteOffset\":0,\"componentType\":5126}");
+        if colors.is_some() {
+            ft.push_str(&format!(
+                ",\"RGBA\":{{\"byteOffset\":{rgba_off},\"componentType\":5121}}"
+            ));
+        }
+        ft.push('}');
+
+        let ft_json = ft.as_bytes();
+        let ft_bin = bin;
+        let total = 28 + ft_json.len() + ft_bin.len();
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(b"pnts");
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&(total as u32).to_le_bytes());
+        out.extend_from_slice(&(ft_json.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(ft_bin.len() as u32).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(ft_json);
+        out.extend_from_slice(&ft_bin);
+        out
+    }
+
+    #[test]
+    fn 解析最少的点云() {
+        let b = make_pnts(&[[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], None, None);
+        let c = parse(&b).unwrap();
+        assert_eq!(c.point_count, 2);
+        assert_eq!(c.positions, vec![[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]);
+        assert!(c.colors.is_empty());
+        assert!(c.rtc_center.is_none());
+    }
+
+    #[test]
+    fn 解析带颜色的点云() {
+        let b = make_pnts(
+            &[[0.0, 0.0, 0.0]],
+            Some(&[[10, 20, 30, 255]]),
+            Some([100.0, 200.0, 300.0]),
+        );
+        let c = parse(&b).unwrap();
+        assert_eq!(c.point_count, 1);
+        assert_eq!(c.colors, vec![[10, 20, 30, 255]]);
+        assert_eq!(c.rtc_center, Some([100.0, 200.0, 300.0]));
+    }
+
+    #[test]
+    fn magic不对报错() {
+        let mut b = make_pnts(&[[0.0, 0.0, 0.0]], None, None);
+        b[0..4].copy_from_slice(b"xxxx");
+        assert!(matches!(parse(&b), Err(PntsError::BadMagic(_))));
+    }
+
+    #[test]
+    fn 太短报错() {
+        assert!(matches!(parse(&[0u8; 10]), Err(PntsError::TooShort(10))));
+    }
+
+    #[test]
+    fn 缺points_length报错() {
+        let b = b"pnts\x01\x00\x00\x00\x28\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00{}";
+        // byteLength=40，但后面只有 26 字节，先过长度检查…
+        // 这里直接测 MissingField：构造一个合法长度但不含 POINTS_LENGTH 的。
+        let mut out = Vec::new();
+        out.extend_from_slice(b"pnts");
+        out.extend_from_slice(&1u32.to_le_bytes()); // version
+        out.extend_from_slice(&(28u32 + 2).to_le_bytes()); // byteLength
+        out.extend_from_slice(&2u32.to_le_bytes()); // ft json len
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(b"{}");
+        let e = parse(&out).unwrap_err();
+        assert!(
+            matches!(e, PntsError::MissingField("POINTS_LENGTH")),
+            "实际 {e:?}"
+        );
+        let _ = b;
+    }
+
+    #[test]
+    fn 位置越界报错() {
+        // POINTS_LENGTH=2 需要 24 字节，但 binary 段只有 12 字节。
+        let ft = r#"{"POINTS_LENGTH":2,"POSITION":{"byteOffset":0}}"#;
+        let mut out = Vec::new();
+        let total = 28 + ft.len() + 12;
+        out.extend_from_slice(b"pnts");
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&(total as u32).to_le_bytes());
+        out.extend_from_slice(&(ft.len() as u32).to_le_bytes());
+        out.extend_from_slice(&12u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(ft.as_bytes());
+        out.extend_from_slice(&[0u8; 12]);
+        assert!(matches!(parse(&out), Err(PntsError::OutOfRange { .. })));
+    }
+}

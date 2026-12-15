@@ -28,15 +28,22 @@
 //!   内嵌 GLB
 //! - **i3dm**：32 字节头，解析出实例数与第一个实例（**不渲染完整实例化**）
 //! - **cmpt**：16 字节头 + 内嵌 b3dm
+//! - **pnts 点云**：28 字节头 + feature table（`POINTS_LENGTH` / `POSITION` /
+//!   `RGBA` / `RTC_CENTER`）→ `Geometry` 拓扑 `PointList`；颜色走**顶点色**
 //! - **SSE 屏幕空间误差**（Cesium 公式）
 //!
+//! **瓦片调度（按需加载）**：
+//! - [`TileScheduler`]：按 SSE 只请求「可见但要细化」的子瓦片、
+//!   带宽限速（`max_requests_per_frame`）、LRU 缓存释放（`max_cached_tiles`）
+//! - 状态机：`NotRequested` → `Loading` → `Loaded` / `Failed`
+//! - 「子瓦片没加载就回退画父」（见 [`lod::traverse`] 的 `TileStatus`）
+//!
 //! **未支持**（明确记录，不假装有）：
-//! - 瓦片调度（按需加载 / 释放）—— 这是**加载器**，一次性读完整棵树
 //! - i3dm 的完整实例化（渲染器没有 instance buffer）
-//! - pnts（点云）
 //! - `3DTILES_multiple_contents` 等扩展
 //! - 瓦片 `transform` 的旋转/缩放分量（只用了平移）
 //! - `viewerRequestVolume`
+//! - pnts 的 `BATCH_ID` / batch table（点云属性，暂不解析）
 
 #![deny(missing_docs)]
 
@@ -45,6 +52,7 @@ pub mod cmpt;
 pub mod i3dm;
 pub mod loader;
 pub mod lod;
+pub mod pnts;
 pub mod scheduler;
 pub mod tileset;
 
