@@ -33,6 +33,10 @@
 //! - **pnts 点云**：28 字节头 + feature table（`POINTS_LENGTH` / `POSITION` /
 //!   `RGBA` / `RTC_CENTER`）→ `Geometry` 拓扑 `PointList`；颜色走**顶点色**
 //! - **`3DTILES_multiple_contents`**：瓦片的 `contents`（多个内容）都加载
+//! - **`viewerRequestVolume`**：相机不在该体积内 → 瓦片不可见、不细化
+//!   （Cesium 的 `isVisible = _visible && _inRequestVolume`）
+//! - **boundingVolume 应用瓦片 transform**（Cesium 的 `computedTransform`：
+//!   boundingVolume 在瓦片局部空间，不乘 transform 会算错距离/SSE）
 //! - **SSE 屏幕空间误差**（Cesium 公式）
 //!
 //! **瓦片调度（按需加载）**：

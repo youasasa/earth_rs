@@ -203,6 +203,7 @@ pub fn traverse<'a>(
             to_ecef,
             0,
             Refine::Replace,
+            glam::DMat4::IDENTITY,
             &mut out,
             status,
         );
@@ -234,10 +235,32 @@ fn visit<'a>(
     to_ecef: impl Fn(f64, f64, f64) -> [f64; 3] + Copy,
     depth: usize,
     inherited_refine: Refine,
+    parent_transform: glam::DMat4,
     out: &mut Vec<VisibleTile<'a>>,
     status: &impl TileStatus,
 ) {
-    let Some(bound) = tile.bounding_volume.to_sphere(to_ecef) else {
+    // **累积变换**：父的 transform × 自己的 transform（Cesium 的 computedTransform）。
+    // boundingVolume / viewerRequestVolume 都在**瓦片局部空间**里，要乘它
+    // （Cesium：`createBoundingVolume(header, computedTransform)`）。
+    let transform = match &tile.transform {
+        Some(m) => parent_transform * glam::DMat4::from_cols_array(m),
+        None => parent_transform,
+    };
+
+    // **`viewerRequestVolume`**：相机不在这个体积里 → 瓦片不可见、也不细化
+    // （Cesium 的 `isVisible = _visible && _inRequestVolume`；子瓦片不在
+    // volume 内时 `childRefines = false`）。
+    if let Some(rv) = &tile.viewer_request_volume
+        && let Some((rc, rr)) = rv.to_sphere_with(transform, to_ecef)
+    {
+        let rc = DVec3::new(rc[0], rc[1], rc[2]);
+        if (camera.eye - rc).length() > rr {
+            // 相机在体积外：这个瓦片这一帧不画（也不往下细化）。
+            return;
+        }
+    }
+
+    let Some(bound) = tile.bounding_volume.to_sphere_with(transform, to_ecef) else {
         return;
     };
 
@@ -274,7 +297,17 @@ fn visit<'a>(
             });
         }
         for child in &tile.children {
-            visit(child, camera, cfg, to_ecef, depth + 1, refine, out, status);
+            visit(
+                child,
+                camera,
+                cfg,
+                to_ecef,
+                depth + 1,
+                refine,
+                transform,
+                out,
+                status,
+            );
         }
         return;
     }
@@ -580,6 +613,111 @@ mod tests {
         assert!(
             got.len() <= 6,
             "深度上限 5，最多返回 6 个（含到达上限那层）"
+        );
+    }
+
+    /// **`viewerRequestVolume`**：相机不在体积里 → 瓦片不可见（不画）。
+    ///
+    /// 对照 Cesium：`isVisible = _visible && _inRequestVolume`
+    /// （`insideViewerRequestVolume`：没有 volume，或相机在 volume 内）。
+    ///
+    /// 构造：瓦片 boundingVolume 在原点（半径 10），
+    /// viewerRequestVolume = 一个远处的小球（半径 1，中心 (100,0,0)）。
+    /// 相机在 (20,0,0) → 不在那个小球里 → 瓦片不画。
+    #[test]
+    fn viewer_request_volume外的瓦片不画() {
+        let tile = Tile {
+            bounding_volume: crate::tileset::BoundingVolume {
+                sphere: Some(vec![0.0, 0.0, 0.0, 10.0]),
+                ..Default::default()
+            },
+            geometric_error: 100.0,
+            viewer_request_volume: Some(crate::tileset::BoundingVolume {
+                sphere: Some(vec![100.0, 0.0, 0.0, 1.0]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        // 相机在 (20,0,0)：不在 viewerRequestVolume（中心 100 半径 1）内。
+        let cam = CameraState::new(DVec3::new(20.0, 0.0, 0.0), 1080.0, 1.0);
+        let got = traverse(
+            &[&tile],
+            &cam,
+            &TraverseConfig::default(),
+            noop_ecef,
+            &AllLoaded,
+        );
+        assert!(
+            got.is_empty(),
+            "相机在 viewerRequestVolume 外，瓦片应不可见"
+        );
+
+        // 相机进了那个小球（中心 100 半径 1，取 (100,0,0)）→ 应画。
+        let cam_in = CameraState::new(DVec3::new(100.0, 0.0, 0.0), 1080.0, 1.0);
+        let got_in = traverse(
+            &[&tile],
+            &cam_in,
+            &TraverseConfig::default(),
+            noop_ecef,
+            &AllLoaded,
+        );
+        assert_eq!(got_in.len(), 1, "相机在 viewerRequestVolume 内，瓦片应可见");
+    }
+
+    /// **boundingVolume 要乘瓦片 transform**（Cesium 的 computedTransform）。
+    ///
+    /// 瓦片的 boundingVolume 在**局部空间**（原点，半径 1）；它的
+    /// `transform` 把它平移到 (10000,0,0)。相机在 (20,0,0)。
+    ///
+    /// - 乘了 transform：距离 |10000-20| = 9980 → SSE = 100*1080/(9980*2*tan(0.5))
+    ///   ≈ 9.9 < 16 → **不细化**（画自己，1 个 VisibleTile）
+    /// - 没乘 transform（旧 bug）：中心是原点 → 距离 20 → SSE ≈ 4939 ≫ 16
+    ///   → 会细化到子（且画子的 bound 中心是原点附近，不是 10000）
+    ///
+    /// 判据：`got[0].tile.geometric_error == 100`（画的是自己，没细化）
+    /// 且 `bound.0[0] ≈ 10000`（中心乘了 transform）。
+    #[test]
+    fn bounding_volume乘上瓦片transform() {
+        let child = Tile {
+            bounding_volume: crate::tileset::BoundingVolume {
+                sphere: Some(vec![0.0, 0.0, 0.0, 1.0]),
+                ..Default::default()
+            },
+            geometric_error: 0.0,
+            ..Default::default()
+        };
+        let tile = Tile {
+            bounding_volume: crate::tileset::BoundingVolume {
+                sphere: Some(vec![0.0, 0.0, 0.0, 1.0]),
+                ..Default::default()
+            },
+            geometric_error: 100.0,
+            transform: Some([
+                1.0, 0.0, 0.0, 0.0, //
+                0.0, 1.0, 0.0, 0.0, //
+                0.0, 0.0, 1.0, 0.0, //
+                10000.0, 0.0, 0.0, 1.0,
+            ]),
+            children: vec![child],
+            ..Default::default()
+        };
+        let cam = CameraState::new(DVec3::new(20.0, 0.0, 0.0), 1080.0, 1.0);
+        let got = traverse(
+            &[&tile],
+            &cam,
+            &TraverseConfig::default(),
+            noop_ecef,
+            &AllLoaded,
+        );
+        assert_eq!(got.len(), 1, "远处不细化 → 只画自己（1 个）");
+        assert_eq!(
+            got[0].tile.geometric_error, 100.0,
+            "应画自己（没细化到子）；若 SSE 判错了会画子（error=0）"
+        );
+        assert!(
+            (got[0].bound.0[0] - 10000.0).abs() < 1.0,
+            "boundingVolume 中心应乘 transform → 10000，实际 {:?}",
+            got[0].bound.0
         );
     }
 

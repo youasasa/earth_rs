@@ -206,6 +206,34 @@ pub struct Content {
 }
 
 impl BoundingVolume {
+    /// 带**瓦片累积变换**的包围球（Cesium 的做法）。
+    ///
+    /// Cesium 在 `Cesium3DTile.prototype.createBoundingVolume(boundingVolumeHeader,
+    /// computedTransform)`（`web/cesium/Cesium.js` 190262 行）里把瓦片的
+    /// `computedTransform` 作用到 boundingVolume 上——**boundingVolume 是
+    /// 落在瓦片局部空间里的**，不乘 transform 会错位（SSE 判断也跟着错）。
+    ///
+    /// `transform` 是「从根到这个瓦片一路的 `transform` 乘积」
+    /// （`lod::visit` 累积的）。没有 transform 时传 `DMat4::IDENTITY`
+    /// 等价于旧的 `to_sphere`。
+    pub fn to_sphere_with(
+        &self,
+        transform: glam::DMat4,
+        to_ecef: impl Fn(f64, f64, f64) -> [f64; 3],
+    ) -> Option<([f64; 3], f64)> {
+        let (c, r) = self.to_sphere(to_ecef)?;
+        // 中心：乘 transform（平移 + 旋转 + 缩放都生效）。
+        let cc = transform.transform_point3(glam::DVec3::new(c[0], c[1], c[2]));
+        // 半径：只受 transform 的**缩放**影响。用 transform 的 3×3 部分的
+        // 「最大轴长」当放大系数（均匀缩放时就是那个因子；非均匀时取最大
+        // 保证保守——宁可半径大些多算两个瓦片，不要漏算）。
+        let sx = transform.x_axis.truncate().length();
+        let sy = transform.y_axis.truncate().length();
+        let sz = transform.z_axis.truncate().length();
+        let scale = sx.max(sy).max(sz);
+        Some(([cc.x, cc.y, cc.z], r * scale))
+    }
+
     /// 求一个包围球 `(中心, 半径)`。
     ///
     /// # 三种形式的换算
