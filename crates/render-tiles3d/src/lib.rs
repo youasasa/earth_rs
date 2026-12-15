@@ -23,7 +23,8 @@
 //!
 //! **已支持**：
 //! - `tileset.json`：`root` / `children` / `boundingVolume`（box/region/sphere）/
-//!   `geometricError` / `refine`（ADD/REPLACE）/ `content.uri` / `transform`
+//!   `geometricError` / `refine`（ADD/REPLACE）/ `content.uri` /
+//!   `transform`（**4×4 列主序，平移+旋转+缩放，按子树累积**）
 //! - **b3dm**：28 字节头 + feature table（`RTC_CENTER` / `BATCH_LENGTH`）+
 //!   内嵌 GLB
 //! - **i3dm**：32 字节头，解析出实例数与第一个实例（**不渲染完整实例化**）
@@ -41,7 +42,6 @@
 //! **未支持**（明确记录，不假装有）：
 //! - i3dm 的完整实例化（渲染器没有 instance buffer）
 //! - `3DTILES_multiple_contents` 等扩展
-//! - 瓦片 `transform` 的旋转/缩放分量（只用了平移）
 //! - `viewerRequestVolume`
 //! - pnts 的 `BATCH_ID` / batch table（点云属性，暂不解析）
 

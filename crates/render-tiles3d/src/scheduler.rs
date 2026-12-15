@@ -392,7 +392,9 @@ impl TileScheduler {
         };
 
         let path = self.dir.join(&uri);
-        match load_content_to_scene(&path, scene, resources) {
+        // **累积 transform**：这个瓦片以及它所有祖先的 `transform` 乘积。
+        let transform = find_tile_transform(&self.root, id);
+        match load_content_to_scene(&path, transform, scene, resources) {
             Ok(handle) => {
                 self.on_loaded(id, handle);
                 Some(handle)
@@ -416,6 +418,32 @@ fn find_tile<'a>(root: &'a Tile, id: &str) -> Option<&'a Tile> {
         }
     }
     None
+}
+
+/// 求某个瓦片的**累积变换**（根 → 该瓦片一路的 `transform` 乘积）。
+///
+/// 3D Tiles 的 `transform` 作用在**子树**上：子瓦片要继承父瓦片的
+/// 变换。所以累乘下来才是该瓦片内容的最终在世界里的姿态。
+///
+/// 定义在 id 唯一（`assign_ids` 保证）的前提下——路径上找不到就
+/// 返回单位矩阵（与「没有 transform」等价）。
+fn find_tile_transform(root: &Tile, id: &str) -> glam::DMat4 {
+    fn walk(t: &Tile, id: &str, acc: glam::DMat4) -> Option<glam::DMat4> {
+        let here = match &t.transform {
+            Some(m) => acc * glam::DMat4::from_cols_array(m),
+            None => acc,
+        };
+        if t.id == id {
+            return Some(here);
+        }
+        for c in &t.children {
+            if let Some(x) = walk(c, id, here) {
+                return Some(x);
+            }
+        }
+        None
+    }
+    walk(root, id, glam::DMat4::IDENTITY).unwrap_or(glam::DMat4::IDENTITY)
 }
 
 impl TileStatus for TileScheduler {
@@ -640,5 +668,56 @@ mod tests {
                 "失败的瓦片 {id} 不应被重复请求"
             );
         }
+    }
+
+    /// **`transform` 要按矩阵累积**（旋转/缩放也生效，不只是平移）。
+    ///
+    /// # 这条测什么
+    ///
+    /// 早先 `visit_tile` 只取了 `transform` 的平移分量（`m[12..15]`），
+    /// 带旋转/缩放的瓦片会被画错位。这条钉住「累积矩阵」：
+    /// 根 transform 缩放 2× → 子的 transform 平移 → 二者相乘。
+    #[test]
+    fn transform按矩阵累积() {
+        // 根：平移 (10, 0, 0) + 缩放 2x（对角 2）。
+        let mut root = make_tree();
+        root.transform = Some([
+            2.0, 0.0, 0.0, 0.0, //
+            0.0, 2.0, 0.0, 0.0, //
+            0.0, 0.0, 2.0, 0.0, //
+            10.0, 0.0, 0.0, 1.0,
+        ]);
+        // 子 0：平移 (0, 5, 0)。
+        root.children[0].transform = Some([
+            1.0, 0.0, 0.0, 0.0, //
+            0.0, 1.0, 0.0, 0.0, //
+            0.0, 0.0, 1.0, 0.0, //
+            0.0, 5.0, 0.0, 1.0,
+        ]);
+        root.assign_ids("0");
+
+        let m = find_tile_transform(&root, "0/0");
+        // 期望 = 根 × 子：
+        //   根缩放 2× 会把子的平移 (0,5,0) 也放大 → (0,10,0)
+        //   再 + 根的平移 → (10,10,0)
+        //   缩放仍是 2×
+        let t = m.w_axis;
+        assert!(
+            (t.x - 10.0).abs() < 1e-9 && (t.y - 10.0).abs() < 1e-9 && (t.z).abs() < 1e-9,
+            "子变换应对 = 根×子，实际平移 ({}, {}, {})",
+            t.x,
+            t.y,
+            t.z
+        );
+        // 缩放分量：x_axis 的长度应是 2。
+        let sx = m.x_axis.truncate().length();
+        assert!((sx - 2.0).abs() < 1e-9, "缩放应为 2，实际 {sx}");
+
+        // 根自己只有根变换。
+        let r = find_tile_transform(&root, "0");
+        assert!((r.w_axis.x - 10.0).abs() < 1e-9, "根的平移");
+        // 找不到的 id → 单位矩阵。
+        let none = find_tile_transform(&root, "9/9");
+        assert_eq!(none, glam::DMat4::IDENTITY, "找不到应返回单位矩阵");
     }
 }

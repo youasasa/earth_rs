@@ -107,6 +107,7 @@ pub struct Stats {
 /// - LRU 释放时知道要 `forget` 哪些几何
 pub fn load_content_to_scene(
     path: &Path,
+    transform: glam::DMat4,
     scene: &mut Scene,
     resources: &mut render_core::Resources,
 ) -> Result<render_core::Handle, String> {
@@ -124,7 +125,8 @@ pub fn load_content_to_scene(
         b"b3dm" => {
             let c = b3dm::parse(&bytes).map_err(|e| e.to_string())?;
             let rtc = c.rtc_center.unwrap_or([0.0, 0.0, 0.0]);
-            let world = DVec3::new(rtc[0], rtc[1], rtc[2]);
+            let world =
+                transform * glam::DMat4::from_translation(DVec3::new(rtc[0], rtc[1], rtc[2]));
             let gltf = render_gltf::load_glb(&c.gltf_glb, path.parent())
                 .map_err(|e| format!("gltf: {e}"))?;
             merge_scene(gltf.scene, gltf.resources, scene, resources, parent, world);
@@ -136,11 +138,12 @@ pub fn load_content_to_scene(
                 scale: 1.0,
             });
             let rtc = c.rtc_center.unwrap_or([0.0, 0.0, 0.0]);
-            let world = DVec3::new(
+            let t = DVec3::new(
                 inst.position[0] + rtc[0],
                 inst.position[1] + rtc[1],
                 inst.position[2] + rtc[2],
             );
+            let world = transform * glam::DMat4::from_translation(t);
             let gltf = render_gltf::load_glb(&c.gltf_glb, path.parent())
                 .map_err(|e| format!("gltf: {e}"))?;
             merge_scene(gltf.scene, gltf.resources, scene, resources, parent, world);
@@ -151,7 +154,8 @@ pub fn load_content_to_scene(
                 if t.magic == *b"b3dm" {
                     let c = b3dm::parse(&t.bytes).map_err(|e| e.to_string())?;
                     let rtc = c.rtc_center.unwrap_or([0.0, 0.0, 0.0]);
-                    let world = DVec3::new(rtc[0], rtc[1], rtc[2]);
+                    let world = transform
+                        * glam::DMat4::from_translation(DVec3::new(rtc[0], rtc[1], rtc[2]));
                     let gltf = render_gltf::load_glb(&c.gltf_glb, path.parent())
                         .map_err(|e| format!("gltf: {e}"))?;
                     merge_scene(gltf.scene, gltf.resources, scene, resources, parent, world);
@@ -167,14 +171,15 @@ pub fn load_content_to_scene(
                 scene,
                 resources,
                 parent,
-                DVec3::ZERO,
+                transform,
             );
         }
         b"pnts" => {
             // **点云**：解析出 N 个点 → 一个 `Geometry`（PointList 拓扑）。
             let c = pnts::parse(&bytes).map_err(|e| e.to_string())?;
             let rtc = c.rtc_center.unwrap_or([0.0, 0.0, 0.0]);
-            let world = DVec3::new(rtc[0], rtc[1], rtc[2]);
+            let world =
+                transform * glam::DMat4::from_translation(DVec3::new(rtc[0], rtc[1], rtc[2]));
             let handle = add_point_cloud(&c, scene, resources, parent, world);
             // 注意：`before` 判断在函数末尾是 `geometry_count > before`
             // （点云也算一个几何），所以这里会走「成功」分支。
@@ -238,7 +243,7 @@ pub fn load_tileset(dir: &Path) -> Result<LoadedTileset, LoadError> {
         &mut resources,
         &mut stats,
         root_handle,
-        DVec3::ZERO,
+        glam::DMat4::IDENTITY,
     );
 
     Ok(LoadedTileset {
@@ -248,9 +253,18 @@ pub fn load_tileset(dir: &Path) -> Result<LoadedTileset, LoadError> {
     })
 }
 
+/// 把 3D Tiles 的 `transform`（4×4 **列主序**）转成 `DMat4`。
+///
+/// 3D Tiles 规范：`transform` 是 column-major 的 16 个数。
+/// `glam::DMat4::from_cols_array` 也是列主序——直接转。
+fn tile_transform(m: &[f64; 16]) -> glam::DMat4 {
+    glam::DMat4::from_cols_array(m)
+}
+
 /// 递归访问一个瓦片。
 ///
-/// `offset` 是累积的平移（来自父瓦片的 `transform` 或 `RTC_CENTER`）。
+/// `transform` 是**累积**的变换（父瓦片 `transform` 的乘积），
+/// 作用在子树上的所有内容上——**含旋转与缩放**，不只是平移。
 fn visit_tile(
     tile: &Tile,
     dir: &Path,
@@ -258,25 +272,24 @@ fn visit_tile(
     resources: &mut render_core::Resources,
     stats: &mut Stats,
     parent: render_core::Handle,
-    offset: DVec3,
+    transform: glam::DMat4,
 ) {
     stats.tiles_visited += 1;
 
-    // 瓦片的 `transform`（若有）：列主序 4×4。
+    // 瓦片的 `transform`（若有）：列主序 4×4，作用在**子树**上。
     //
-    // 3D Tiles 的 transform 作用在**子树**上——要把它的平移累积下去。
-    // 这里只取平移分量（旋转/缩放暂不处理：多数 tileset 的 transform
-    // 要么没有，要么是纯平移）。
-    let my_offset = match &tile.transform {
-        Some(m) => offset + DVec3::new(m[12], m[13], m[14]),
-        None => offset,
+    // **要按矩阵乘累积**（平移 + 旋转 + 缩放都生效）——早先只取了平移
+    // 分量（`m[12..15]`），带旋转/缩放的瓦片会被画错位。
+    let my_transform = match &tile.transform {
+        Some(m) => transform * tile_transform(m),
+        None => transform,
     };
 
     if let Some(content) = &tile.content
         && let Some(uri) = &content.uri
     {
         let path = dir.join(uri);
-        match load_content(&path, my_offset, scene, resources, parent) {
+        match load_content(&path, my_transform, scene, resources, parent) {
             Ok(()) => stats.contents_loaded += 1,
             Err(e) => {
                 stats.skipped += 1;
@@ -286,14 +299,14 @@ fn visit_tile(
     }
 
     for child in &tile.children {
-        visit_tile(child, dir, scene, resources, stats, parent, my_offset);
+        visit_tile(child, dir, scene, resources, stats, parent, my_transform);
     }
 }
 
 /// 加载一个瓦片内容（b3dm / i3dm / cmpt / 直接 glb）。
 fn load_content(
     path: &Path,
-    offset: DVec3,
+    transform: glam::DMat4,
     scene: &mut Scene,
     resources: &mut render_core::Resources,
     parent: render_core::Handle,
@@ -310,7 +323,8 @@ fn load_content(
             let c = b3dm::parse(&bytes).map_err(|e| e.to_string())?;
             // **RTC_CENTER 是相对中心**（b3dm.cpp:188 把它包成平移）。
             let rtc = c.rtc_center.unwrap_or([0.0, 0.0, 0.0]);
-            let world = offset + DVec3::new(rtc[0], rtc[1], rtc[2]);
+            let world =
+                transform * glam::DMat4::from_translation(DVec3::new(rtc[0], rtc[1], rtc[2]));
             let gltf = render_gltf::load_glb(&c.gltf_glb, path.parent())
                 .map_err(|e| format!("gltf: {e}"))?;
             merge_scene(gltf.scene, gltf.resources, scene, resources, parent, world);
@@ -324,12 +338,12 @@ fn load_content(
                 scale: 1.0,
             });
             let rtc = c.rtc_center.unwrap_or([0.0, 0.0, 0.0]);
-            let world = offset
-                + DVec3::new(
-                    inst.position[0] + rtc[0],
-                    inst.position[1] + rtc[1],
-                    inst.position[2] + rtc[2],
-                );
+            let t = DVec3::new(
+                inst.position[0] + rtc[0],
+                inst.position[1] + rtc[1],
+                inst.position[2] + rtc[2],
+            );
+            let world = transform * glam::DMat4::from_translation(t);
             let gltf = render_gltf::load_glb(&c.gltf_glb, path.parent())
                 .map_err(|e| format!("gltf: {e}"))?;
             merge_scene(gltf.scene, gltf.resources, scene, resources, parent, world);
@@ -341,7 +355,8 @@ fn load_content(
                 if t.magic == *b"b3dm" {
                     let c = b3dm::parse(&t.bytes).map_err(|e| e.to_string())?;
                     let rtc = c.rtc_center.unwrap_or([0.0, 0.0, 0.0]);
-                    let world = offset + DVec3::new(rtc[0], rtc[1], rtc[2]);
+                    let world = transform
+                        * glam::DMat4::from_translation(DVec3::new(rtc[0], rtc[1], rtc[2]));
                     let gltf = render_gltf::load_glb(&c.gltf_glb, path.parent())
                         .map_err(|e| format!("gltf: {e}"))?;
                     merge_scene(gltf.scene, gltf.resources, scene, resources, parent, world);
@@ -354,7 +369,14 @@ fn load_content(
             // 直接是 GLB 的情况。
             let gltf =
                 render_gltf::load_glb(&bytes, path.parent()).map_err(|e| format!("gltf: {e}"))?;
-            merge_scene(gltf.scene, gltf.resources, scene, resources, parent, offset);
+            merge_scene(
+                gltf.scene,
+                gltf.resources,
+                scene,
+                resources,
+                parent,
+                transform,
+            );
             Ok(())
         }
         _ => Err(format!(
@@ -387,7 +409,7 @@ fn add_point_cloud(
     scene: &mut Scene,
     resources: &mut render_core::Resources,
     parent: render_core::Handle,
-    offset: DVec3,
+    transform: glam::DMat4,
 ) -> render_core::Handle {
     let n = contents.point_count;
     let mut vertices = Vec::with_capacity(n);
@@ -439,7 +461,7 @@ fn add_point_cloud(
 
     // 节点：平移 RTC_CENTER。
     let node = render_core::Node {
-        local_transform: glam::DMat4::from_translation(offset),
+        local_transform: transform,
         payload: Some(render_core::Payload::Geometry(geo_handle)),
         name: "pnts".into(),
         ..Default::default()
@@ -457,7 +479,7 @@ fn merge_scene(
     scene: &mut Scene,
     resources: &mut render_core::Resources,
     parent: render_core::Handle,
-    offset: DVec3,
+    transform: glam::DMat4,
 ) {
     // 建立旧句柄 → 新句柄的映射。
     let mut mat_map: HashMap<render_core::Handle, render_core::Handle> = HashMap::new();
@@ -493,7 +515,15 @@ fn merge_scene(
         dst_resources: resources,
         geo_map: &geo_map,
     };
-    copy_nodes(&gltf_scene, root, scene, parent, offset, &ctx, &mut visited);
+    copy_nodes(
+        &gltf_scene,
+        root,
+        scene,
+        parent,
+        transform,
+        &ctx,
+        &mut visited,
+    );
 }
 
 /// 递归复制 gltf 场景的节点。
@@ -510,7 +540,7 @@ fn copy_nodes(
     src_node: render_core::Handle,
     dst_scene: &mut Scene,
     dst_parent: render_core::Handle,
-    offset: DVec3,
+    transform: glam::DMat4,
     ctx: &CopyCtx<'_>,
     visited: &mut std::collections::HashSet<render_core::Handle>,
 ) {
@@ -522,9 +552,9 @@ fn copy_nodes(
     };
 
     let mut new_node = n.clone();
-    // 加上瓦片的平移偏移。
+    // **应用瓦片的累积变换**（平移 + 旋转 + 缩放——早先只取平移）。
     let t = new_node.local_transform;
-    let new_t = glam::DMat4::from_translation(offset) * t;
+    let new_t = transform * t;
     new_node.local_transform = new_t;
     new_node.children.clear();
 
@@ -553,12 +583,14 @@ fn copy_nodes(
     let new_handle = dst_scene.add_child_with_radius(dst_parent, new_node, radius);
 
     for &c in &n.children {
+        // 子节点的 local_transform 已经包含父的变换（gltf 自己的层级），
+        // 这里传单位矩阵，不再叠加瓦片 transform。
         copy_nodes(
             src_scene,
             c,
             dst_scene,
             new_handle,
-            DVec3::ZERO,
+            glam::DMat4::IDENTITY,
             ctx,
             visited,
         );
