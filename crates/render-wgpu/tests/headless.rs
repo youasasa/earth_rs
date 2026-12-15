@@ -86,6 +86,7 @@ fn 真实创建渲染管线() {
         vs_entry: "vs_main".to_string(),
         fs_entry: "fs_main".to_string(),
         vertex_layout: RawVertex::layout(),
+        instance_layout: None,
         color_format: TextureFormat::Bgra8UnormSrgb,
         depth: DepthState::reverse_z(),
         topology: PrimitiveTopology::TriangleList,

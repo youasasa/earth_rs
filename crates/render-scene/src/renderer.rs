@@ -124,6 +124,14 @@ struct UploadedMesh {
     vertex_buffer: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
     index_count: u32,
+    /// **实例变换 buffer**（第二个 vertex buffer，slot 1，instance 步进）。
+    ///
+    /// 每实例一个 4×4 矩阵（列主序，64 字节）。非实例化几何也用
+    /// 一个「单位矩阵」的 1-实例 buffer——因为 pipeline 声明了
+    /// instance layout，**每次 draw 都必须绑 slot 1**。
+    instance_buffer: wgpu::Buffer,
+    /// 实例数（draw 的 `instances` 参数）。
+    instance_count: u32,
     /// **每个物体独立的 uniform**（含它自己的 `model` 矩阵）。
     ///
     /// # 为什么不能共用一份
@@ -225,6 +233,15 @@ struct VsIn {
     // 顶点色（RGBA，0..1）。默认白色 `[1,1,1,1]`：与材质色相乘时不改变本色。
     // 点云（pnts）用它做逐点上色。
     @location(3) color: vec4<f32>,
+    // **实例变换矩阵**（GPU instancing，每实例一个 4×4，列主序）。
+    // 4 个属性 = 矩阵的 4 列（location 4-7，instance 步进）。
+    // 非实例化几何绑的是「1 个单位矩阵」——乘上去等于没乘。
+    // 对应 VSG 的 vsg_Translation / vsg_Rotation / vsg_Scale
+    // （location 7/8/9，instance 步进）。
+    @location(4) inst_col0: vec4<f32>,
+    @location(5) inst_col1: vec4<f32>,
+    @location(6) inst_col2: vec4<f32>,
+    @location(7) inst_col3: vec4<f32>,
 }
 
 struct VsOut {
@@ -238,12 +255,16 @@ struct VsOut {
 @vertex
 fn vs_main(in: VsIn) -> VsOut {
     var out: VsOut;
-    // **世界坐标**：model 把局部坐标搬到世界，再乘 view-projection。
-    let world = frame.model * vec4<f32>(in.position, 1.0);
+    // **实例矩阵**（列主序 4 列）。
+    let inst = mat4x4<f32>(in.inst_col0, in.inst_col1, in.inst_col2, in.inst_col3);
+    // 局部坐标 → 实例坐标（scale/rotate/translate 都在实例矩阵里）→
+    // 再乘 model 搬到世界。非实例化时 inst = 单位阵。
+    let local = inst * vec4<f32>(in.position, 1.0);
+    let world = frame.model * local;
     out.clip = frame.mvp * world;
-    // 法线用 model 的旋转部分变换。这里假设 model 只有旋转+平移
-    // （没有非均匀缩放）——有缩放时要用逆转置矩阵，见渲染文档。
-    out.normal = (frame.model * vec4<f32>(in.normal, 0.0)).xyz;
+    // 法线用 model × 实例矩阵的旋转部分变换（假设无「非均匀缩放」以外的
+    // 扭曲——VSG 的 shader 同样如此：`normal = rotate(rot, normal)`）。
+    out.normal = (frame.model * (inst * vec4<f32>(in.normal, 0.0))).xyz;
     out.uv = in.uv;
     out.world_pos = world.xyz;
     out.color = in.color;
@@ -476,6 +497,9 @@ impl SceneRenderer {
                 vs_entry: "vs_main".into(),
                 fs_entry: "fs_main".into(),
                 vertex_layout: RawVertex::layout(),
+                // **所有场景管线都带实例布局**（binding 1）：非实例化几何
+                // 绑一个「单位矩阵」的 1-实例 buffer，实例化几何绑自己的。
+                instance_layout: Some(render_gpu::VertexLayout::instance_matrix()),
                 color_format: our_format,
                 depth: DepthState::reverse_z(),
                 topology: PrimitiveTopology::TriangleList,
@@ -522,6 +546,9 @@ impl SceneRenderer {
                 vs_entry: "vs_main".into(),
                 fs_entry: "fs_main".into(),
                 vertex_layout: RawVertex::layout(),
+                // **所有场景管线都带实例布局**（binding 1）：非实例化几何
+                // 绑一个「单位矩阵」的 1-实例 buffer，实例化几何绑自己的。
+                instance_layout: Some(render_gpu::VertexLayout::instance_matrix()),
                 color_format: our_format,
                 depth: transparent_depth,
                 topology: PrimitiveTopology::TriangleList,
@@ -553,6 +580,9 @@ impl SceneRenderer {
                 vs_entry: "vs_main".into(),
                 fs_entry: "fs_main".into(),
                 vertex_layout: RawVertex::layout(),
+                // **所有场景管线都带实例布局**（binding 1）：非实例化几何
+                // 绑一个「单位矩阵」的 1-实例 buffer，实例化几何绑自己的。
+                instance_layout: Some(render_gpu::VertexLayout::instance_matrix()),
                 color_format: our_format,
                 depth: DepthState::reverse_z(),
                 topology: PrimitiveTopology::PointList,
@@ -684,6 +714,23 @@ impl SceneRenderer {
                 contents: bytemuck::cast_slice(&geo.indices),
                 usage: wgpu::BufferUsages::INDEX,
             });
+            // **实例变换**（GPU instancing）：有 `instances` 就传 N 个矩阵；
+            // 没有就传 1 个单位矩阵（管线声明了 instance layout，
+            // 每次 draw 都得绑 slot 1）。
+            let (inst_bytes, instance_count): (Vec<u8>, u32) = match &geo.instances {
+                Some(list) if !list.is_empty() => {
+                    (bytemuck::cast_slice(list).to_vec(), list.len() as u32)
+                }
+                _ => {
+                    let identity: [[f32; 4]; 4] = glam::Mat4::IDENTITY.to_cols_array_2d();
+                    (bytemuck::cast_slice(&[identity]).to_vec(), 1)
+                }
+            };
+            let instance_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("instances"),
+                contents: &inst_bytes,
+                usage: wgpu::BufferUsages::VERTEX,
+            });
             let frame_buffer = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("object frame uniform"),
                 size: std::mem::size_of::<FrameUniform>() as u64,
@@ -719,6 +766,8 @@ impl SceneRenderer {
                 vertex_buffer: vbuf,
                 index_buffer: ibuf,
                 index_count: geo.indices.len() as u32,
+                instance_buffer,
+                instance_count,
                 frame_buffer,
                 bind_group,
             });
@@ -1105,17 +1154,17 @@ impl SceneRenderer {
                         .push(render_core::command::Command::BindVertexBuffer(*handle));
                     self.commands
                         .push(render_core::command::Command::BindIndexBuffer(*handle));
-                    let index_count = self
+                    let (index_count, instances) = self
                         .uploaded
                         .get(handle)
-                        .map(|m| m.index_count)
-                        .unwrap_or(0);
+                        .map(|m| (m.index_count, m.instance_count))
+                        .unwrap_or((0, 1));
                     self.commands
                         .push(render_core::command::Command::DrawIndexed {
                             index_count,
                             first_index: 0,
                             base_vertex: 0,
-                            instances: 1,
+                            instances,
                         });
                 }
             }
@@ -1142,6 +1191,9 @@ impl SceneRenderer {
                 render_core::command::Command::BindVertexBuffer(handle) => {
                     if let Some(mesh) = self.uploaded.get(handle) {
                         pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+                        // **实例 buffer（slot 1）**：管线声明了 instance layout，
+                        // 每次 draw 都要绑（非实例化几何绑的是「1 个单位矩阵」）。
+                        pass.set_vertex_buffer(1, mesh.instance_buffer.slice(..));
                     }
                 }
                 render_core::command::Command::BindIndexBuffer(handle) => {
@@ -1152,8 +1204,12 @@ impl SceneRenderer {
                         );
                     }
                 }
-                render_core::command::Command::DrawIndexed { index_count, .. } => {
-                    pass.draw_indexed(0..*index_count, 0, 0..1);
+                render_core::command::Command::DrawIndexed {
+                    index_count,
+                    instances,
+                    ..
+                } => {
+                    pass.draw_indexed(0..*index_count, 0, 0..*instances);
                 }
                 _ => {}
             }
@@ -1225,6 +1281,32 @@ fn create_scene_pipeline(
         step_mode: wgpu::VertexStepMode::Vertex,
         attributes: &attrs,
     };
+    // 实例布局（可选）：第二个 vertex buffer（binding 1，instance 步进）。
+    let inst_layout = desc.instance_layout.as_ref();
+    let inst_attrs: Vec<wgpu::VertexAttribute> = inst_layout
+        .map(|l| {
+            l.attributes
+                .iter()
+                .map(|a| wgpu::VertexAttribute {
+                    offset: a.offset,
+                    shader_location: a.location,
+                    format: render_wgpu::to_wgpu_vertex_format(a.format),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let inst_vb_layout = inst_layout.map(|l| wgpu::VertexBufferLayout {
+        array_stride: l.stride,
+        step_mode: match l.step_mode {
+            render_gpu::VertexStepMode::Vertex => wgpu::VertexStepMode::Vertex,
+            render_gpu::VertexStepMode::Instance => wgpu::VertexStepMode::Instance,
+        },
+        attributes: &inst_attrs,
+    });
+    let mut vb_layouts: Vec<Option<wgpu::VertexBufferLayout>> = vec![Some(vb_layout)];
+    if let Some(il) = inst_vb_layout {
+        vb_layouts.push(Some(il));
+    }
 
     let (front_face, cull) = render_wgpu::to_wgpu_cull(desc.cull);
     let depth = if desc.depth.enabled {
@@ -1245,7 +1327,7 @@ fn create_scene_pipeline(
         vertex: wgpu::VertexState {
             module: &module,
             entry_point: Some(&desc.vs_entry),
-            buffers: &[Some(vb_layout)],
+            buffers: &vb_layouts,
             compilation_options: Default::default(),
         },
         fragment: Some(wgpu::FragmentState {

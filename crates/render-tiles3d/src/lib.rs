@@ -28,8 +28,8 @@
 //! - **b3dm**：28 字节头 + feature table（`RTC_CENTER` / `BATCH_LENGTH`）+
 //!   内嵌 GLB
 //! - **i3dm**：32 字节头，解析出**全部实例**（`INSTANCES_LENGTH` / `POSITION` /
-//!   `SCALE` / `NORMAL_UP` / `NORMAL_RIGHT`）；**N 个实例各建一份节点**
-//!   （几何共享，不做 GPU instancing）
+//!   `SCALE` / `NORMAL_UP` / `NORMAL_RIGHT`）；**GPU instancing**
+//!   （几何 `instances` = 每实例 4×4 矩阵）
 //! - **cmpt**：16 字节头 + 内嵌 b3dm
 //! - **pnts 点云**：28 字节头 + feature table（`POINTS_LENGTH` / `POSITION` /
 //!   `RGBA` / `RTC_CENTER`）→ `Geometry` 拓扑 `PointList`；颜色走**顶点色**

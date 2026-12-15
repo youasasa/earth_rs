@@ -37,7 +37,7 @@ pub mod device;
 
 pub use desc::{
     BufferDesc, BufferUsage, GpuError, RawVertex, TextureDesc, TextureFormat, TextureUsage,
-    VertexAttribute, VertexFormat, VertexLayout, bytes_per_pixel, mip_level_count,
+    VertexAttribute, VertexFormat, VertexLayout, VertexStepMode, bytes_per_pixel, mip_level_count,
 };
 pub use device::{
     AdapterInfo, CompareFunction, CullMode, DepthState, Gpu, PrimitiveTopology, RenderPipelineDesc,

@@ -390,6 +390,7 @@ fn add_point_cloud(
         material: material_handle,
         texture: None,
         topology: render_gpu::PrimitiveTopology::PointList,
+        instances: None,
         name: "pnts".into(),
     };
     let radius = geometry.bounding_radius();
@@ -460,27 +461,47 @@ fn merge_instances(
         &c.instances
     };
 
-    for inst in instances {
-        let t = glam::DVec3::new(
-            inst.position[0] + rtc[0],
-            inst.position[1] + rtc[1],
-            inst.position[2] + rtc[2],
-        );
-        let s = inst.scale;
-        // 旋转矩阵（三列 = right / forward / up）→ DMat4（第四列是平移，先单位）。
-        let r = inst.rotation;
-        let rot = glam::DMat4::from_cols(
-            glam::DVec4::new(r[0][0], r[0][1], r[0][2], 0.0),
-            glam::DVec4::new(r[1][0], r[1][1], r[1][2], 0.0),
-            glam::DVec4::new(r[2][0], r[2][1], r[2][2], 0.0),
-            glam::DVec4::new(0.0, 0.0, 0.0, 1.0),
-        );
-        // 与 vsgXchange 的 else 分支同序：translate * rotate * scale。
-        let m = transform
-            * glam::DMat4::from_translation(t)
-            * rot
-            * glam::DMat4::from_scale(glam::DVec3::splat(s));
-        merge_nodes(&gltf.scene, &geo_map, scene, resources, parent, m);
+    // **GPU instancing**：每个实例一个 4×4 矩阵（列主序，f32）。
+    // 矩阵 = 父瓦片累积 transform × translate(位置+RTC) × rotate × scale，
+    // 与 vsgXchange 的 else 分支同序。
+    let mats: Vec<[[f32; 4]; 4]> = instances
+        .iter()
+        .map(|inst| {
+            let t = glam::DVec3::new(
+                inst.position[0] + rtc[0],
+                inst.position[1] + rtc[1],
+                inst.position[2] + rtc[2],
+            );
+            let s = inst.scale;
+            let r = inst.rotation;
+            let rot = glam::DMat4::from_cols(
+                glam::DVec4::new(r[0][0], r[0][1], r[0][2], 0.0),
+                glam::DVec4::new(r[1][0], r[1][1], r[1][2], 0.0),
+                glam::DVec4::new(r[2][0], r[2][1], r[2][2], 0.0),
+                glam::DVec4::new(0.0, 0.0, 0.0, 1.0),
+            );
+            let m = transform
+                * glam::DMat4::from_translation(t)
+                * rot
+                * glam::DMat4::from_scale(glam::DVec3::splat(s));
+            // DMat4 → Mat4（f32）：逐轴转成 vec4。
+            let col =
+                |v: glam::DVec4| glam::Vec4::new(v.x as f32, v.y as f32, v.z as f32, v.w as f32);
+            let m32 =
+                glam::Mat4::from_cols(col(m.x_axis), col(m.y_axis), col(m.z_axis), col(m.w_axis));
+            m32.to_cols_array_2d()
+        })
+        .collect();
+
+    // **节点只合并一次**（几何共享）——实例化由几何上的 `instances` 数组
+    // 表达（GPU instancing）；早先是每个实例复制一份节点（N 个 draw call）。
+    merge_nodes(&gltf.scene, &geo_map, scene, resources, parent, transform);
+
+    // 把实例矩阵写到**每个**合并出来的几何上（一个 gltf 可能含多个几何）。
+    for h in geo_map.values() {
+        if let Some(g) = resources.geometry_mut(*h) {
+            g.instances = Some(mats.clone());
+        }
     }
 }
 
@@ -625,35 +646,47 @@ mod tests {
         concat!(env!("CARGO_MANIFEST_DIR"), "/../../web/tiles3d")
     }
 
-    /// **i3dm 的 N 个实例**：每个实例一份节点（共享几何）。
+    /// **i3dm 的 N 个实例**——GPU instancing：**1 个几何 + instances 数组**。
     ///
     /// `web/tiles3d/instanced.i3dm` 有 3 个实例（位置不同）。
-    /// 加载后场景里应有 3 个**空节点**（瓦片 transform）各带几何子树
-    /// ——即 3 组实例的平移各不相同。
+    /// 加载后：每个 i3dm 的 gltf 几何上挂 `instances: Some(3 个矩阵)`。
+    /// 共有 3 个 i3dm 瓦片 → 3 × 3 = **9 个实例矩阵**。
+    ///
+    /// 对照 vsgXchange：instancing 时是 `vsg::InstanceNode`
+    /// （`instanceCount = INSTANCES_LENGTH`）——不是复制 N 份节点。
+    ///
+    /// 早先这条测试断言的是「9 个实例节点」（复制节点实现）；改成
+    /// GPU instancing 后断言改为「instances 数组」——**新行为才是对的**
+    /// （对齐 VSG）。
     #[test]
-    fn i3dm多个实例都建了节点() {
+    fn i3dm多个实例用gpu_instancing表达() {
         let loaded = load_tileset(std::path::Path::new(tiles3d_dir())).expect("加载成功");
-        let root = loaded.scene.root();
-        let r = loaded.scene.get(root).expect("root");
-        // 实例容器 = 无 payload、有 children、平移非零的节点。
-        // 变异验证要求：**3 个 i3dm 瓦片 × 3 实例 = 9 个实例容器**。
-        // （早先用 >=3 的阈值 → 「每瓦片只取第一个实例」的变异也通过，
-        // 抓不住。改成 >= 9。）
-        let mut has_inst = 0;
-        for &c in &r.children {
-            if let Some(n) = loaded.scene.get(c) {
-                // 空节点（无 payload、有 children）且平移非零 → 实例容器。
-                if n.payload.is_none() && !n.children.is_empty() {
-                    let t = n.local_transform.w_axis;
-                    if t.x != 0.0 || t.y != 0.0 || t.z != 0.0 {
-                        has_inst += 1;
-                    }
+        // 统计所有几何上的实例矩阵总数。
+        let total: usize = loaded
+            .resources
+            .geometries()
+            .map(|(_, g)| g.instances.as_ref().map(|v| v.len()).unwrap_or(0))
+            .sum();
+        assert_eq!(
+            total, 9,
+            "3 个 i3dm 瓦片 × 3 实例 = 9 个实例矩阵，实际 {total}"
+        );
+
+        // 实例矩阵的平移各不相同（不是复制同一个）。
+        let mut translations: Vec<[f32; 4]> = Vec::new();
+        for (_, g) in loaded.resources.geometries() {
+            if let Some(insts) = &g.instances {
+                for m in insts {
+                    translations.push(m[3]);
                 }
             }
         }
+        assert!(translations.len() >= 2, "应至少有 2 个实例");
         assert!(
-            has_inst >= 9,
-            "3 个 i3dm 瓦片 × 3 个实例 = 9 个实例节点，实际找到 {has_inst} 个"
+            (translations[0][0] - translations[1][0]).abs() > 1.0,
+            "实例 0/1 的平移应不同：{:?} vs {:?}",
+            translations[0],
+            translations[1]
         );
     }
 
@@ -769,25 +802,78 @@ mod tests {
             loaded.stats.errors
         );
 
-        // 找「带平移的实例容器」节点（有 children、无 payload、平移非零），
-        // 看它的 local_transform 的 x_axis 是否 (0,1,0)。
+        // **GPU instancing**：旋转在**实例矩阵**里（不是节点 transform）。
+        // 实例矩阵列主序：m[0] 是第 0 列（x 轴）——应是旋转矩阵的 right 列
+        // = (0,1,0)。
         let mut found = false;
-        for (_, n) in loaded.scene.nodes().iter() {
-            let t = n.local_transform;
-            // 实例容器：局部变换的 x 轴 = (0,1,0) 且平移是 0（位置 (0,0,0)）
-            if (t.x_axis.x - 0.0).abs() < 1e-6
-                && (t.x_axis.y - 1.0).abs() < 1e-6
-                && (t.x_axis.z - 0.0).abs() < 1e-6
-                && n.payload.is_none()
-                && !n.children.is_empty()
-            {
-                found = true;
+        for (_, g) in loaded.resources.geometries() {
+            if let Some(insts) = &g.instances {
+                for m in insts {
+                    let col0 = m[0];
+                    if (col0[0] - 0.0).abs() < 1e-6
+                        && (col0[1] - 1.0).abs() < 1e-6
+                        && (col0[2] - 0.0).abs() < 1e-6
+                    {
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            if found {
                 break;
             }
         }
         assert!(
             found,
-            "节点 transform 的 x_axis 应是 (0,1,0)（旋转矩阵的 right 列）"
+            "实例矩阵的第 0 列（x 轴）应是 (0,1,0)（旋转的 right 列）"
+        );
+    }
+
+    /// **i3dm 的实例矩阵要乘瓦片的 transform**（tile.transform + 累积）。
+    ///
+    /// 造 tileset：root 有 transform（平移 (1000,0,0)）+ content =
+    /// 真实 `instanced.i3dm`（3 个实例，位置约 -1080278 等）。
+    /// 实例矩阵的平移（w 列）应是 1000 + 位置。
+    ///
+    /// 变异验证：不乘 transform → x 变成 -1080278（少 1000）→ FAILED。
+    #[test]
+    fn i3dm实例矩阵乘瓦片transform() {
+        let real = std::fs::read(std::path::Path::new(tiles3d_dir()).join("instanced.i3dm"))
+            .expect("读 instanced.i3dm");
+        let tmp = std::env::temp_dir().join("earth_rs_i3dm_tf");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("建临时目录");
+        std::fs::write(tmp.join("instanced.i3dm"), &real).expect("写 i3dm");
+        // root transform：平移 (1000,0,0)（列主序最后一行是平移）。
+        let tileset = r#"{
+            "asset": {"version": "1.0"},
+            "root": {
+                "boundingVolume": {"sphere": [0, 0, 0, 10000000]},
+                "geometricError": 0,
+                "transform": [1,0,0,0, 0,1,0,0, 0,0,1,0, 1000,0,0,1],
+                "content": {"uri": "instanced.i3dm"}
+            }
+        }"#;
+        std::fs::write(tmp.join("tileset.json"), tileset).expect("写 tileset.json");
+
+        let loaded = load_tileset(&tmp).expect("加载");
+        let mut xs: Vec<f32> = Vec::new();
+        for (_, g) in loaded.resources.geometries() {
+            if let Some(insts) = &g.instances {
+                for m in insts {
+                    xs.push(m[3][0]); // w 列 x = 平移 x
+                }
+            }
+        }
+        assert_eq!(xs.len(), 3, "应 3 个实例矩阵");
+        // 第 0 个实例的原始位置来自 i3dm 的 POSITION（从解析结果取，
+        // 不写死数字）；+ transform 的 1000。
+        let parsed = crate::i3dm::parse(&real).expect("解析 i3dm");
+        let expect = parsed.instances[0].position[0] as f32 + 1000.0;
+        assert!(
+            (xs[0] - expect).abs() < 1.0,
+            "实例矩阵的平移应含 tile.transform 的 +1000：期望 {expect}，实际 {}",
+            xs[0]
         );
     }
 

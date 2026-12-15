@@ -1512,6 +1512,7 @@ fn 点云真的画出来了() {
             material: mat,
             texture: None,
             topology: render_gpu::PrimitiveTopology::PointList,
+            instances: None,
             name: "pnts".into(),
         })
         .expect("点云合法");
@@ -1541,5 +1542,79 @@ fn 点云真的画出来了() {
     assert!(
         red >= 1,
         "点云没画出来（红色像素 {red} 个）——PointList 管线或顶点色没生效"
+    );
+}
+
+/// **GPU instancing**：一个网格按 N 个实例矩阵各画一次。
+///
+/// # 判据（量化）
+///
+/// 立方体（unit_cube，边长 1）用 2 个实例：
+/// - 实例 A：平移 (-1.5, 0, 0)
+/// - 实例 B：平移 (+1.5, 0, 0)
+///
+/// 相机在 (0,0,6) 看向原点、90° 视场、256×256 → 视野宽 12。
+/// 两个立方体应分别在画面**左半边**和**右半边**，中间（x≈0 附近）是空的。
+///
+/// 断言：左半红像素 > 0、右半红像素 > 0、中线附近（|x-128| < 8）红像素 = 0
+/// （若实例矩阵没生效 → 两个都叠在原点 → 只有中间有；若只画了 1 个 → 某半边为 0）。
+#[test]
+fn gpu_instancing两个实例都画出来() {
+    let Some((device, queue)) = try_device() else {
+        return;
+    };
+    use glam::Mat4;
+    let mut scene = Scene::new();
+    let mut res = Resources::new();
+    let mat = res.add_material(Material::solid(glam::Vec4::new(1.0, 0.0, 0.0, 1.0)));
+    // 实例矩阵：列主序 4x4。
+    let a = Mat4::from_translation(glam::Vec3::new(-1.5, 0.0, 0.0)).to_cols_array_2d();
+    let b = Mat4::from_translation(glam::Vec3::new(1.5, 0.0, 0.0)).to_cols_array_2d();
+    let geo = res
+        .add_geometry(Geometry {
+            material: mat,
+            instances: Some(vec![a, b]),
+            ..render_core::unit_cube()
+        })
+        .expect("立方体合法");
+    scene.add(Node {
+        payload: Some(Payload::Geometry(geo)),
+        ..Default::default()
+    });
+
+    let size = (256u32, 256u32);
+    let camera = Camera::new(
+        DVec3::new(0.0, 0.0, 6.0),
+        DVec3::ZERO,
+        DVec3::Y,
+        Camera::fov_y_from_horizontal(90f64.to_radians(), size),
+        size,
+    );
+    let pixels = render_to_buffer(&device, &queue, &scene, &res, &camera, size);
+
+    let is_red = |px: &[u8]| px[0] as i32 > px[1] as i32 + 40 && px[0] as i32 > px[2] as i32 + 40;
+    let mut left = 0usize;
+    let mut right = 0usize;
+    let mut center = 0usize;
+    let chunks = pixels.as_chunks::<4>().0;
+    for (i, px) in chunks.iter().enumerate() {
+        if !is_red(px) {
+            continue;
+        }
+        let x = i % size.0 as usize;
+        if x < 128 - 8 {
+            left += 1;
+        } else if x > 128 + 8 {
+            right += 1;
+        } else {
+            center += 1;
+        }
+    }
+    eprintln!("instancing 红像素：左 {left} / 右 {right} / 中 {center}");
+    assert!(left > 0, "左半边没有红像素——实例 A 没画出来（{left}）");
+    assert!(right > 0, "右半边没有红像素——实例 B 没画出来（{right}）");
+    assert_eq!(
+        center, 0,
+        "中线附近不该有红像素（两实例叠在原点才会出现）：{center}"
     );
 }

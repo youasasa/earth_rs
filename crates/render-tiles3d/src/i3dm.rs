@@ -25,20 +25,19 @@
 //! 2. feature table 有 instancing 字段：`POSITION` / `SCALE` / `ROTATION`
 //!    等 —— **每个实例一个平移/旋转/缩放**
 //!
-//! # 实例化：**复制节点**（不是 GPU instancing）
+//! # 实例化：**GPU instancing**
 //!
 //! 3D Tiles 的 i3dm 要求把同一个 gltf 模型按 feature table 里的
 //! 每个实例变换画 N 次。
 //!
-//! 渲染器**还没有 instance buffer**（`render-scene` 的 draw 带
-//! `instances: u32` 但顶点着色器没有实例变换）。所以这里的做法是：
+//! 渲染器**有 instance buffer**（`Geometry::instances` = 每实例一个
+//! 4×4 矩阵；`render-scene` 的问题属性 location 4-7 = 实例矩阵，
+//! instance 步进；`draw_indexed(.., 0..instance_count)`）。
 //!
-//! - 解析出**全部实例**（`instances: Vec<Instance>`，位置 + 缩放）
-//! - 加载层（`loader::merge_instances`）：**资源合并一次（几何共享）+
-//!   每个实例复制一份节点**（`local_transform` 不同）
-//!
-//! 代价：每实例一次 draw call（几十个没问题，几十万个会卡）。
-//! GPU instancing 仍写在 `lib.rs` 的「未支持」清单里。
+//! 加载层（`loader::merge_instances`）：**资源合并一次（几何共享）+
+//! 节点合并一次**，把实例矩阵写到几何的 `instances` 上——对齐 VSG 的
+//! `vsg::InstanceNode` / `vsg::InstanceDraw`（`vsgXchange` 的
+//! `i3dm.cpp` instancing 分支）。
 //!
 //! # 旋转
 //!

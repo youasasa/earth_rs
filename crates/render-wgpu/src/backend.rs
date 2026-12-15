@@ -451,9 +451,38 @@ impl Gpu for WgpuGpu {
             .collect();
         let vb_layout = wgpu::VertexBufferLayout {
             array_stride: desc.vertex_layout.stride,
-            step_mode: wgpu::VertexStepMode::Vertex,
+            step_mode: match desc.vertex_layout.step_mode {
+                render_gpu::VertexStepMode::Vertex => wgpu::VertexStepMode::Vertex,
+                render_gpu::VertexStepMode::Instance => wgpu::VertexStepMode::Instance,
+            },
             attributes: &attrs,
         };
+        // 实例布局（可选）：第二个 vertex buffer（binding 1，instance 步进）。
+        let inst_layout = desc.instance_layout.as_ref();
+        let inst_attrs: Vec<wgpu::VertexAttribute> = inst_layout
+            .map(|l| {
+                l.attributes
+                    .iter()
+                    .map(|a| wgpu::VertexAttribute {
+                        offset: a.offset,
+                        shader_location: a.location,
+                        format: format::to_wgpu_vertex_format(a.format),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let inst_vb_layout = inst_layout.map(|l| wgpu::VertexBufferLayout {
+            array_stride: l.stride,
+            step_mode: match l.step_mode {
+                render_gpu::VertexStepMode::Vertex => wgpu::VertexStepMode::Vertex,
+                render_gpu::VertexStepMode::Instance => wgpu::VertexStepMode::Instance,
+            },
+            attributes: &inst_attrs,
+        });
+        let mut vb_layouts: Vec<Option<wgpu::VertexBufferLayout>> = vec![Some(vb_layout)];
+        if let Some(il) = inst_vb_layout {
+            vb_layouts.push(Some(il));
+        }
 
         let (front_face, cull) = format::to_wgpu_cull(desc.cull);
         let depth = if desc.depth.enabled {
@@ -500,7 +529,7 @@ impl Gpu for WgpuGpu {
                     module: &module,
                     entry_point: Some(&desc.vs_entry),
                     // wgpu 31：每个槽位是 `Option`（None = 该槽未使用）。
-                    buffers: &[Some(vb_layout)],
+                    buffers: &vb_layouts,
                     compilation_options: Default::default(),
                 },
                 fragment: Some(wgpu::FragmentState {

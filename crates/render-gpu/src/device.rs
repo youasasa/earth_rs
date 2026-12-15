@@ -143,6 +143,12 @@ pub struct RenderPipelineDesc {
     pub fs_entry: String,
     /// 顶点布局。
     pub vertex_layout: VertexLayout,
+    /// **实例布局**（可选，GPU instancing）。
+    ///
+    /// 对应 VSG 的 `VSG_INSTANCE_TRANSLATION/ROTATION/SCALE` 顶点属性
+    /// （instance 步进）。`Some` 时管线多了第二个 vertex buffer
+    /// （binding 1，`step_mode: Instance`）——**每次 draw 必须绑它**。
+    pub instance_layout: Option<VertexLayout>,
     /// 颜色目标格式。
     pub color_format: crate::desc::TextureFormat,
     /// 深度状态。
@@ -304,7 +310,7 @@ pub fn attr(location: u32, format: VertexFormat, offset: u64) -> VertexAttribute
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::desc::{TextureFormat, VertexAttribute};
+    use crate::desc::{TextureFormat, VertexAttribute, VertexStepMode};
 
     fn simple_layout() -> VertexLayout {
         VertexLayout {
@@ -314,6 +320,7 @@ mod tests {
                 attr(1, VertexFormat::Float32x3, 12),
                 attr(2, VertexFormat::Float32x2, 24),
             ],
+            step_mode: VertexStepMode::Vertex,
         }
     }
 
@@ -326,6 +333,7 @@ mod tests {
             vs_entry: "vs_main".into(),
             fs_entry: "fs_main".into(),
             vertex_layout: simple_layout(),
+            instance_layout: None,
             color_format: TextureFormat::Bgra8UnormSrgb,
             depth: DepthState::reverse_z(),
             topology: PrimitiveTopology::TriangleList,

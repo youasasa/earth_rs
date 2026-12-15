@@ -346,13 +346,69 @@ pub struct VertexAttribute {
     pub offset: u64,
 }
 
+/// 顶点缓冲的步进方式（每顶点 / 每实例）。
+///
+/// 对应 Vulkan 的 `VkVertexInputBindingDescription.inputRate`
+/// （`VertexInputState.h` 里的 `VkVertexInputBindingDescription`），
+/// wgpu 里是 `VertexStepMode`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VertexStepMode {
+    /// 每顶点前进一次（默认）。
+    #[default]
+    Vertex,
+    /// 每实例前进一次（GPU instancing）。
+    Instance,
+}
+
 /// 顶点缓冲布局。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VertexLayout {
-    /// 单个顶点的字节数（步长）。
+    /// 单个顶点/实例的字节数（步长）。
     pub stride: u64,
     /// 属性列表。
     pub attributes: Vec<VertexAttribute>,
+    /// 步进方式（顶点 / 实例）。
+    pub step_mode: VertexStepMode,
+}
+
+impl VertexLayout {
+    /// **实例变换矩阵**的布局（GPU instancing）。
+    ///
+    /// 每个实例一个 **4×4 矩阵**（64 字节，4 个 Float32x4 属性）：
+    /// - location 4/5/6/7 = 矩阵的第 0/1/2/3 列（列主序，与 glam 一致）
+    /// - `step_mode = Instance`：每个实例前进一条（而不是每个顶点）
+    ///
+    /// 对应 VSG 的 `VSG_INSTANCE_TRANSLATION/ROTATION/SCALE`（三个
+    /// 实例数组，location 7/8/9）——我们用**一个 4×4 矩阵**统一表达
+    /// 「缩放 × 旋转 × 平移」。
+    pub fn instance_matrix() -> VertexLayout {
+        VertexLayout {
+            stride: 64,
+            attributes: vec![
+                VertexAttribute {
+                    location: 4,
+                    format: VertexFormat::Float32x4,
+                    offset: 0,
+                },
+                VertexAttribute {
+                    location: 5,
+                    format: VertexFormat::Float32x4,
+                    offset: 16,
+                },
+                VertexAttribute {
+                    location: 6,
+                    format: VertexFormat::Float32x4,
+                    offset: 32,
+                },
+                VertexAttribute {
+                    location: 7,
+                    format: VertexFormat::Float32x4,
+                    offset: 48,
+                },
+            ],
+            step_mode: VertexStepMode::Instance,
+        }
+    }
 }
 
 impl VertexLayout {
@@ -421,6 +477,7 @@ impl RawVertex {
     pub fn layout() -> VertexLayout {
         VertexLayout {
             stride: std::mem::size_of::<Self>() as u64,
+            step_mode: VertexStepMode::Vertex,
             attributes: vec![
                 VertexAttribute {
                     location: 0,
@@ -599,6 +656,7 @@ mod tests {
                 format: VertexFormat::Float32x3,
                 offset: 8, // 8 + 12 = 20 > 16
             }],
+            step_mode: VertexStepMode::Vertex,
         };
         assert!(bad.validate().is_err(), "20 > 16 应被拒绝");
     }

@@ -51,6 +51,19 @@ pub struct Geometry {
     pub texture: Option<Handle>,
     /// 图元类型（由 `render-gpu` 定义）。
     pub topology: render_gpu::PrimitiveTopology,
+    /// **实例变换**（可选，GPU instancing）。
+    ///
+    /// 非空时 → 这条几何用**实例化绘制**：同一个网格（vertices/indices）
+    /// 按每个 4×4 矩阵（**列主序**，glam 的 `to_cols_array_2d` 正是）
+    /// 各画一次。空 = 普通非实例化几何。
+    ///
+    /// 对应 VSG 的 `vsg::InstanceNode`（`translations`/`rotations`/`scales`
+    /// 三个实例数组）+ `vsg::InstanceDraw`（`vkCmdDraw(instanceCount)`）。
+    /// 我们用「每实例一个 4×4 矩阵」统一表达「缩放 × 旋转 × 平移」。
+    ///
+    /// **渲染器**：顶点着色器里 `world = model * instance_matrix * position`
+    /// （法线也乘该矩阵的 3×3 部分）；draw 的 `instances` 设成数组长度。
+    pub instances: Option<Vec<[[f32; 4]; 4]>>,
     /// 调试名。
     pub name: String,
 }
@@ -63,6 +76,7 @@ impl Default for Geometry {
             material: Handle::INVALID,
             texture: None,
             topology: render_gpu::PrimitiveTopology::TriangleList,
+            instances: None,
             name: String::new(),
         }
     }
@@ -414,6 +428,12 @@ impl Resources {
         self.geometries.get(h)
     }
 
+    /// 取几何（可变）——给「合并后补字段」用（比如 i3dm 的实例矩阵
+    /// 要写到合并出来的几何上）。
+    pub fn geometry_mut(&mut self, h: Handle) -> Option<&mut Geometry> {
+        self.geometries.get_mut(h)
+    }
+
     /// 取材质。
     pub fn material(&self, h: Handle) -> Option<&Material> {
         self.materials.get(h)
@@ -504,6 +524,7 @@ pub fn unit_cube() -> Geometry {
         material: Handle::INVALID,
         texture: None,
         topology: render_gpu::PrimitiveTopology::TriangleList,
+        instances: None,
         name: "unit_cube".into(),
     }
 }
