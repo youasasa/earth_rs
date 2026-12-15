@@ -40,7 +40,11 @@
 //! 代价：每实例一次 draw call（几十个没问题，几十万个会卡）。
 //! GPU instancing 仍写在 `lib.rs` 的「未支持」清单里。
 //!
-//! **旋转**（`NORMAL_UP` / `NORMAL_RIGHT`）仍不解析——只用位置 + 缩放。
+//! # 旋转
+//!
+//! `NORMAL_UP` / `NORMAL_RIGHT`（可选，各 f32×3 序列）→ 旋转矩阵三列
+//! `(right, cross(up, right), up)`，对齐 vsgXchange `i3dm.cpp` 的
+//! `getTransformComponents`。没有时是单位阵。
 
 use thiserror::Error;
 
@@ -90,17 +94,33 @@ impl Header {
     pub const SIZE: usize = 32;
 }
 
-/// 一个实例的变换（平移 + 均匀缩放）。
+/// 一个实例的变换（平移 + 旋转 + 均匀缩放）。
 ///
-/// 完整的 i3dm 还有旋转（`NORMAL_UP` / `NORMAL_RIGHT` 四元数）。
-/// 这里只取平移与均匀缩放——**旋转字段解析了但没用到**（见模块文档
-/// 「我们目前不渲染实例化」）。
+/// 旋转来自 `NORMAL_UP` / `NORMAL_RIGHT`（可选）：vsgXchange 的
+/// `getTransformComponents`（`i3dm.cpp` 288 行）把旋转矩阵的三列取为
+/// `(normal_right, cross(normal_up, normal_right), normal_up)`。
+/// 缺省时 normal_up=(0,0,1)、normal_right=(1,0,0) → 单位矩阵。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Instance {
     /// 平移（ECEF 坐标，相对 RTC_CENTER）。
     pub position: [f64; 3],
     /// 均匀缩放（缺省 1.0）。
     pub scale: f64,
+    /// 旋转矩阵**三列**（`[right, forward, up]`，各 `[x,y,z]`）。
+    ///
+    /// 缺省为 `[(1,0,0), (0,1,0), (0,0,1)]`（单位阵）。
+    pub rotation: [[f64; 3]; 3],
+}
+
+impl Instance {
+    /// 缺省变换（位置 0、缩放 1、无旋转）。
+    pub fn identity() -> Self {
+        Self {
+            position: [0.0, 0.0, 0.0],
+            scale: 1.0,
+            rotation: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        }
+    }
 }
 
 /// 解析结果。
@@ -259,6 +279,19 @@ fn parse_feature_table(
         .and_then(|x| x.as_u64())
         .map(|o| o as usize);
 
+    // NORMAL_UP / NORMAL_RIGHT：同位置序列，`count` 个 `[f32;3]`（可选）。
+    // 旋转矩阵的列 = (right, cross(up, right), up)（vsgXchange i3dm.cpp:360）。
+    let up_off = v
+        .get("NORMAL_UP")
+        .and_then(|x| x.get("byteOffset"))
+        .and_then(|x| x.as_u64())
+        .map(|o| o as usize);
+    let right_off = v
+        .get("NORMAL_RIGHT")
+        .and_then(|x| x.get("byteOffset"))
+        .and_then(|x| x.as_u64())
+        .map(|o| o as usize);
+
     let f32_at = |o: usize| -> Option<f64> {
         if o + 4 <= bin.len() {
             Some(f32::from_le_bytes(bin[o..o + 4].try_into().expect("4 字节")) as f64)
@@ -274,9 +307,33 @@ fn parse_feature_table(
             break;
         };
         let scale = scale_off.and_then(|s| f32_at(s + i * 4)).unwrap_or(1.0);
+
+        // 旋转（可选）：缺省 up=(0,0,1) / right=(1,0,0) → 单位阵。
+        let up = up_off.and_then(|u| {
+            let o = u + i * 12;
+            Some([f32_at(o)?, f32_at(o + 4)?, f32_at(o + 8)?])
+        });
+        let right = right_off.and_then(|r| {
+            let o = r + i * 12;
+            Some([f32_at(o)?, f32_at(o + 4)?, f32_at(o + 8)?])
+        });
+        let rotation = match (up, right) {
+            (Some(u), Some(r)) => {
+                // forward = cross(up, right)
+                let fwd = [
+                    u[1] * r[2] - u[2] * r[1],
+                    u[2] * r[0] - u[0] * r[2],
+                    u[0] * r[1] - u[1] * r[0],
+                ];
+                [r, fwd, u]
+            }
+            _ => [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        };
+
         instances.push(Instance {
             position: [x, y, z],
             scale,
+            rotation,
         });
     }
     // `INSTANCES_LENGTH` 没写但 POSITION 有数据时：按能读到的个数算。
@@ -316,5 +373,82 @@ mod tests {
         );
         // first_instance 还在（兼容旧调用方）。
         assert!(c.first_instance.is_some());
+    }
+
+    /// **旋转**：`NORMAL_UP` / `NORMAL_RIGHT` → 旋转矩阵三列。
+    ///
+    /// 对照 vsgXchange `i3dm.cpp` 的 `getTransformComponents`：
+    /// 列 = `(right, cross(up, right), up)`。
+    ///
+    /// 构造 1 个实例：up=(0,0,1)、right=(0,1,0)（绕 Z 轴转 90°）。
+    /// cross(up, right) = (0*0-1*1, 1*0-0*0, 0*1-0*0) = (-1, 0, 0)。
+    /// 所以旋转矩阵三列 = [(0,1,0), (-1,0,0), (0,0,1)]。
+    #[test]
+    fn 解析旋转normal_up_normal_right() {
+        // 手工拼一个最小 i3dm：1 实例、POSITION + NORMAL_UP + NORMAL_RIGHT。
+        let pos: [f32; 3] = [1.0, 2.0, 3.0];
+        let up: [f32; 3] = [0.0, 0.0, 1.0];
+        let right: [f32; 3] = [0.0, 1.0, 0.0];
+        let mut bin = Vec::new();
+        for v in pos {
+            bin.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in up {
+            bin.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in right {
+            bin.extend_from_slice(&v.to_le_bytes());
+        }
+        let ft = r#"{"INSTANCES_LENGTH":1,"POSITION":{"byteOffset":0},"NORMAL_UP":{"byteOffset":12},"NORMAL_RIGHT":{"byteOffset":24}}"#;
+        let gltf = b"glTF"; // 只需非空（parse 检查 gltf_len>0）
+        let total = Header::SIZE + ft.len() + bin.len() + gltf.len();
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"i3dm");
+        bytes.extend_from_slice(&1u32.to_le_bytes()); // version
+        bytes.extend_from_slice(&(total as u32).to_le_bytes());
+        bytes.extend_from_slice(&(ft.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // bt json
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // bt bin
+        bytes.extend_from_slice(&1u32.to_le_bytes()); // gltfFormat=1
+        bytes.extend_from_slice(ft.as_bytes());
+        bytes.extend_from_slice(&bin);
+        bytes.extend_from_slice(gltf);
+
+        let c = parse(&bytes).expect("解析");
+        assert_eq!(c.instances.len(), 1);
+        let r = c.instances[0].rotation;
+        // right 列 = (0,1,0)
+        assert!(
+            (r[0][0] - 0.0).abs() < 1e-9 && (r[0][1] - 1.0).abs() < 1e-9,
+            "right 列 {:?}",
+            r[0]
+        );
+        // forward 列 = cross(up, right) = (-1,0,0)
+        assert!(
+            (r[1][0] + 1.0).abs() < 1e-9,
+            "forward 列应为 (-1,0,0)，实际 {:?}",
+            r[1]
+        );
+        // up 列 = (0,0,1)
+        assert!((r[2][2] - 1.0).abs() < 1e-9, "up 列 {:?}", r[2]);
+    }
+
+    /// 没有 NORMAL_UP / NORMAL_RIGHT → 旋转是单位阵（缺省）。
+    #[test]
+    fn 没有法线时旋转是单位阵() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../web/tiles3d/instanced.i3dm"
+        );
+        let bytes = std::fs::read(path).expect("fixture 存在");
+        let c = parse(&bytes).expect("解析 i3dm");
+        for (i, inst) in c.instances.iter().enumerate() {
+            assert_eq!(
+                inst.rotation,
+                [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                "第 {i} 个实例没有 NORMAL_UP/RIGHT，应是单位阵"
+            );
+        }
     }
 }

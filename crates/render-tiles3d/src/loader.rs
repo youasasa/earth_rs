@@ -454,10 +454,7 @@ fn merge_instances(
     let rtc = c.rtc_center.unwrap_or([0.0, 0.0, 0.0]);
     let fallback;
     let instances: &[i3dm::Instance] = if c.instances.is_empty() {
-        fallback = [i3dm::Instance {
-            position: [0.0, 0.0, 0.0],
-            scale: 1.0,
-        }];
+        fallback = [i3dm::Instance::identity()];
         &fallback
     } else {
         &c.instances
@@ -470,8 +467,18 @@ fn merge_instances(
             inst.position[2] + rtc[2],
         );
         let s = inst.scale;
+        // 旋转矩阵（三列 = right / forward / up）→ DMat4（第四列是平移，先单位）。
+        let r = inst.rotation;
+        let rot = glam::DMat4::from_cols(
+            glam::DVec4::new(r[0][0], r[0][1], r[0][2], 0.0),
+            glam::DVec4::new(r[1][0], r[1][1], r[1][2], 0.0),
+            glam::DVec4::new(r[2][0], r[2][1], r[2][2], 0.0),
+            glam::DVec4::new(0.0, 0.0, 0.0, 1.0),
+        );
+        // 与 vsgXchange 的 else 分支同序：translate * rotate * scale。
         let m = transform
             * glam::DMat4::from_translation(t)
+            * rot
             * glam::DMat4::from_scale(glam::DVec3::splat(s));
         merge_nodes(&gltf.scene, &geo_map, scene, resources, parent, m);
     }
@@ -694,6 +701,94 @@ mod tests {
             .filter(|(_, n)| n.payload.is_some())
             .count();
         assert!(n >= 2, "应有 >= 2 个几何节点，实际 {n}");
+    }
+
+    /// **i3dm 的旋转进到节点 transform 里**（`merge_instances` 乘了旋转矩阵）。
+    ///
+    /// 造一个带 `NORMAL_UP`/`NORMAL_RIGHT` 的 i3dm（glb 段借真实
+    /// `instanced.i3dm` 的）：1 实例、位置 (0,0,0)、
+    /// up=(0,0,1)、right=(0,1,0)（绕 Z 转 90°）。
+    /// 加载后节点的 `local_transform` 的 **x_axis 应是 (0,1,0)**
+    /// （旋转矩阵第一列 = right）。
+    #[test]
+    fn i3dm旋转进到节点transform() {
+        // 读真实 instanced.i3dm 的 glb 段。
+        let real = std::fs::read(std::path::Path::new(tiles3d_dir()).join("instanced.i3dm"))
+            .expect("读 instanced.i3dm");
+        let ftj = u32::from_le_bytes(real[12..16].try_into().unwrap()) as usize;
+        let ftb = u32::from_le_bytes(real[16..20].try_into().unwrap()) as usize;
+        let btj = u32::from_le_bytes(real[20..24].try_into().unwrap()) as usize;
+        let btb = u32::from_le_bytes(real[24..28].try_into().unwrap()) as usize;
+        let glb_off = 32 + ftj + ftb + btj + btb;
+        let glb = &real[glb_off..];
+
+        // 造 ft：1 实例；POSITION 在 0，NORMAL_UP 在 12，NORMAL_RIGHT 在 24。
+        let mut bin = Vec::new();
+        for v in [0.0f32, 0.0, 0.0] {
+            bin.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [0.0f32, 0.0, 1.0] {
+            bin.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [0.0f32, 1.0, 0.0] {
+            bin.extend_from_slice(&v.to_le_bytes());
+        }
+        let ft = r#"{"INSTANCES_LENGTH":1,"POSITION":{"byteOffset":0},"NORMAL_UP":{"byteOffset":12},"NORMAL_RIGHT":{"byteOffset":24}}"#;
+        let total = 32 + ft.len() + bin.len() + glb.len();
+        let mut i3dm = Vec::new();
+        i3dm.extend_from_slice(b"i3dm");
+        i3dm.extend_from_slice(&1u32.to_le_bytes());
+        i3dm.extend_from_slice(&(total as u32).to_le_bytes());
+        i3dm.extend_from_slice(&(ft.len() as u32).to_le_bytes());
+        i3dm.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        i3dm.extend_from_slice(&0u32.to_le_bytes());
+        i3dm.extend_from_slice(&0u32.to_le_bytes());
+        i3dm.extend_from_slice(&1u32.to_le_bytes()); // gltfFormat=1
+        i3dm.extend_from_slice(ft.as_bytes());
+        i3dm.extend_from_slice(&bin);
+        i3dm.extend_from_slice(glb);
+
+        let tmp = std::env::temp_dir().join("earth_rs_i3dm_rot");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("建临时目录");
+        std::fs::write(tmp.join("rot.i3dm"), &i3dm).expect("写 i3dm");
+        let tileset = r#"{
+            "asset": {"version": "1.0"},
+            "root": {
+                "boundingVolume": {"sphere": [0, 0, 0, 10000000]},
+                "geometricError": 0,
+                "content": {"uri": "rot.i3dm"}
+            }
+        }"#;
+        std::fs::write(tmp.join("tileset.json"), tileset).expect("写 tileset.json");
+
+        let loaded = load_tileset(&tmp).expect("加载");
+        assert!(
+            loaded.stats.errors.is_empty(),
+            "不应有错：{:?}",
+            loaded.stats.errors
+        );
+
+        // 找「带平移的实例容器」节点（有 children、无 payload、平移非零），
+        // 看它的 local_transform 的 x_axis 是否 (0,1,0)。
+        let mut found = false;
+        for (_, n) in loaded.scene.nodes().iter() {
+            let t = n.local_transform;
+            // 实例容器：局部变换的 x 轴 = (0,1,0) 且平移是 0（位置 (0,0,0)）
+            if (t.x_axis.x - 0.0).abs() < 1e-6
+                && (t.x_axis.y - 1.0).abs() < 1e-6
+                && (t.x_axis.z - 0.0).abs() < 1e-6
+                && n.payload.is_none()
+                && !n.children.is_empty()
+            {
+                found = true;
+                break;
+            }
+        }
+        assert!(
+            found,
+            "节点 transform 的 x_axis 应是 (0,1,0)（旋转矩阵的 right 列）"
+        );
     }
 
     /// **cmpt 内嵌任意类型**（不只是 b3dm）：pnts 也能装进 cmpt。
