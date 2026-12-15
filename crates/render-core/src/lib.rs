@@ -47,7 +47,7 @@ pub use camera::{Camera, CameraError};
 pub use command::{Command, CommandList};
 pub use controller::{CameraController, Viewpoint};
 pub use geometry::{
-    AddressMode, FilterMode, Geometry, MeshError, Resources, TextureError, TextureMeta,
+    AddressMode, FilterMode, Geometry, MeshError, PointSize, Resources, TextureError, TextureMeta,
     TextureSampler, unit_cube,
 };
 pub use light::{Light, LightSet};

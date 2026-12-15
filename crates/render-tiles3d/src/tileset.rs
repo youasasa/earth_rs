@@ -43,6 +43,26 @@ pub struct Tileset {
     /// 必需的扩展。
     #[serde(default)]
     pub extensions_required: Vec<String>,
+    /// **`3DTILES_metadata` 扩展**（tileset 级：`extensions.3DTILES_metadata`）。
+    ///
+    /// 3D Tiles 1.1 的元数据：`{ "schemaUri": ..., "classes": ...,
+    /// "groups": ..., "statistics": ... }`（对齐 Cesium 的
+    /// `tileset.metadataExtension`）。
+    #[serde(default)]
+    pub extensions: serde_json::Value,
+    /// **3D Tiles 1.1 的 `schema`**（tileset 级）。
+    #[serde(default)]
+    pub schema: serde_json::Value,
+}
+
+impl Tileset {
+    /// **tileset 级的元数据**（`extensions.3DTILES_metadata` 或 1.1 的
+    /// `schema` + metadata）。没有则 Null。
+    pub fn metadata_extension(&self) -> &serde_json::Value {
+        self.extensions
+            .get("3DTILES_metadata")
+            .unwrap_or(&serde_json::Value::Null)
+    }
 }
 
 /// 资产信息。
@@ -90,6 +110,16 @@ pub struct Tile {
     pub transform: Option<[f64; 16]>,
     /// 是否可见（用于调试）。
     pub viewer_request_volume: Option<BoundingVolume>,
+    /// **`3DTILES_metadata`**（tile 级：`tile.metadata` / `tile.properties`）。
+    ///
+    /// 3D Tiles 1.1：`tile.metadata = { "class": "...", "properties": {...} }`；
+    /// 扩展形式：`tile.extensions.3DTILES_metadata = {...}`。这里把两者
+    /// 都收进来（原样保存，不丢数据）。
+    #[serde(default)]
+    pub metadata: serde_json::Value,
+    /// 瓦片的 `extensions`（如 `3DTILES_metadata` 的 group）。
+    #[serde(default)]
+    pub extensions: serde_json::Value,
     /// **瓦片标识**（由 `assign_ids` 填写）。
     ///
     /// # 为什么需要
@@ -203,6 +233,9 @@ pub struct Content {
     pub uri: Option<String>,
     /// 包围体（可选，比瓦片自身包围体更紧）。
     pub bounding_volume: Option<BoundingVolume>,
+    /// **`3DTILES_metadata`**（content 级：`content.metadata`）。
+    #[serde(default)]
+    pub metadata: serde_json::Value,
 }
 
 impl BoundingVolume {
@@ -303,6 +336,77 @@ fn dist(a: [f64; 3], b: [f64; 3]) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **`3DTILES_metadata`**：tileset 的 `extensions.3DTILES_metadata`、
+    /// 瓦片的 `metadata`、内容的 `metadata` 都进数据模型。
+    ///
+    /// 对齐 Cesium（`tileset.metadataExtension` / `tile.metadata`）：
+    /// 元数据本身不影响渲染，但**不能丢**（styling/查询要用）。
+    #[test]
+    fn 解析3dtiles_metadata() {
+        let json = r#"{
+            "asset": {"version": "1.1", "tilesetVersion": "0.1"},
+            "extensionsUsed": ["3DTILES_metadata"],
+            "extensions": {
+                "3DTILES_metadata": {
+                    "schemaUri": "schema.json",
+                    "classes": {"building": {"properties": {"height": {"type": "SCALAR", "componentType": "FLOAT32"}}}},
+                    "statistics": {"building": {"count": 1}}
+                }
+            },
+            "schema": {"id": "s1", "classes": {}},
+            "root": {
+                "boundingVolume": {"sphere": [0, 0, 0, 100]},
+                "geometricError": 10,
+                "metadata": {"class": "building", "properties": {"height": 12.5}},
+                "content": {
+                    "uri": "a.b3dm",
+                    "metadata": {"class": "building", "properties": {"name": "x"}}
+                }
+            }
+        }"#;
+        let ts: Tileset = serde_json::from_str(json).expect("反序列化");
+        let ext = ts.metadata_extension();
+        assert_eq!(
+            ext.get("schemaUri").and_then(|v| v.as_str()),
+            Some("schema.json"),
+            "tileset 级 3DTILES_metadata 的 schemaUri"
+        );
+        assert!(
+            ext.get("statistics")
+                .and_then(|v| v.get("building"))
+                .is_some(),
+            "statistics 应解析出来"
+        );
+        assert!(
+            ts.schema.get("id").and_then(|v| v.as_str()) == Some("s1"),
+            "3D Tiles 1.1 的 tileset.schema"
+        );
+        let root = ts.root.as_ref().expect("root");
+        assert_eq!(
+            root.metadata.get("class").and_then(|v| v.as_str()),
+            Some("building"),
+            "tile.metadata.class"
+        );
+        assert!(
+            (root
+                .metadata
+                .get("properties")
+                .and_then(|p| p.get("height"))
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0)
+                - 12.5)
+                .abs()
+                < 1e-9,
+            "tile.metadata.properties.height"
+        );
+        let content = root.content.as_ref().expect("content");
+        assert_eq!(
+            content.metadata.get("class").and_then(|v| v.as_str()),
+            Some("building"),
+            "content.metadata.class"
+        );
+    }
 
     /// **`refine` 的继承**（对照 Cesium）。
     ///

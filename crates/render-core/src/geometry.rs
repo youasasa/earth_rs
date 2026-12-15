@@ -21,6 +21,20 @@ use bytemuck::{Pod, Zeroable};
 use render_gpu::RawVertex;
 use thiserror::Error;
 
+/// 点云的点大小参数（对齐 Cesium 的 attenuation）。
+///
+/// 顶点着色器里：
+/// `gl_PointSize = min((geometricError / depth) * depthMultiplier, maxSize)`
+/// 其中 `depthMultiplier = viewportHeight / (2·tan(fov/2))`（每米在屏幕上
+/// 多少像素，从 FrameUniform 的 `point_scale` 拿）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PointSize {
+    /// 最大像素大小（Cesium 的 `maximumAttenuation`）。
+    pub max_size: f32,
+    /// 瓦片的 geometricError（算 SSE 式衰减用）。
+    pub geometric_error: f32,
+}
+
 /// 几何体。
 #[derive(Debug, Clone, PartialEq)]
 pub struct Geometry {
@@ -51,6 +65,22 @@ pub struct Geometry {
     pub texture: Option<Handle>,
     /// 图元类型（由 `render-gpu` 定义）。
     pub topology: render_gpu::PrimitiveTopology,
+    /// **点云的点大小**（可选，仅 `PointList` 有意义）。
+    ///
+    /// 对齐 Cesium 的点云衰减（`web/cesium/Cesium.js` 的
+    /// `PointCloudStylingStageVS_default`）：
+    ///
+    /// ```text
+    /// gl_PointSize = min((geometricError / depth) * depthMultiplier, maxSize)
+    /// ```
+    ///
+    /// - `maxSize` = Cesium 的 `pointCloudShading.maximumAttenuation`
+    /// - `geometricError` = 瓦片的 geometricError（`vec4.y`）
+    /// - `depthMultiplier` = viewportHeight / (2·tan(fov/2))（每米多少像素，
+    ///   每帧在 shader 里从 FrameUniform 拿）
+    ///
+    /// `None` → 点大小固定 1 像素（旧行为，未实现衰减时）。
+    pub point_size: Option<PointSize>,
     /// **实例变换**（可选，GPU instancing）。
     ///
     /// 非空时 → 这条几何用**实例化绘制**：同一个网格（vertices/indices）
@@ -76,6 +106,7 @@ impl Default for Geometry {
             material: Handle::INVALID,
             texture: None,
             topology: render_gpu::PrimitiveTopology::TriangleList,
+            point_size: None,
             instances: None,
             name: String::new(),
         }
@@ -524,6 +555,7 @@ pub fn unit_cube() -> Geometry {
         material: Handle::INVALID,
         texture: None,
         topology: render_gpu::PrimitiveTopology::TriangleList,
+        point_size: None,
         instances: None,
         name: "unit_cube".into(),
     }

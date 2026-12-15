@@ -577,6 +577,7 @@ fn build_primitive(
         material,
         texture,
         topology,
+        point_size: None,
         instances: None,
         name: String::new(),
     };

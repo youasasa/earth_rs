@@ -407,7 +407,7 @@ impl TileScheduler {
         let mut err: Option<String> = None;
         for uri in &uris {
             let path = self.dir.join(uri);
-            match load_content_to_scene(&path, transform, scene, resources) {
+            match load_content_to_scene(&path, transform, tile.geometric_error, scene, resources) {
                 Ok(handle) => last = Some(handle),
                 Err(e) => {
                     err = Some(e);

@@ -32,8 +32,13 @@
 //!   （几何 `instances` = 每实例 4×4 矩阵）
 //! - **cmpt**：16 字节头 + 内嵌 b3dm
 //! - **pnts 点云**：28 字节头 + feature table（`POINTS_LENGTH` / `POSITION` /
-//!   `RGBA` / `RTC_CENTER`）→ `Geometry` 拓扑 `PointList`；颜色走**顶点色**
+//!   `RGBA` / `RTC_CENTER` / `BATCH_ID`）+ batch table JSON → **点精灵 quad**
+//!   （WebGPU 没有 gl_PointSize → 每点展开 4 顶点 quad + 着色器屏幕偏移）；
+//!   点大小按 Cesium 的衰减公式 `min(geometricError/depth * depthMultiplier,
+//!   maxSize)`；颜色走**顶点色**
 //! - **`3DTILES_multiple_contents`**：瓦片的 `contents`（多个内容）都加载
+//! - **`3DTILES_metadata`**：tileset / tile / content 的 metadata 进数据模型
+//!   （解析不丢；styling 语义未做）
 //! - **`viewerRequestVolume`**：相机不在该体积内 → 瓦片不可见、不细化
 //!   （Cesium 的 `isVisible = _visible && _inRequestVolume`）
 //! - **boundingVolume 应用瓦片 transform**（Cesium 的 `computedTransform`：

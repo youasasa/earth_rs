@@ -1476,14 +1476,18 @@ fn 纹理颜色真的影响着色() {
 ///
 /// 点在原点附近，相机在 `(0, 0, 3)` 正对原点。**只有 1 个点**、红色顶点色。
 ///
-/// # 为什么只用 1 个点（而不是 4 个）
+/// # 现在：点云是**点精灵 quad**（不是 PointList）
 ///
-/// 用 4 个点 + 4 个索引时，如果点云被误分到三角形管线（TriangleList），
-/// 索引 0,1,2 刚好组成一个三角形 —— **照样画出 52 个红像素**，测试
-/// 抓不住「管线选错」。1 个点只有 1 个索引，TriangleList 下画不出
-/// 任何三角形（0 像素），PointList 下画 1 个点（≥1 像素）。
+/// WebGPU 的 WGSL 没有 `gl_PointSize`（`naga-31.0.1/src/front/wgsl/parse/conv.rs`
+/// 的 builtin 表里没有 point_size）——所以点云改成「每个点展开成 4 顶点
+/// quad + `uv` 存角坐标（±1）+ 着色器按点大小做屏幕偏移」（见
+/// `render-tiles3d::add_point_cloud` 和 `render-scene` 的 `vs_main`）。
 ///
-/// 实测 PointList 下 12 个红色像素（1 个点渲染成约 3×3 像素）。
+/// 本测试：1 个红点、quad 展开、point_size = {max_size: 20, geometric_error: 100}
+/// - 相机在 (0,0,3)、视口 256、fov 90°（水平）→ 竖直 fov 90°
+/// - depthMultiplier = 256/(2·tan(45°)) = 128
+/// - size = min(100/3*128, 20) = 20 px
+/// - 红色像素应 ≈ 20×20 = 400（±30%）
 #[test]
 fn 点云真的画出来了() {
     let Some((device, queue)) = try_device() else {
@@ -1494,24 +1498,28 @@ fn 点云真的画出来了() {
     // **unlit 材质**（点云不受光照）：白色 emissive 是「底」，
     // 顶点色乘上去出真颜色。
     let mat = res.add_material(Material::unlit(glam::Vec4::new(1.0, 1.0, 1.0, 1.0)));
-    // **1 个红色点**（见上面的说明：多点会被三角形误画掩盖）。
-    let pts = [[0.0f32, 0.0, 0.0]];
-    let verts: Vec<render_gpu::RawVertex> = pts
+    // **1 个红色点**，展开成 quad（4 顶点，uv = 角 ±1）。
+    let corner = [[-1.0f32, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]];
+    let verts: Vec<render_gpu::RawVertex> = corner
         .iter()
-        .map(|p| render_gpu::RawVertex {
-            position: *p,
+        .map(|c| render_gpu::RawVertex {
+            position: [0.0, 0.0, 0.0],
             normal: [0.0, 0.0, 1.0],
-            uv: [0.0, 0.0],
+            uv: *c,
             color: [1.0, 0.0, 0.0, 1.0],
         })
         .collect();
     let geo = res
         .add_geometry(Geometry {
             vertices: verts,
-            indices: vec![0],
+            indices: vec![0, 1, 2, 0, 2, 3],
             material: mat,
             texture: None,
-            topology: render_gpu::PrimitiveTopology::PointList,
+            topology: render_gpu::PrimitiveTopology::TriangleList,
+            point_size: Some(render_core::PointSize {
+                max_size: 20.0,
+                geometric_error: 100.0,
+            }),
             instances: None,
             name: "pnts".into(),
         })
@@ -1538,10 +1546,87 @@ fn 点云真的画出来了() {
         .iter()
         .filter(|px| px[0] as i32 > px[1] as i32 + 40 && px[0] as i32 > px[2] as i32 + 40)
         .count();
-    eprintln!("点云红色像素数 {red}");
+    eprintln!("点云红色像素数 {red}（期望 ≈ 20×20 = 400）");
     assert!(
-        red >= 1,
-        "点云没画出来（红色像素 {red} 个）——PointList 管线或顶点色没生效"
+        red >= 200,
+        "点云没画出来（红色像素 {red} 个）——点精灵 quad / 顶点色没生效"
+    );
+}
+
+/// **点云的点大小随距离衰减**（对齐 Cesium 的 attenuation）。
+///
+/// 同一个点（红色 quad），相机距离 3 vs 30：
+/// - size = min(geometricError/depth * depthMultiplier, maxSize)
+/// - geometric_error = 1, max_size = 50, 视口 256, fov 90°
+///   → depthMultiplier = 128
+/// - 近（d=3）: min(1/3*128, 50) = 42.7 px → 红像素 ≈ 1820
+/// - 远（d=30）: min(1/30*128, 50) = 4.27 px → 红像素 ≈ 18
+///
+/// 断言：近的红像素远大于远（> 5 倍）。变异（去掉衰减 → size 恒 = max_size）
+/// → 两处都是 50×50 → 比值 ≈ 1 → FAILED。
+#[test]
+fn 点云点大小随距离衰减() {
+    let Some((device, queue)) = try_device() else {
+        return;
+    };
+    let size = (256u32, 256u32);
+    let fov = Camera::fov_y_from_horizontal(90f64.to_radians(), size);
+
+    let red_at = |eye_distance: f64| -> usize {
+        let mut scene = Scene::new();
+        let mut res = Resources::new();
+        let mat = res.add_material(Material::unlit(glam::Vec4::new(1.0, 1.0, 1.0, 1.0)));
+        let corner = [[-1.0f32, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]];
+        let verts: Vec<render_gpu::RawVertex> = corner
+            .iter()
+            .map(|c| render_gpu::RawVertex {
+                position: [0.0, 0.0, 0.0],
+                normal: [0.0, 0.0, 1.0],
+                uv: *c,
+                color: [1.0, 0.0, 0.0, 1.0],
+            })
+            .collect();
+        let geo = res
+            .add_geometry(Geometry {
+                vertices: verts,
+                indices: vec![0, 1, 2, 0, 2, 3],
+                material: mat,
+                texture: None,
+                topology: render_gpu::PrimitiveTopology::TriangleList,
+                point_size: Some(render_core::PointSize {
+                    max_size: 50.0,
+                    geometric_error: 1.0,
+                }),
+                instances: None,
+                name: "pnts".into(),
+            })
+            .expect("点云合法");
+        scene.add(Node {
+            payload: Some(Payload::Geometry(geo)),
+            ..Default::default()
+        });
+        let camera = Camera::new(
+            DVec3::new(0.0, 0.0, eye_distance),
+            DVec3::ZERO,
+            DVec3::Y,
+            fov,
+            size,
+        );
+        let pixels = render_to_buffer(&device, &queue, &scene, &res, &camera, size);
+        pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[0] as i32 > px[1] as i32 + 40 && px[0] as i32 > px[2] as i32 + 40)
+            .count()
+    };
+
+    let near = red_at(3.0);
+    let far = red_at(30.0);
+    eprintln!("点大小衰减：近 {near} / 远 {far} 像素");
+    assert!(
+        near > far * 5,
+        "近处的点应明显大于远处（近 {near} / 远 {far}）——衰减公式没生效？"
     );
 }
 

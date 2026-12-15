@@ -197,6 +197,13 @@ struct FrameUniform {
     mat_emissive: [f32; 4],
     /// x = shininess, y = alpha_mask, z = alpha_cutoff, w = 填充。
     mat_params: [f32; 4],
+    /// 点云的点大小参数（仅 `PointList` 几何用）：
+    /// x = 最大像素大小（maximumAttenuation），y = geometricError，
+    /// z = **每米屏幕像素数**（viewportHeight / (2·tan(fov/2))），
+    /// w = 填充。非点云几何填 0（shader 里若 point_size 为 0 就是 1px）。
+    point_params: [f32; 4],
+    /// 视口尺寸（像素）：x = 宽，y = 高。（点精灵的屏幕偏移换算用）
+    viewport: [f32; 4],
 }
 
 const SCENE_WGSL: &str = r#"
@@ -214,6 +221,10 @@ struct Frame {
     mat_emissive: vec4<f32>,
     // x=shininess, y=alpha_mask, z=alpha_cutoff
     mat_params: vec4<f32>,
+    // 点云的点大小参数（见 FrameUniform 的注释）
+    point_params: vec4<f32>,
+    // 视口尺寸（像素）：x = 宽, y = 高
+    viewport: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -252,6 +263,7 @@ struct VsOut {
     @location(3) color: vec4<f32>,
 }
 
+
 @vertex
 fn vs_main(in: VsIn) -> VsOut {
     var out: VsOut;
@@ -268,6 +280,34 @@ fn vs_main(in: VsIn) -> VsOut {
     out.uv = in.uv;
     out.world_pos = world.xyz;
     out.color = in.color;
+
+    // **点精灵**（点云）：`point_params.x > 0` 时，这个顶点是某个点的
+    // quad 的角（`in.uv` 存的是角坐标 ±1）。按点大小做**屏幕空间偏移**：
+    //   size_px = clamp(geometricError/depth * depthMultiplier, 1, maxSize)
+    // 对齐 Cesium 的 `getPointSizeFromAttenuation`（Cesium.js 157934）。
+    // 为什么不用 gl_PointSize：WebGPU/WGSL 没有这个 builtin
+    // （naga-31.0.1/src/front/wgsl/parse/conv.rs 的 builtin 表里没有）——
+    // 只能把点展开成 quad 再在 NDC 里偏移（OSG 点精灵的思路）。
+    if frame.point_params.x > 0.0 {
+        let depth = max(distance(world.xyz, frame.eye.xyz), 1e-3);
+        let size_px = clamp(
+            frame.point_params.y / depth * frame.point_params.z,
+            1.0,
+            frame.point_params.x,
+        );
+        let ndc_per_px = vec2<f32>(
+            2.0 / max(frame.viewport.x, 1.0),
+            2.0 / max(frame.viewport.y, 1.0),
+        );
+        // 角坐标是 ±1（quad 的 4 个角）→ 乘 0.5 使 quad 的总宽度恰为
+        // `size_px`（对齐 Cesium 的 `gl_PointSize` 语义：那个数就是像素尺寸）。
+        out.clip = vec4<f32>(
+            out.clip.x + in.uv.x * 0.5 * size_px * ndc_per_px.x * out.clip.w,
+            out.clip.y + in.uv.y * 0.5 * size_px * ndc_per_px.y * out.clip.w,
+            out.clip.z,
+            out.clip.w,
+        );
+    }
     return out;
 }
 
@@ -585,7 +625,9 @@ impl SceneRenderer {
                 instance_layout: Some(render_gpu::VertexLayout::instance_matrix()),
                 color_format: our_format,
                 depth: DepthState::reverse_z(),
-                topology: PrimitiveTopology::PointList,
+                // 点精灵 quad（4 顶点 2 三角形）——不再是 PointList
+                // （WebGPU 的 WGSL 没有 gl_PointSize，见 `add_point_cloud`）。
+                topology: PrimitiveTopology::TriangleList,
                 cull: CullMode::None,
             },
             None,
@@ -1003,9 +1045,11 @@ impl SceneRenderer {
                     continue;
                 };
                 // 查几何的 topology：点云（pnts）是 PointList。
+                // 点云（pnts）现在是**点精灵 quad**（TriangleList + point_size），
+                // 不再是 PointList —— 按 `point_size.is_some()` 判别。
                 let is_point = resources
                     .geometry(*h)
-                    .map(|g| g.topology == PrimitiveTopology::PointList)
+                    .map(|g| g.point_size.is_some())
                     .unwrap_or(false);
                 if is_point {
                     point_items.push((*h, matrix, *mat));
@@ -1072,6 +1116,20 @@ impl SceneRenderer {
                         mat_specular: mat.specular,
                         mat_emissive: mat.emissive,
                         mat_params: [mat.shininess, mat.alpha_mask, mat.alpha_mask_cutoff, 0.0],
+                        // 点云的点大小参数（对齐 Cesium 的 attenuation）：
+                        // x = max_size, y = geometric_error, z = depthMultiplier
+                        //   (= viewport height / (2·tan(fov/2))，Cesium 的
+                        //    `context.drawingBufferHeight / frustum.sseDenominator`)
+                        point_params: {
+                            let ps = resources.geometry(*handle).and_then(|g| g.point_size);
+                            let depth_mul = camera.viewport.1 as f32
+                                / (2.0 * (camera.fov_y as f32 * 0.5).tan());
+                            match ps {
+                                Some(ps) => [ps.max_size, ps.geometric_error, depth_mul, 0.0],
+                                None => [0.0, 0.0, 0.0, 0.0],
+                            }
+                        },
+                        viewport: [camera.viewport.0 as f32, camera.viewport.1 as f32, 0.0, 0.0],
                     };
                     queue.write_buffer(&mesh.frame_buffer, 0, bytemuck::bytes_of(&uniform));
                 }

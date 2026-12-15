@@ -108,6 +108,7 @@ pub struct Stats {
 pub fn load_content_to_scene(
     path: &Path,
     transform: glam::DMat4,
+    geometric_error: f64,
     scene: &mut Scene,
     resources: &mut render_core::Resources,
 ) -> Result<render_core::Handle, String> {
@@ -117,7 +118,7 @@ pub fn load_content_to_scene(
     let parent = scene.root();
     let before = resources.geometry_count();
 
-    load_content(path, transform, scene, resources, parent)?;
+    load_content(path, transform, geometric_error, scene, resources, parent)?;
 
     if resources.geometry_count() > before {
         Ok(resources
@@ -221,7 +222,14 @@ fn visit_tile(
     }
     for uri in uris {
         let path = dir.join(uri);
-        match load_content(&path, my_transform, scene, resources, parent) {
+        match load_content(
+            &path,
+            my_transform,
+            tile.geometric_error,
+            scene,
+            resources,
+            parent,
+        ) {
             Ok(()) => stats.contents_loaded += 1,
             Err(e) => {
                 stats.skipped += 1;
@@ -246,12 +254,21 @@ fn visit_tile(
 fn load_content(
     path: &Path,
     transform: glam::DMat4,
+    geometric_error: f64,
     scene: &mut Scene,
     resources: &mut render_core::Resources,
     parent: render_core::Handle,
 ) -> Result<(), String> {
     let bytes = std::fs::read(path).map_err(|e| format!("读文件失败：{e}"))?;
-    load_bytes(&bytes, path.parent(), transform, scene, resources, parent)
+    load_bytes(
+        &bytes,
+        path.parent(),
+        transform,
+        geometric_error,
+        scene,
+        resources,
+        parent,
+    )
 }
 
 /// 按 `bytes` 的魔数分派（b3dm / i3dm / cmpt / glTF / pnts）。
@@ -263,6 +280,7 @@ fn load_bytes(
     bytes: &[u8],
     base_dir: Option<&Path>,
     transform: glam::DMat4,
+    geometric_error: f64,
     scene: &mut Scene,
     resources: &mut render_core::Resources,
     parent: render_core::Handle,
@@ -296,7 +314,15 @@ fn load_bytes(
             // 嵌套 cmpt）——对齐 vsgXchange 的通用读取。
             let (_, tiles) = cmpt::parse(bytes).map_err(|e| e.to_string())?;
             for t in tiles {
-                load_bytes(&t.bytes, base_dir, transform, scene, resources, parent)?;
+                load_bytes(
+                    &t.bytes,
+                    base_dir,
+                    transform,
+                    geometric_error,
+                    scene,
+                    resources,
+                    parent,
+                )?;
             }
             Ok(())
         }
@@ -318,7 +344,7 @@ fn load_bytes(
             let rtc = c.rtc_center.unwrap_or([0.0, 0.0, 0.0]);
             let world =
                 transform * glam::DMat4::from_translation(DVec3::new(rtc[0], rtc[1], rtc[2]));
-            add_point_cloud(&c, scene, resources, parent, world);
+            add_point_cloud(&c, geometric_error, scene, resources, parent, world);
             Ok(())
         }
         _ => Err(format!(
@@ -348,13 +374,25 @@ fn load_bytes(
 /// 材质用白色 `diffuse_only`，不抢顶点色。
 fn add_point_cloud(
     contents: &pnts::Contents,
+    geometric_error: f64,
     scene: &mut Scene,
     resources: &mut render_core::Resources,
     parent: render_core::Handle,
     transform: glam::DMat4,
 ) -> render_core::Handle {
     let n = contents.point_count;
-    let mut vertices = Vec::with_capacity(n);
+
+    // **点精灵**（WebGPU 没有 gl_PointSize —— WGSL 的 builtin 表里没有
+    // point_size，`naga-31.0.1/src/front/wgsl/parse/conv.rs`。所以把每个
+    // 点展开成一个 **quad**（4 顶点 + 2 三角形）：4 个顶点同一位置、
+    // `uv` 存**角坐标** (±1, ±1)。着色器里再按点大小做屏幕空间偏移
+    // （见 `render-scene` 的 `vs_main` 的 `point_params` 分支）：
+    //   size_px = min(geometricError/depth * depthMultiplier, maxSize)
+    // 对齐 Cesium 的 `getPointSizeFromAttenuation`（Cesium.js 157934）和
+    // OSG 点精灵（点按贴图/大小渲染）的思路。
+    let corners: [[f32; 2]; 4] = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]];
+    let mut vertices = Vec::with_capacity(n * 4);
+    let mut indices = Vec::with_capacity(n * 6);
     for i in 0..n {
         let p = contents.positions[i];
         // 颜色：没有 RGBA 时用白色（不改变本色）。
@@ -367,18 +405,21 @@ fn add_point_cloud(
             ],
             None => [1.0, 1.0, 1.0, 1.0],
         };
-        vertices.push(render_gpu::RawVertex {
-            position: p,
-            // 点没有法线（不是面）。给个朝上的（0,0,1）——点云不参与
-            // 光照（材质 emissive），这个值只满足顶点布局。
-            normal: [0.0, 0.0, 1.0],
-            uv: [0.0, 0.0],
-            color,
-        });
+        for (k, c) in corners.iter().enumerate() {
+            // 顶点顺序：本来每次 push 的就是这个角；索引按 4i + k。
+            let _ = k;
+            vertices.push(render_gpu::RawVertex {
+                position: p,
+                // 点没有法线（不是面）。给个朝上的（0,0,1）——点云不参与
+                // 光照（材质 unlit），这个值只满足顶点布局。
+                normal: [0.0, 0.0, 1.0],
+                uv: *c,
+                color,
+            });
+        }
+        let base = (i * 4) as u32;
+        indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
     }
-
-    // 索引：点云的每个点一条「点」记录（顶点索引 0..n）。
-    let indices: Vec<u32> = (0..n as u32).collect();
 
     // **unlit**：点云不受光照影响（没有法线，不该吃 Lambert）。
     // 颜色由顶点色提供（`material.unlit` 是白色底，乘顶点色出真颜色）。
@@ -389,7 +430,13 @@ fn add_point_cloud(
         indices,
         material: material_handle,
         texture: None,
-        topology: render_gpu::PrimitiveTopology::PointList,
+        topology: render_gpu::PrimitiveTopology::TriangleList,
+        // 点大小衰减参数：maxSize 用 Cesium 的 ADD 瓦片缺省 5；
+        // geometricError 用瓦片的（衰减公式的分子）。
+        point_size: Some(render_core::PointSize {
+            max_size: 5.0,
+            geometric_error: geometric_error as f32,
+        }),
         instances: None,
         name: "pnts".into(),
     };

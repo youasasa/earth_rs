@@ -105,6 +105,15 @@ pub struct Contents {
     pub colors: Vec<[u8; 4]>,
     /// `RTC_CENTER`（若有）。加到每个点上才是绝对位置。
     pub rtc_center: Option<[f64; 3]>,
+    /// **`BATCH_ID`**（可选）：每个点指向 batch table 的行号（3D Tiles 规范）。
+    ///
+    /// 用于「同一个点云里不同的点有不同的属性」（如颜色/名称/高度）。
+    /// 没有时为空。
+    pub batch_id: Option<Vec<u32>>,
+    /// **batch table JSON**（可选）：`{ "属性名": [值...] }`，按 batch id 索引。
+    ///
+    /// 没有时是 `Value::Null`。规范里的 batch table 是「按 id 的数组」。
+    pub batch_table: serde_json::Value,
 }
 
 /// 解析 pnts。
@@ -215,18 +224,112 @@ pub fn parse(bytes: &[u8]) -> Result<Contents, PntsError> {
             }
         });
 
+    // **BATCH_ID**（可选）：每个点一个 id。componentType:
+    // 5121 = u8, 5123 = u16, 5125 = u32（3D Tiles 规范）。
+    let mut batch_id: Option<Vec<u32>> = None;
+    if let Some(meta) = v.get("BATCH_ID")
+        && let Some(off) = meta.get("byteOffset").and_then(|x| x.as_u64())
+    {
+        let off = off as usize;
+        let ct = meta
+            .get("componentType")
+            .and_then(|x| x.as_u64())
+            .unwrap_or(5121); // 缺省 u8
+        let size = match ct {
+            5121 => 1usize, // u8
+            5123 => 2usize, // u16
+            5125 => 4usize, // u32
+            _ => 1usize,
+        };
+        let need = point_count * size;
+        if off + need > ft_bin.len() {
+            return Err(PntsError::OutOfRange {
+                offset: off,
+                need,
+                len: ft_bin.len(),
+            });
+        }
+        let mut ids = Vec::with_capacity(point_count);
+        for i in 0..point_count {
+            let o = off + i * size;
+            let id = match ct {
+                5123 => u16::from_le_bytes(ft_bin[o..o + 2].try_into().expect("2 字节")) as u32,
+                5125 => u32::from_le_bytes(ft_bin[o..o + 4].try_into().expect("4 字节")),
+                _ => ft_bin[o] as u32,
+            };
+            ids.push(id);
+        }
+        batch_id = Some(ids);
+    }
+
+    // **batch table JSON**（可选）：紧跟 feature table binary 之后。
+    let bt_json = cut(header.batch_table_json_len);
+    let batch_table: serde_json::Value = if bt_json.is_empty() {
+        serde_json::Value::Null
+    } else {
+        serde_json::from_slice(bt_json).unwrap_or(serde_json::Value::Null)
+    };
+
     Ok(Contents {
         header,
         point_count,
         positions,
         colors,
         rtc_center,
+        batch_id,
+        batch_table,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **BATCH_ID + batch table**：每个点指向 batch table 的一行。
+    ///
+    /// 构造 2 个点：BATCH_ID = [0, 1]（u8），batch table =
+    /// `{"height": [10.5, 20.5], "name": ["a", "b"]}`。
+    #[test]
+    fn 解析batch_id与batch_table() {
+        let pos: [[f32; 3]; 2] = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]];
+        let mut bin = Vec::new();
+        for p in pos {
+            for c in p {
+                bin.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        let batch_off = bin.len();
+        bin.extend_from_slice(&[0u8, 1u8]); // BATCH_ID (u8)
+
+        let ft = r#"{"POINTS_LENGTH":2,"POSITION":{"byteOffset":0,"componentType":5126},"BATCH_ID":{"byteOffset":24,"componentType":5121}}"#;
+        let bt = r#"{"height":[10.5,20.5],"name":["a","b"]}"#;
+        let total = 28 + ft.len() + bin.len() + bt.len();
+        let mut out = Vec::new();
+        out.extend_from_slice(b"pnts");
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&(total as u32).to_le_bytes());
+        out.extend_from_slice(&(ft.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(bt.len() as u32).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(ft.as_bytes());
+        out.extend_from_slice(&bin);
+        out.extend_from_slice(bt.as_bytes());
+
+        let c = parse(&out).expect("解析");
+        assert_eq!(c.point_count, 2);
+        assert_eq!(
+            c.batch_id,
+            Some(vec![0, 1]),
+            "BATCH_ID 应是 [0,1]（u8），实际 {:?}（batch_off={batch_off}）",
+            c.batch_id
+        );
+        // batch table 的 height 数组。
+        let h = c.batch_table.get("height").and_then(|v| v.as_array());
+        assert!(h.is_some(), "batch table 应有 height 数组");
+        assert!((h.unwrap()[0].as_f64().unwrap() - 10.5).abs() < 1e-9);
+        assert!((h.unwrap()[1].as_f64().unwrap() - 20.5).abs() < 1e-9);
+    }
 
     /// 构造一个最小的 pnts：N 个点（位置 + 可选 RGBA）。
     fn make_pnts(
