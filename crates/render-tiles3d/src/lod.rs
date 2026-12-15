@@ -195,7 +195,17 @@ pub fn traverse<'a>(
 ) -> Vec<VisibleTile<'a>> {
     let mut out = Vec::new();
     for r in roots {
-        visit(r, camera, cfg, to_ecef, 0, &mut out, status);
+        // 根瓦片缺省 refine 是 **REPLACE**（Cesium：`else { refine = REPLACE }`）。
+        visit(
+            r,
+            camera,
+            cfg,
+            to_ecef,
+            0,
+            Refine::Replace,
+            &mut out,
+            status,
+        );
     }
     out
 }
@@ -216,12 +226,14 @@ fn all_children_loaded(tile: &Tile, status: &impl TileStatus) -> bool {
     tile.children.iter().all(|c| status.is_ready(&c.id))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn visit<'a>(
     tile: &'a Tile,
     camera: &CameraState,
     cfg: &TraverseConfig,
     to_ecef: impl Fn(f64, f64, f64) -> [f64; 3] + Copy,
     depth: usize,
+    inherited_refine: Refine,
     out: &mut Vec<VisibleTile<'a>>,
     status: &impl TileStatus,
 ) {
@@ -233,7 +245,8 @@ fn visit<'a>(
     let distance = (center - camera.eye).length();
     let sse = screen_space_error(tile.geometric_error, distance, camera);
 
-    let refine = tile.refine();
+    // **继承**父瓦片的 refine（Cesium 行为）：自己没写就用 `inherited_refine`。
+    let refine = tile.refine_or(inherited_refine);
 
     // 需要细化吗？
     //
@@ -261,7 +274,7 @@ fn visit<'a>(
             });
         }
         for child in &tile.children {
-            visit(child, camera, cfg, to_ecef, depth + 1, out, status);
+            visit(child, camera, cfg, to_ecef, depth + 1, refine, out, status);
         }
         return;
     }
@@ -469,6 +482,66 @@ mod tests {
             &AllLoaded,
         );
         assert_eq!(got.len(), 2, "ADD：父和子都画");
+    }
+
+    /// **子瓦片没写 refine → 继承父的**（Cesium 行为）。
+    ///
+    /// 构造：根（REPLACE）→ 子（**没写 refine**，有孙）→ 孙（叶子）。
+    /// 相机很近 → 根细化到子 → 子细化到孙。
+    ///
+    /// - 若子继承 REPLACE：细化到孙后**只画孙**（子被替换）→ 1 个可见。
+    /// - 若子按「缺省 ADD」：子自己 + 孙都画 → 2 个可见。
+    ///
+    /// 变异验证：把 `visit` 的 `refine_or(inherited_refine)` 改回
+    /// `tile.refine()`（不继承）→ 本测试**红**（got.len() == 2）。
+    #[test]
+    fn 子瓦片没写refine时继承父的() {
+        let leaf = Tile {
+            bounding_volume: crate::tileset::BoundingVolume {
+                sphere: Some(vec![0.0, 0.0, 0.0, 1.0]),
+                ..Default::default()
+            },
+            geometric_error: 0.0,
+            ..Default::default()
+        };
+        let child = Tile {
+            bounding_volume: crate::tileset::BoundingVolume {
+                sphere: Some(vec![0.0, 0.0, 0.0, 1.0]),
+                ..Default::default()
+            },
+            geometric_error: 10.0,
+            // **没写 refine** —— 应继承父的 REPLACE。
+            refine: None,
+            children: vec![leaf],
+            ..Default::default()
+        };
+        let root = Tile {
+            bounding_volume: crate::tileset::BoundingVolume {
+                sphere: Some(vec![0.0, 0.0, 0.0, 10.0]),
+                ..Default::default()
+            },
+            geometric_error: 100.0,
+            refine: Some("REPLACE".into()),
+            children: vec![child],
+            ..Default::default()
+        };
+        let cam = CameraState::new(DVec3::new(20.0, 0.0, 0.0), 1080.0, 1.0);
+        let got = traverse(
+            &[&root],
+            &cam,
+            &TraverseConfig::default(),
+            noop_ecef,
+            &AllLoaded,
+        );
+        assert_eq!(
+            got.len(),
+            1,
+            "子应继承根 REPLACE → 细化到孙后只画孙；实际 {:?}",
+            got.iter()
+                .map(|v| (v.tile.geometric_error, v.refine))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(got[0].tile.geometric_error, 0.0, "画的是孙（叶子）");
     }
 
     /// max_depth 防止无限递归（理论上不该有环，但坏数据可能有）。

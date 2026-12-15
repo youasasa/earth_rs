@@ -134,6 +134,32 @@ impl Tile {
             _ => Refine::Add,
         }
     }
+
+    /// **继承版 `refine`**：自己没写就沿用父瓦片的（`inherited`）。
+    ///
+    /// # 为什么（对照 Cesium）
+    ///
+    /// `web/cesium/Cesium.js`（`Cesium3DTile` 构造，约 189236 行）：
+    ///
+    /// ```js
+    /// if (defined(header.refine)) { ... }
+    /// else if (defined(parent)) { refine = parent.refine; }   // 继承
+    /// else { refine = Cesium3DTileRefine.REPLACE; }            // 根缺省 REPLACE
+    /// ```
+    ///
+    /// 即：**子瓦片没写 refine 时继承父的，不是固定 ADD**；
+    /// **根瓦片缺省是 REPLACE**。
+    ///
+    /// 早先 `Tile::refine()` 一律按「缺省 ADD」——根节点是 REPLACE、
+    /// 子节点没写 refine 的 tileset 会被判成 ADD，导致「子瓦片叠加在父上」
+    /// 而不是「替换父」（画面上父瓦片残留）。
+    pub fn refine_or(&self, inherited: Refine) -> Refine {
+        match self.refine.as_deref() {
+            Some("REPLACE") => Refine::Replace,
+            Some("ADD") => Refine::Add,
+            _ => inherited,
+        }
+    }
 }
 
 /// 细化方式。
@@ -250,17 +276,41 @@ fn dist(a: [f64; 3], b: [f64; 3]) -> f64 {
 mod tests {
     use super::*;
 
-    /// **`refine` 缺省是 ADD**（规范）。不设默认值会把 ADD/REPLACE 混掉。
+    /// **`refine` 的继承**（对照 Cesium）。
+    ///
+    /// 原测试断言「缺省 ADD」是**错的**：Cesium 里子瓦片没写 refine
+    /// 时是**继承父的**，且根瓦片缺省是 **REPLACE**（不是 ADD）。
+    /// 见 `web/cesium/Cesium.js` 的 `Cesium3DTile` 构造（约 189236 行）：
+    ///
+    /// ```js
+    /// else if (defined(parent)) { refine = parent.refine; }
+    /// else { refine = Cesium3DTileRefine.REPLACE; }
+    /// ```
+    ///
+    /// 现在改用 `refine_or(inherited)`：自己写了就用自己，没写用继承值。
     #[test]
-    fn refine缺省是add() {
-        let t = Tile::default();
-        assert_eq!(t.refine(), Refine::Add, "规范：refine 省略时默认 ADD");
+    fn refine继承父瓦片且根缺省是replace() {
+        // 自己写了 → 用自己。
+        let t = Tile {
+            refine: Some("ADD".into()),
+            ..Default::default()
+        };
+        assert_eq!(t.refine_or(Refine::Replace), Refine::Add);
 
         let t2 = Tile {
             refine: Some("REPLACE".into()),
             ..Default::default()
         };
-        assert_eq!(t2.refine(), Refine::Replace);
+        assert_eq!(t2.refine_or(Refine::Add), Refine::Replace);
+
+        // 没写 → 继承父的（不是固定 ADD）。
+        let t3 = Tile::default();
+        assert_eq!(
+            t3.refine_or(Refine::Replace),
+            Refine::Replace,
+            "没写应继承父的 REPLACE"
+        );
+        assert_eq!(t3.refine_or(Refine::Add), Refine::Add, "没写应继承父的 ADD");
     }
 
     /// box → sphere：`r = length(axis_x + axis_y + axis_z)`。

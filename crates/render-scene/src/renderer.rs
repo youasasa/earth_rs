@@ -340,11 +340,21 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let base = frame.mat_diffuse.rgb * texel.rgb * in.color.rgb;
     let mat_ambient = frame.mat_ambient.rgb;
     let mat_specular = frame.mat_specular.rgb;
-    // 自发光同样乘**顶点色**：`Material::unlit` 的颜色只放在 emissive
-    // （diffuse 全 0），点云的 `base` 因 `mat_diffuse=0` 恒为 0——
-    // 顶点色若只乘 base，unlit 的点云就只能是材质色（白），点云颜色丢失。
-    // 乘上 vertex color 后：unlit 材质 + 顶点色 → 真正的逐点颜色。
-    // 普通材质的 emissive 多为 0，乘白色顶点色不影响。
+    // 自发光同样乘**顶点色**——**这是 unlit 材质下顶点色唯一能生效的路径**。
+    //
+    // 推导（`Material::unlit` 的字段值，见 `render-core/src/material.rs`）：
+    //   ambient = 0, diffuse = 0, specular = 0, emissive = color
+    // 于是：
+    //   base = mat_diffuse * texel * vertex_color = 0
+    //   direct = sun * diffuse_total → 0
+    //   rim = base * ... → 0
+    //   specular = mat_specular * ... → 0
+    //   color = base * (ambient + direct) + specular + rim + emissive
+    //         = 0 + 0 + 0 + emissive
+    // 若不乘顶点色，`emissive = mat_emissive` → 所有点都是**同一个材质色**
+    // （点云的逐点颜色丢失，实测点云测试「红色像素 0 个」）。
+    // 乘顶点色后：unlit + 顶点色 → 真正的逐点颜色。
+    // 对普通材质（emissive 多为 0）无影响。
     let emissive = frame.mat_emissive.rgb * in.color.rgb;
     let shininess = max(frame.mat_params.x, 1.0);
 

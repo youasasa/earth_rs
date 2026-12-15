@@ -111,86 +111,20 @@ pub fn load_content_to_scene(
     scene: &mut Scene,
     resources: &mut render_core::Resources,
 ) -> Result<render_core::Handle, String> {
-    let bytes = std::fs::read(path).map_err(|e| format!("读文件失败：{e}"))?;
-    if bytes.len() < 4 {
-        return Err("文件太短".into());
-    }
-    let magic = &bytes[0..4];
+    // **唯一分派在 `load_content`**——这个函数只是它的薄封装：
+    // 一次性加载（`load_tileset`）要自己传 parent（瓦片节点），
+    // 调度器路径则挂到场景根下、并要拿回几何句柄。
     let parent = scene.root();
-
-    // 记录合并前后的几何数，最后返回新加入的最后一个句柄。
     let before = resources.geometry_count();
 
-    match magic {
-        b"b3dm" => {
-            let c = b3dm::parse(&bytes).map_err(|e| e.to_string())?;
-            let rtc = c.rtc_center.unwrap_or([0.0, 0.0, 0.0]);
-            let world =
-                transform * glam::DMat4::from_translation(DVec3::new(rtc[0], rtc[1], rtc[2]));
-            let gltf = render_gltf::load_glb(&c.gltf_glb, path.parent())
-                .map_err(|e| format!("gltf: {e}"))?;
-            merge_scene(gltf.scene, gltf.resources, scene, resources, parent, world);
-        }
-        b"i3dm" => {
-            let c = i3dm::parse(&bytes).map_err(|e| e.to_string())?;
-            let gltf = render_gltf::load_glb(&c.gltf_glb, path.parent())
-                .map_err(|e| format!("gltf: {e}"))?;
-            // **N 个实例**：资源只合并一次（几何共享），每个实例复制一份节点。
-            merge_instances(&c, &gltf, scene, resources, parent, transform);
-        }
-        b"cmpt" => {
-            let (_, tiles) = cmpt::parse(&bytes).map_err(|e| e.to_string())?;
-            for t in tiles {
-                if t.magic == *b"b3dm" {
-                    let c = b3dm::parse(&t.bytes).map_err(|e| e.to_string())?;
-                    let rtc = c.rtc_center.unwrap_or([0.0, 0.0, 0.0]);
-                    let world = transform
-                        * glam::DMat4::from_translation(DVec3::new(rtc[0], rtc[1], rtc[2]));
-                    let gltf = render_gltf::load_glb(&c.gltf_glb, path.parent())
-                        .map_err(|e| format!("gltf: {e}"))?;
-                    merge_scene(gltf.scene, gltf.resources, scene, resources, parent, world);
-                }
-            }
-        }
-        b"glTF" => {
-            let gltf =
-                render_gltf::load_glb(&bytes, path.parent()).map_err(|e| format!("gltf: {e}"))?;
-            merge_scene(
-                gltf.scene,
-                gltf.resources,
-                scene,
-                resources,
-                parent,
-                transform,
-            );
-        }
-        b"pnts" => {
-            // **点云**：解析出 N 个点 → 一个 `Geometry`（PointList 拓扑）。
-            let c = pnts::parse(&bytes).map_err(|e| e.to_string())?;
-            let rtc = c.rtc_center.unwrap_or([0.0, 0.0, 0.0]);
-            let world =
-                transform * glam::DMat4::from_translation(DVec3::new(rtc[0], rtc[1], rtc[2]));
-            let handle = add_point_cloud(&c, scene, resources, parent, world);
-            // 注意：`before` 判断在函数末尾是 `geometry_count > before`
-            // （点云也算一个几何），所以这里会走「成功」分支。
-            let _ = handle;
-        }
-        _ => {
-            return Err(format!(
-                "不认识的 magic：{:?}",
-                String::from_utf8_lossy(magic)
-            ));
-        }
-    }
+    load_content(path, transform, scene, resources, parent)?;
 
     if resources.geometry_count() > before {
-        // 返回最后加入的那个几何的句柄（`geometries()` 迭代器给句柄）。
-        let handle = resources
+        Ok(resources
             .geometries()
             .map(|(h, _)| h)
             .last()
-            .unwrap_or(render_core::Handle::INVALID);
-        Ok(handle)
+            .unwrap_or(render_core::Handle::INVALID))
     } else {
         Err("内容里没有几何".into())
     }
@@ -301,7 +235,14 @@ fn visit_tile(
     }
 }
 
-/// 加载一个瓦片内容（b3dm / i3dm / cmpt / 直接 glb）。
+/// **按魔数分派并加载内容**——唯一的实现。
+///
+/// `load_content_to_scene`（调度器）和 `visit_tile`（一次性加载）
+/// **都走这里**——早先两份代码各自 match 一遍（pnts 只加进了一处，
+/// 另一处就报「不认识的 magic」）。对齐 vsgXchange：它也只有一套
+/// `read_*` + 一个 `read` 分派。
+///
+/// 支持 `b3dm` / `i3dm` / `cmpt` / `glTF` / `pnts`。
 fn load_content(
     path: &Path,
     transform: glam::DMat4,
@@ -310,7 +251,22 @@ fn load_content(
     parent: render_core::Handle,
 ) -> Result<(), String> {
     let bytes = std::fs::read(path).map_err(|e| format!("读文件失败：{e}"))?;
+    load_bytes(&bytes, path.parent(), transform, scene, resources, parent)
+}
 
+/// 按 `bytes` 的魔数分派（b3dm / i3dm / cmpt / glTF / pnts）。
+///
+/// `base_dir` 是相对 URI 的解析目录（gltf 的外部引用）。
+/// **`cmpt` 递归调这里**——能装 b3dm / i3dm / pnts / 嵌套 cmpt
+/// （对齐 vsgXchange：`cmpt.cpp` 里用通用的 `vsg::read_cast` 读内嵌）。
+fn load_bytes(
+    bytes: &[u8],
+    base_dir: Option<&Path>,
+    transform: glam::DMat4,
+    scene: &mut Scene,
+    resources: &mut render_core::Resources,
+    parent: render_core::Handle,
+) -> Result<(), String> {
     if bytes.len() < 4 {
         return Err("文件太短".into());
     }
@@ -318,43 +274,35 @@ fn load_content(
 
     match magic {
         b"b3dm" => {
-            let c = b3dm::parse(&bytes).map_err(|e| e.to_string())?;
+            let c = b3dm::parse(bytes).map_err(|e| e.to_string())?;
             // **RTC_CENTER 是相对中心**（b3dm.cpp:188 把它包成平移）。
             let rtc = c.rtc_center.unwrap_or([0.0, 0.0, 0.0]);
             let world =
                 transform * glam::DMat4::from_translation(DVec3::new(rtc[0], rtc[1], rtc[2]));
-            let gltf = render_gltf::load_glb(&c.gltf_glb, path.parent())
-                .map_err(|e| format!("gltf: {e}"))?;
+            let gltf =
+                render_gltf::load_glb(&c.gltf_glb, base_dir).map_err(|e| format!("gltf: {e}"))?;
             merge_scene(gltf.scene, gltf.resources, scene, resources, parent, world);
             Ok(())
         }
         b"i3dm" => {
-            let c = i3dm::parse(&bytes).map_err(|e| e.to_string())?;
-            let gltf = render_gltf::load_glb(&c.gltf_glb, path.parent())
-                .map_err(|e| format!("gltf: {e}"))?;
+            let c = i3dm::parse(bytes).map_err(|e| e.to_string())?;
+            let gltf =
+                render_gltf::load_glb(&c.gltf_glb, base_dir).map_err(|e| format!("gltf: {e}"))?;
             merge_instances(&c, &gltf, scene, resources, parent, transform);
             Ok(())
         }
         b"cmpt" => {
-            let (_, tiles) = cmpt::parse(&bytes).map_err(|e| e.to_string())?;
+            // 内嵌的任意类型都递归走同一个分派（b3dm / i3dm / pnts /
+            // 嵌套 cmpt）——对齐 vsgXchange 的通用读取。
+            let (_, tiles) = cmpt::parse(bytes).map_err(|e| e.to_string())?;
             for t in tiles {
-                if t.magic == *b"b3dm" {
-                    let c = b3dm::parse(&t.bytes).map_err(|e| e.to_string())?;
-                    let rtc = c.rtc_center.unwrap_or([0.0, 0.0, 0.0]);
-                    let world = transform
-                        * glam::DMat4::from_translation(DVec3::new(rtc[0], rtc[1], rtc[2]));
-                    let gltf = render_gltf::load_glb(&c.gltf_glb, path.parent())
-                        .map_err(|e| format!("gltf: {e}"))?;
-                    merge_scene(gltf.scene, gltf.resources, scene, resources, parent, world);
-                }
-                // 其他内嵌类型（i3dm / pnts）：暂不处理。
+                load_bytes(&t.bytes, base_dir, transform, scene, resources, parent)?;
             }
             Ok(())
         }
         b"glTF" => {
             // 直接是 GLB 的情况。
-            let gltf =
-                render_gltf::load_glb(&bytes, path.parent()).map_err(|e| format!("gltf: {e}"))?;
+            let gltf = render_gltf::load_glb(bytes, base_dir).map_err(|e| format!("gltf: {e}"))?;
             merge_scene(
                 gltf.scene,
                 gltf.resources,
@@ -366,8 +314,7 @@ fn load_content(
             Ok(())
         }
         b"pnts" => {
-            // 点云（与 `load_content_to_scene` 的 pnts 分支一致）。
-            let c = pnts::parse(&bytes).map_err(|e| e.to_string())?;
+            let c = pnts::parse(bytes).map_err(|e| e.to_string())?;
             let rtc = c.rtc_center.unwrap_or([0.0, 0.0, 0.0]);
             let world =
                 transform * glam::DMat4::from_translation(DVec3::new(rtc[0], rtc[1], rtc[2]));
@@ -747,6 +694,52 @@ mod tests {
             .filter(|(_, n)| n.payload.is_some())
             .count();
         assert!(n >= 2, "应有 >= 2 个几何节点，实际 {n}");
+    }
+
+    /// **cmpt 内嵌任意类型**（不只是 b3dm）：pnts 也能装进 cmpt。
+    ///
+    /// 对齐 vsgXchange 的 `cmpt.cpp`（用通用读，不限定 b3dm）。
+    #[test]
+    fn cmpt内嵌pnts也能加载() {
+        // 造 cmpt：内嵌一个真实 cloud.pnts + 一个真实 red.b3dm。
+        let pnts_bytes = std::fs::read(std::path::Path::new(tiles3d_dir()).join("cloud.pnts"))
+            .expect("读 cloud.pnts");
+        let b3dm_bytes = std::fs::read(std::path::Path::new(tiles3d_dir()).join("red.b3dm"))
+            .expect("读 red.b3dm");
+        let mut cmpt = Vec::new();
+        cmpt.extend_from_slice(b"cmpt");
+        cmpt.extend_from_slice(&1u32.to_le_bytes());
+        cmpt.extend_from_slice(&0u32.to_le_bytes()); // byteLength 占位
+        let tiles_len = pnts_bytes.len() + b3dm_bytes.len();
+        cmpt.extend_from_slice(&(tiles_len as u32).to_le_bytes());
+        cmpt.extend_from_slice(&pnts_bytes);
+        cmpt.extend_from_slice(&b3dm_bytes);
+        let total = cmpt.len() as u32;
+        cmpt[8..12].copy_from_slice(&total.to_le_bytes());
+
+        let tmp = std::env::temp_dir().join("earth_rs_cmpt_nested");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("建临时目录");
+        std::fs::write(tmp.join("mix.cmpt"), &cmpt).expect("写 cmpt");
+        let tileset = r#"{
+            "asset": {"version": "1.0"},
+            "root": {
+                "boundingVolume": {"sphere": [0, 0, 0, 10000000]},
+                "geometricError": 0,
+                "content": {"uri": "mix.cmpt"}
+            }
+        }"#;
+        std::fs::write(tmp.join("tileset.json"), tileset).expect("写 tileset.json");
+
+        let loaded = load_tileset(&tmp).expect("加载成功");
+        assert!(
+            loaded.stats.errors.is_empty(),
+            "cmpt 内嵌 pnts 与 b3dm 都应加载成功：{:?}",
+            loaded.stats.errors
+        );
+        // 场景里应有 pnts 节点（说明 pnts 被递归处理了）。
+        let has_pnts = loaded.scene.nodes().iter().any(|(_, n)| n.name == "pnts");
+        assert!(has_pnts, "cmpt 内嵌的 pnts 应被加载为点云节点");
     }
 
     /// pnts 也能通过 `load_tileset`（一次性加载）加载。
