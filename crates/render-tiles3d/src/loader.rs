@@ -133,20 +133,10 @@ pub fn load_content_to_scene(
         }
         b"i3dm" => {
             let c = i3dm::parse(&bytes).map_err(|e| e.to_string())?;
-            let inst = c.first_instance.unwrap_or(i3dm::Instance {
-                position: [0.0, 0.0, 0.0],
-                scale: 1.0,
-            });
-            let rtc = c.rtc_center.unwrap_or([0.0, 0.0, 0.0]);
-            let t = DVec3::new(
-                inst.position[0] + rtc[0],
-                inst.position[1] + rtc[1],
-                inst.position[2] + rtc[2],
-            );
-            let world = transform * glam::DMat4::from_translation(t);
             let gltf = render_gltf::load_glb(&c.gltf_glb, path.parent())
                 .map_err(|e| format!("gltf: {e}"))?;
-            merge_scene(gltf.scene, gltf.resources, scene, resources, parent, world);
+            // **N 个实例**：资源只合并一次（几何共享），每个实例复制一份节点。
+            merge_instances(&c, &gltf, scene, resources, parent, transform);
         }
         b"cmpt" => {
             let (_, tiles) = cmpt::parse(&bytes).map_err(|e| e.to_string())?;
@@ -332,21 +322,9 @@ fn load_content(
         }
         b"i3dm" => {
             let c = i3dm::parse(&bytes).map_err(|e| e.to_string())?;
-            // **仅取第一个实例**（渲染器没有实例化，见 i3dm.rs 文档）。
-            let inst = c.first_instance.unwrap_or(i3dm::Instance {
-                position: [0.0, 0.0, 0.0],
-                scale: 1.0,
-            });
-            let rtc = c.rtc_center.unwrap_or([0.0, 0.0, 0.0]);
-            let t = DVec3::new(
-                inst.position[0] + rtc[0],
-                inst.position[1] + rtc[1],
-                inst.position[2] + rtc[2],
-            );
-            let world = transform * glam::DMat4::from_translation(t);
             let gltf = render_gltf::load_glb(&c.gltf_glb, path.parent())
                 .map_err(|e| format!("gltf: {e}"))?;
-            merge_scene(gltf.scene, gltf.resources, scene, resources, parent, world);
+            merge_instances(&c, &gltf, scene, resources, parent, transform);
             Ok(())
         }
         b"cmpt" => {
@@ -377,6 +355,15 @@ fn load_content(
                 parent,
                 transform,
             );
+            Ok(())
+        }
+        b"pnts" => {
+            // 点云（与 `load_content_to_scene` 的 pnts 分支一致）。
+            let c = pnts::parse(&bytes).map_err(|e| e.to_string())?;
+            let rtc = c.rtc_center.unwrap_or([0.0, 0.0, 0.0]);
+            let world =
+                transform * glam::DMat4::from_translation(DVec3::new(rtc[0], rtc[1], rtc[2]));
+            add_point_cloud(&c, scene, resources, parent, world);
             Ok(())
         }
         _ => Err(format!(
@@ -481,23 +468,81 @@ fn merge_scene(
     parent: render_core::Handle,
     transform: glam::DMat4,
 ) {
-    // 建立旧句柄 → 新句柄的映射。
+    let geo_map = merge_resources(&gltf_resources, resources);
+    merge_nodes(&gltf_scene, &geo_map, scene, resources, parent, transform);
+}
+
+/// i3dm 的**多实例**合并：资源一次 + 每实例一份节点。
+///
+/// # 为什么这样做（而不是 GPU instancing）
+///
+/// 渲染器还没有 instance buffer（`render-scene` 的 draw 带
+/// `instances: u32` 但顶点着色器没有实例变换）。这里用「**复制节点**
+/// 共享几何」的方式——每个实例一个 `Node`、`local_transform` 不同，
+/// 几何（材质/顶点/纹理）是同一份。
+///
+/// 代价：每实例一次 draw call（几十个实例没问题，几十万个会卡）。
+/// GPU instancing 是后话（要动顶点布局/着色器）。
+///
+/// 每个实例的变换 = 父瓦片累积变换 × 平移(实例位置 + RTC) × 缩放(实例缩放)。
+fn merge_instances(
+    c: &i3dm::Contents,
+    gltf: &render_gltf::LoadedGltf,
+    scene: &mut Scene,
+    resources: &mut render_core::Resources,
+    parent: render_core::Handle,
+    transform: glam::DMat4,
+) {
+    let geo_map = merge_resources(&gltf.resources, resources);
+
+    // 没有实例数据时按「一个默认实例」画（与旧行为一致）。
+    let rtc = c.rtc_center.unwrap_or([0.0, 0.0, 0.0]);
+    let fallback;
+    let instances: &[i3dm::Instance] = if c.instances.is_empty() {
+        fallback = [i3dm::Instance {
+            position: [0.0, 0.0, 0.0],
+            scale: 1.0,
+        }];
+        &fallback
+    } else {
+        &c.instances
+    };
+
+    for inst in instances {
+        let t = glam::DVec3::new(
+            inst.position[0] + rtc[0],
+            inst.position[1] + rtc[1],
+            inst.position[2] + rtc[2],
+        );
+        let s = inst.scale;
+        let m = transform
+            * glam::DMat4::from_translation(t)
+            * glam::DMat4::from_scale(glam::DVec3::splat(s));
+        merge_nodes(&gltf.scene, &geo_map, scene, resources, parent, m);
+    }
+}
+
+/// 把 gltf 的**资源**（纹理/材质/几何）并入目标资源池。
+///
+/// 返回「源几何句柄 → 目标几何句柄」的映射（节点复制时要用）。
+/// **资源只合并一次**——i3dm 的 N 个实例共享同一份几何，只有节点不同。
+fn merge_resources(
+    gltf_resources: &render_core::Resources,
+    resources: &mut render_core::Resources,
+) -> HashMap<render_core::Handle, render_core::Handle> {
     let mut mat_map: HashMap<render_core::Handle, render_core::Handle> = HashMap::new();
     let mut tex_map: HashMap<render_core::Handle, render_core::Handle> = HashMap::new();
 
-    // 纹理先入池（几何会引用它们）。
     for (h, t) in gltf_resources.textures_iter() {
         let nh = resources.add_texture(t.clone());
         tex_map.insert(h, nh);
     }
 
-    // 材质。
     for (h, m) in gltf_resources.materials() {
         let nh = resources.add_material(*m);
         mat_map.insert(h, nh);
     }
 
-    // 几何：重映射材质与纹理句柄。
     let mut geo_map: HashMap<render_core::Handle, render_core::Handle> = HashMap::new();
     for (h, g) in gltf_resources.geometries() {
         let mut g2 = g.clone();
@@ -507,16 +552,29 @@ fn merge_scene(
             geo_map.insert(h, nh);
         }
     }
+    geo_map
+}
 
-    // 节点：遍历 gltf 场景，把带几何的节点加到 parent 下（带偏移）。
+/// 按 `geo_map` 把 gltf 场景的**节点**复制到目标场景的 `parent` 下。
+///
+/// **不重建资源**——几何/材质/纹理共享（由 `merge_resources` 一次性
+/// 合并）。i3dm 的 N 个实例就是「同一份 geo_map + N 次 merge_nodes」。
+fn merge_nodes(
+    gltf_scene: &Scene,
+    geo_map: &HashMap<render_core::Handle, render_core::Handle>,
+    scene: &mut Scene,
+    resources: &render_core::Resources,
+    parent: render_core::Handle,
+    transform: glam::DMat4,
+) {
     let mut visited = std::collections::HashSet::new();
     let root = gltf_scene.root();
     let ctx = CopyCtx {
         dst_resources: resources,
-        geo_map: &geo_map,
+        geo_map,
     };
     copy_nodes(
-        &gltf_scene,
+        gltf_scene,
         root,
         scene,
         parent,
@@ -594,5 +652,66 @@ fn copy_nodes(
             ctx,
             visited,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tiles3d_dir() -> &'static str {
+        concat!(env!("CARGO_MANIFEST_DIR"), "/../../web/tiles3d")
+    }
+
+    /// **i3dm 的 N 个实例**：每个实例一份节点（共享几何）。
+    ///
+    /// `web/tiles3d/instanced.i3dm` 有 3 个实例（位置不同）。
+    /// 加载后场景里应有 3 个**空节点**（瓦片 transform）各带几何子树
+    /// ——即 3 组实例的平移各不相同。
+    #[test]
+    fn i3dm多个实例都建了节点() {
+        let loaded = load_tileset(std::path::Path::new(tiles3d_dir())).expect("加载成功");
+        let root = loaded.scene.root();
+        let r = loaded.scene.get(root).expect("root");
+        // 实例容器 = 无 payload、有 children、平移非零的节点。
+        // 变异验证要求：**3 个 i3dm 瓦片 × 3 实例 = 9 个实例容器**。
+        // （早先用 >=3 的阈值 → 「每瓦片只取第一个实例」的变异也通过，
+        // 抓不住。改成 >= 9。）
+        let mut has_inst = 0;
+        for &c in &r.children {
+            if let Some(n) = loaded.scene.get(c) {
+                // 空节点（无 payload、有 children）且平移非零 → 实例容器。
+                if n.payload.is_none() && !n.children.is_empty() {
+                    let t = n.local_transform.w_axis;
+                    if t.x != 0.0 || t.y != 0.0 || t.z != 0.0 {
+                        has_inst += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            has_inst >= 9,
+            "3 个 i3dm 瓦片 × 3 个实例 = 9 个实例节点，实际找到 {has_inst} 个"
+        );
+    }
+
+    /// pnts 也能通过 `load_tileset`（一次性加载）加载。
+    #[test]
+    fn pnts能通过load_tileset加载() {
+        let loaded = load_tileset(std::path::Path::new(tiles3d_dir())).expect("加载成功");
+        // 无错误（之前 cloud.pnts 会报「不认识的 magic」）。
+        assert!(
+            loaded.stats.errors.is_empty(),
+            "不应有加载错误，实际 {:?}",
+            loaded.stats.errors
+        );
+        // 场景里有点云节点（name == "pnts"）。
+        let n = loaded
+            .scene
+            .nodes()
+            .iter()
+            .filter(|(_, n)| n.name == "pnts")
+            .count();
+        assert_eq!(n, 1, "应有一个点云节点");
     }
 }

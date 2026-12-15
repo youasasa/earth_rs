@@ -25,15 +25,22 @@
 //! 2. feature table 有 instancing 字段：`POSITION` / `SCALE` / `ROTATION`
 //!    等 —— **每个实例一个平移/旋转/缩放**
 //!
-//! # **我们目前不渲染实例化**
+//! # 实例化：**复制节点**（不是 GPU instancing）
 //!
 //! 3D Tiles 的 i3dm 要求把同一个 gltf 模型按 feature table 里的
-//! 每个实例变换画 N 次。我们的渲染器**还没有实例化支持**
-//! （`render-scene` 里没有 instance buffer）。
+//! 每个实例变换画 N 次。
 //!
-//! 所以这里：**能解析出结构与实例数，但只取「第一个实例」的变换**
-//! （或者干脆不画）—— 由上层决定。**不假装支持完全实例化**。
-//! 这写进 `lib.rs` 的「未支持」清单。
+//! 渲染器**还没有 instance buffer**（`render-scene` 的 draw 带
+//! `instances: u32` 但顶点着色器没有实例变换）。所以这里的做法是：
+//!
+//! - 解析出**全部实例**（`instances: Vec<Instance>`，位置 + 缩放）
+//! - 加载层（`loader::merge_instances`）：**资源合并一次（几何共享）+
+//!   每个实例复制一份节点**（`local_transform` 不同）
+//!
+//! 代价：每实例一次 draw call（几十个没问题，几十万个会卡）。
+//! GPU instancing 仍写在 `lib.rs` 的「未支持」清单里。
+//!
+//! **旋转**（`NORMAL_UP` / `NORMAL_RIGHT`）仍不解析——只用位置 + 缩放。
 
 use thiserror::Error;
 
@@ -107,8 +114,14 @@ pub struct Contents {
     pub batch_table_json: String,
     /// **gltf 字节流**（`gltf_format == 1` 时是 GLB）。
     pub gltf_glb: Vec<u8>,
-    /// 实例数量（`BATCH_LENGTH`）。
+    /// 实例数量（`INSTANCES_LENGTH`；兼容旧写法 `BATCH_LENGTH`）。
     pub instance_count: usize,
+    /// **全部实例的变换**（位置 + 缩放）。
+    ///
+    /// 早先只解析了第一个（`first_instance`）——现在全部解析，
+    /// 由加载层按实例复制节点（几何共享，见 `loader` 的 i3dm 分支）。
+    /// `first_instance` 保留（兼容旧调用方）。
+    pub instances: Vec<Instance>,
     /// 第一个实例的变换（若能从 feature table 里解析出来）。
     pub first_instance: Option<Instance>,
     /// `RTC_CENTER`（若有）。
@@ -175,7 +188,8 @@ pub fn parse(bytes: &[u8]) -> Result<Contents, I3dmError> {
     let gltf = bytes[pos..pos + gltf_len].to_vec();
 
     let ft_json_str = String::from_utf8_lossy(ft_json).into_owned();
-    let (instance_count, first_instance, rtc_center) = parse_feature_table(&ft_json_str, ft_bin);
+    let (instance_count, instances, first_instance, rtc_center) =
+        parse_feature_table(&ft_json_str, ft_bin);
 
     Ok(Contents {
         header,
@@ -183,6 +197,7 @@ pub fn parse(bytes: &[u8]) -> Result<Contents, I3dmError> {
         batch_table_json: String::from_utf8_lossy(bt_json).into_owned(),
         gltf_glb: gltf,
         instance_count,
+        instances,
         first_instance,
         rtc_center,
     })
@@ -199,16 +214,23 @@ pub fn parse(bytes: &[u8]) -> Result<Contents, I3dmError> {
 ///
 /// 注：真实文件里 `byteOffset` 不一定从 0 开始，见 `feature_table_json`
 /// 里的 `"POSITION":{"byteOffset":N}`。这里读 JSON 里的 offset。
-fn parse_feature_table(json: &str, bin: &[u8]) -> (usize, Option<Instance>, Option<[f64; 3]>) {
+fn parse_feature_table(
+    json: &str,
+    bin: &[u8],
+) -> (usize, Vec<Instance>, Option<Instance>, Option<[f64; 3]>) {
     let mut count = 0usize;
-    let mut first = None;
     let mut rtc = None;
 
     let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else {
-        return (0, None, None);
+        return (0, Vec::new(), None, None);
     };
 
-    if let Some(n) = v.get("BATCH_LENGTH").and_then(|x| x.as_u64()) {
+    // **实例数字段是 `INSTANCES_LENGTH`**（3D Tiles 1.0 规范）。
+    // 早先读的是 `BATCH_LENGTH`（b3dm 的字段）→ 真实 i3dm 上恒为 0。
+    // 两者都认：`INSTANCES_LENGTH` 优先。
+    if let Some(n) = v.get("INSTANCES_LENGTH").and_then(|x| x.as_u64()) {
+        count = n as usize;
+    } else if let Some(n) = v.get("BATCH_LENGTH").and_then(|x| x.as_u64()) {
         count = n as usize;
     }
 
@@ -223,31 +245,76 @@ fn parse_feature_table(json: &str, bin: &[u8]) -> (usize, Option<Instance>, Opti
         ]);
     }
 
-    // POSITION：{"byteOffset": N}
+    // POSITION：{"byteOffset": N}，`count` 个 `[f32;3]`。
     let pos_off = v
         .get("POSITION")
         .and_then(|x| x.get("byteOffset"))
         .and_then(|x| x.as_u64())
         .unwrap_or(0) as usize;
-    if bin.len() >= pos_off + 12 {
-        let f = |o: usize| f32::from_le_bytes(bin[o..o + 4].try_into().expect("4 字节")) as f64;
-        let p = [f(pos_off), f(pos_off + 4), f(pos_off + 8)];
 
-        // SCALE 同理。
-        let scale_off = v
-            .get("SCALE")
-            .and_then(|x| x.get("byteOffset"))
-            .and_then(|x| x.as_u64());
-        let scale = match scale_off {
-            Some(o) if (o as usize) + 4 <= bin.len() => {
-                f32::from_le_bytes(bin[o as usize..o as usize + 4].try_into().expect("4 字节"))
-                    as f64
-            }
-            _ => 1.0,
+    // SCALE：同位置序列，`count` 个 f32（缺省 1.0）。
+    let scale_off = v
+        .get("SCALE")
+        .and_then(|x| x.get("byteOffset"))
+        .and_then(|x| x.as_u64())
+        .map(|o| o as usize);
+
+    let f32_at = |o: usize| -> Option<f64> {
+        if o + 4 <= bin.len() {
+            Some(f32::from_le_bytes(bin[o..o + 4].try_into().expect("4 字节")) as f64)
+        } else {
+            None
+        }
+    };
+
+    let mut instances = Vec::with_capacity(count);
+    for i in 0..count {
+        let o = pos_off + i * 12;
+        let (Some(x), Some(y), Some(z)) = (f32_at(o), f32_at(o + 4), f32_at(o + 8)) else {
+            break;
         };
-
-        first = Some(Instance { position: p, scale });
+        let scale = scale_off.and_then(|s| f32_at(s + i * 4)).unwrap_or(1.0);
+        instances.push(Instance {
+            position: [x, y, z],
+            scale,
+        });
+    }
+    // `INSTANCES_LENGTH` 没写但 POSITION 有数据时：按能读到的个数算。
+    if count == 0 {
+        count = instances.len();
     }
 
-    (count, first, rtc)
+    let first = instances.first().copied();
+    (count, instances, first, rtc)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// **全部实例都解析出来**（不只是第一个）。
+    ///
+    /// 用仓库里真实的 `web/tiles3d/instanced.i3dm`（3 个实例）。
+    #[test]
+    fn 解析全部实例() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../web/tiles3d/instanced.i3dm"
+        );
+        let bytes = std::fs::read(path).expect("fixture 存在");
+        let c = parse(&bytes).expect("解析 i3dm");
+        assert_eq!(c.instance_count, 3, "INSTANCES_LENGTH=3");
+        assert_eq!(c.instances.len(), 3, "应解析出 3 个实例");
+        // 3 个位置各不相同（不是复制同一个）。
+        assert!(
+            (c.instances[0].position[0] - c.instances[1].position[0]).abs() > 1.0,
+            "第 0/1 个实例的位置应不同"
+        );
+        assert!(
+            (c.instances[1].position[0] - c.instances[2].position[0]).abs() > 1.0,
+            "第 1/2 个实例的位置应不同"
+        );
+        // first_instance 还在（兼容旧调用方）。
+        assert!(c.first_instance.is_some());
+    }
 }
