@@ -56,6 +56,22 @@ pub struct Tileset {
 }
 
 impl Tileset {
+    /// **metadata schema**（tileset 的 `schema`，若没有则从
+    /// `extensions.3DTILES_metadata` 里找 `schema`）。
+    ///
+    /// 3D Tiles 1.1：schema 在 tileset 顶层 `schema`；扩展形式在
+    /// `extensions.3DTILES_metadata.schema`。
+    pub fn metadata_schema(&self) -> crate::metadata::Schema {
+        let v = if self.schema.is_null() {
+            self.metadata_extension()
+                .get("schema")
+                .unwrap_or(&serde_json::Value::Null)
+        } else {
+            &self.schema
+        };
+        crate::metadata::Schema::from_json(v)
+    }
+
     /// **tileset 级的元数据**（`extensions.3DTILES_metadata` 或 1.1 的
     /// `schema` + metadata）。没有则 Null。
     pub fn metadata_extension(&self) -> &serde_json::Value {
@@ -120,6 +136,13 @@ pub struct Tile {
     /// 瓦片的 `extensions`（如 `3DTILES_metadata` 的 group）。
     #[serde(default)]
     pub extensions: serde_json::Value,
+    /// **`3DTILES_implicit_tiling`** 扩展（3D Tiles 1.1，仅在 tileset 的 root 上）。
+    ///
+    /// 形态：`extensions.3DTILES_implicit_tiling` 或 1.1 的 `tile.implicitTiling`
+    /// （Cesium：`hasExtension(tileJson, "3DTILES_implicit_tiling") ? ... : tileJson.implicitTiling`，
+    /// Cesium.js 191639）。
+    #[serde(default)]
+    pub implicit_tiling: serde_json::Value,
     /// **瓦片标识**（由 `assign_ids` 填写）。
     ///
     /// # 为什么需要
@@ -153,6 +176,36 @@ impl Tile {
 }
 
 impl Tile {
+    /// 瓦片的**元数据实体**（`metadata` 或 `extensions.3DTILES_metadata`）。
+    ///
+    /// 对齐 Cesium 的 `findTileMetadata`（187483）：
+    /// `hasExtension(tileHeader, "3DTILES_metadata") ? tileHeader.extensions["3DTILES_metadata"] : tileHeader.metadata`。
+    pub fn metadata_entity(&self) -> Option<crate::metadata::Entity> {
+        let v = self.extensions.get("3DTILES_metadata").or_else(|| {
+            if self.metadata.is_null() {
+                None
+            } else {
+                Some(&self.metadata)
+            }
+        })?;
+        crate::metadata::Entity::from_json(v)
+    }
+
+    /// 取 `3DTILES_implicit_tiling`（`extensions` 或 1.1 的 `implicitTiling`）。
+    ///
+    /// 对齐 Cesium 的 `ImplicitTileset` 构造：
+    /// `hasExtension(tileJson, "3DTILES_implicit_tiling") ? tileJson.extensions["3DTILES_implicit_tiling"] : tileJson.implicitTiling`。
+    pub fn implicit_tiling(&self) -> Option<crate::implicit::ImplicitTiling> {
+        let ext = self.extensions.get("3DTILES_implicit_tiling").or_else(|| {
+            if self.implicit_tiling.is_null() {
+                None
+            } else {
+                Some(&self.implicit_tiling)
+            }
+        })?;
+        crate::implicit::ImplicitTiling::from_json(ext)
+    }
+
     /// 有效的 refine 方式（缺省 `ADD`）。
     ///
     /// 3D Tiles 规范：`refine` 省略时默认 **`ADD`**。
@@ -221,6 +274,13 @@ pub struct BoundingVolume {
     pub region: Option<Vec<f64>>,
     /// 包围球：中心(3) + 半径(1)。
     pub sphere: Option<Vec<f64>>,
+    /// 扩展（如 `3DTILES_bounding_volume_S2`）。
+    ///
+    /// 3D Tiles 1.1 的 S2 包围体：`extensions["3DTILES_bounding_volume_S2"] =
+    /// { "token": "...", "minimumHeight": ..., "maximumHeight": ... }`
+    /// （对齐 Cesium 的 `TileBoundingS2Cell`）。
+    #[serde(default)]
+    pub extensions: serde_json::Value,
 }
 
 /// 内容引用。
@@ -239,6 +299,29 @@ pub struct Content {
 }
 
 impl BoundingVolume {
+    /// 取 `3DTILES_bounding_volume_S2` 扩展参数（没有则 None）。
+    ///
+    /// 字段形态：`{ "token": "89c25", "minimumHeight": 0, "maximumHeight": 100 }`
+    /// （`minimumHeight` / `maximumHeight` 缺省 0，对齐 Cesium 的
+    /// `TileBoundingS2Cell` 构造）。
+    pub fn s2_extension(&self) -> Option<crate::s2::BoundingVolumeS2> {
+        let ext = self.extensions.get("3DTILES_bounding_volume_S2")?;
+        let token = ext.get("token").and_then(|v| v.as_str())?;
+        let minimum_height = ext
+            .get("minimumHeight")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        let maximum_height = ext
+            .get("maximumHeight")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        Some(crate::s2::BoundingVolumeS2::new(
+            token,
+            minimum_height,
+            maximum_height,
+        ))
+    }
+
     /// 带**瓦片累积变换**的包围球（Cesium 的做法）。
     ///
     /// Cesium 在 `Cesium3DTile.prototype.createBoundingVolume(boundingVolumeHeader,
@@ -252,7 +335,7 @@ impl BoundingVolume {
     pub fn to_sphere_with(
         &self,
         transform: glam::DMat4,
-        to_ecef: impl Fn(f64, f64, f64) -> [f64; 3],
+        to_ecef: impl Fn(f64, f64, f64) -> [f64; 3] + Copy,
     ) -> Option<([f64; 3], f64)> {
         let (c, r) = self.to_sphere(to_ecef)?;
         // 中心：乘 transform（平移 + 旋转 + 缩放都生效）。
@@ -285,8 +368,17 @@ impl BoundingVolume {
     /// 瓦片坐标、相机）都是 **ECEF 米**。不转换就没法比大小。
     pub fn to_sphere(
         &self,
-        to_ecef: impl Fn(f64, f64, f64) -> [f64; 3],
+        to_ecef: impl Fn(f64, f64, f64) -> [f64; 3] + Copy,
     ) -> Option<([f64; 3], f64)> {
+        // 0. **`3DTILES_bounding_volume_S2`** 扩展（优先于 box/region/sphere）。
+        //    Cesium：`hasExtension(boundingVolumeHeader, "3DTILES_bounding_volume_S2")`
+        //    → `new TileBoundingS2Cell(...)`（Cesium.js 190274）。
+        if let Some(s2) = self.s2_extension()
+            && let Some(sphere) = s2.to_sphere(to_ecef)
+        {
+            return Some(sphere);
+        }
+
         // 1. sphere：直接用。
         if let Some(s) = &self.sphere
             && s.len() == 4
@@ -336,6 +428,142 @@ fn dist(a: [f64; 3], b: [f64; 3]) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **端到端**：tileset 的 `schema` + 瓦片 `metadata` → 查询属性/语义。
+    ///
+    /// 对齐 Cesium：schema 在 tileset 顶层，tile 的 metadata 按 class 引用它。
+    #[test]
+    fn 端到端metadata查询() {
+        let json = r#"{
+            "asset": {"version": "1.1"},
+            "schema": {
+                "classes": {
+                    "building": {
+                        "properties": {
+                            "height": {"type": "SCALAR", "componentType": "FLOAT32", "semantic": "HEIGHT"},
+                            "name": {"type": "STRING", "default": "unnamed"}
+                        }
+                    }
+                }
+            },
+            "root": {
+                "boundingVolume": {"sphere": [0, 0, 0, 100]},
+                "geometricError": 10,
+                "metadata": {"class": "building", "properties": {"height": 12.5}}
+            }
+        }"#;
+        let ts: Tileset = serde_json::from_str(json).expect("反序列化");
+        let schema = ts.metadata_schema();
+        let root = ts.root.as_ref().expect("root");
+        let entity = root.metadata_entity().expect("root 有 metadata");
+        assert_eq!(
+            entity.get_property(&schema, "height"),
+            Some(serde_json::json!(12.5))
+        );
+        assert_eq!(
+            entity.get_property_by_semantic(&schema, "HEIGHT"),
+            Some(serde_json::json!(12.5))
+        );
+        assert_eq!(
+            entity.get_property(&schema, "name"),
+            Some(serde_json::json!("unnamed"))
+        );
+    }
+
+    /// **`3DTILES_implicit_tiling`**：tileset 的 root 上有这个扩展 → `implicit_tiling()` 能取到。
+    ///
+    /// 对齐 Cesium `ImplicitTileset`：`extensions["3DTILES_implicit_tiling"]`
+    /// 或 1.1 的 `implicitTiling`。
+    #[test]
+    fn 解析implicit_tiling扩展在瓦片上() {
+        let json = r#"{
+            "boundingVolume": {
+                "extensions": {
+                    "3DTILES_bounding_volume_S2": { "token": "89c25", "minimumHeight": 0, "maximumHeight": 100 }
+                }
+            },
+            "geometricError": 1000,
+            "extensions": {
+                "3DTILES_implicit_tiling": {
+                    "subdivisionScheme": "QUADTREE",
+                    "subtreeLevels": 2,
+                    "maximumLevel": 5,
+                    "subtrees": { "uri": "{level}/{x}/{y}.subtree" },
+                    "content": { "uri": "{level}/{x}/{y}.b3dm" }
+                }
+            }
+        }"#;
+        let tile: Tile = serde_json::from_str(json).expect("反序列化");
+        let imp = tile.implicit_tiling().expect("implicit_tiling 应存在");
+        assert_eq!(imp.subtree_levels, 2);
+        assert_eq!(imp.maximum_level, 5);
+        assert_eq!(imp.subtree_uri, "{level}/{x}/{y}.subtree");
+    }
+
+    /// **`3DTILES_bounding_volume_S2`**：从 JSON 解析 + `to_sphere` 走 S2 分支。
+    ///
+    /// token `"89c25"`（level 8, face 4）→ 中心在约 (-10.8°, -3.1°)。
+    /// 断言 `to_sphere` 返回的球心在 WGS84 表面附近（因为 S2 解析成功；
+    /// 若没解析 → 返回 None → 这里会 panic）。
+    #[test]
+    fn 解析s2包围体扩展() {
+        let json = r#"{
+            "boundingVolume": {
+                "extensions": {
+                    "3DTILES_bounding_volume_S2": {
+                        "token": "89c25",
+                        "minimumHeight": 0.0,
+                        "maximumHeight": 100.0
+                    }
+                }
+            }
+        }"#;
+        let tile: Tile = serde_json::from_str(json).expect("反序列化");
+        let s2 = tile.bounding_volume.s2_extension().expect("S2 扩展");
+        assert_eq!(s2.token, "89c25");
+        assert_eq!(s2.minimum_height, 0.0);
+        assert_eq!(s2.maximum_height, 100.0);
+
+        let (c, r) = tile
+            .bounding_volume
+            .to_sphere(crate::wgs84::geodetic_to_ecef)
+            .expect("S2 应能算出包围球");
+        assert!(r > 0.0);
+        // 球心到原点 ≈ WGS84 半径（± 一点）。
+        let d = (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt();
+        assert!(
+            d > 6.0e6 && d < 6.5e6,
+            "S2 包围球心应在 WGS84 附近，实际 {d}"
+        );
+    }
+
+    /// S2 的 token 不合法 → `s2_extension` 返回 None（不 panic），
+    /// `to_sphere` 应该接着试别的（这里是 None，因为没有 box/region/sphere）。
+    #[test]
+    fn s2_token不合法回退() {
+        let json = r#"{
+            "boundingVolume": {
+                "extensions": {
+                    "3DTILES_bounding_volume_S2": { "token": "zzz" }
+                }
+            }
+        }"#;
+        let tile: Tile = serde_json::from_str(json).expect("反序列化");
+        let s2 = tile
+            .bounding_volume
+            .s2_extension()
+            .expect("有 token 字符串");
+        assert!(
+            s2.to_sphere(crate::wgs84::geodetic_to_ecef).is_none(),
+            "非法 token 应 None"
+        );
+        // 没有 box/region/sphere → to_sphere 也应 None。
+        assert!(
+            tile.bounding_volume
+                .to_sphere(crate::wgs84::geodetic_to_ecef)
+                .is_none()
+        );
+    }
 
     /// **`3DTILES_metadata`**：tileset 的 `extensions.3DTILES_metadata`、
     /// 瓦片的 `metadata`、内容的 `metadata` 都进数据模型。

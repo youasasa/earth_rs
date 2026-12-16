@@ -37,8 +37,17 @@
 //!   点大小按 Cesium 的衰减公式 `min(geometricError/depth * depthMultiplier,
 //!   maxSize)`；颜色走**顶点色**
 //! - **`3DTILES_multiple_contents`**：瓦片的 `contents`（多个内容）都加载
-//! - **`3DTILES_metadata`**：tileset / tile / content 的 metadata 进数据模型
-//!   （解析不丢；styling 语义未做）
+//! - **`3DTILES_metadata`**：tileset / tile / content 的 metadata 进数据模型；
+//!   **语义处理**（[`metadata`]：schema/class/属性查询/default 回退/语义查询/
+//!   继承链）+ **styling**（[`styling`]：`show` / `color` 表达式、
+//!   `conditions`、CSS 颜色、`color()`）
+//! - **3D Tiles 1.1 `3DTILES_implicit_tiling`**（[`implicit`]）：解析
+//!   `subdivisionScheme` / `subtreeLevels` / `maximumLevel` / subtree URI 模板；
+//!   `TileCoords` 的 Morton / tile_index / child / subtree_coords（对齐 Cesium）；
+//!   解析 subtree JSON + 可用性位流（tile / content / childSubtree；
+//!   `bitstream` / `constant` / `bufferViews`）；URI 模板替换
+//! - **`3DTILES_bounding_volume_S2`**（[`s2`]）：token→cellId、level、
+//!   Hilbert、cell 中心/顶点/保守包围球；`BoundingVolume::to_sphere` 优先走 S2
 //! - **`viewerRequestVolume`**：相机不在该体积内 → 瓦片不可见、不细化
 //!   （Cesium 的 `isVisible = _visible && _inRequestVolume`）
 //! - **boundingVolume 应用瓦片 transform**（Cesium 的 `computedTransform`：
@@ -52,21 +61,27 @@
 //! - 「子瓦片没加载就回退画父」（见 [`lod::traverse`] 的 `TileStatus`）
 //!
 //! **未支持**（明确记录，不假装有）：
-//! - i3dm 的 **GPU instancing**（现在是复制节点共享几何——几十个实例
-//!   没问题，几十万个会卡；渲染器没有 instance buffer）
-//! - `viewerRequestVolume`
-//! - 其他扩展（`3DTILES_metadata` 等）
-//! - pnts 的 `BATCH_ID` / batch table（点云属性，暂不解析）
+//! - **`3DTILES_implicit_tiling` 的「展开成瓦片树」**：解析/可用性查询已做，
+//!   但把 implicit 展开成 `Tile` 树交给 LOD 遍历还没接（需要读 subtree +
+//!   生成 boundingVolume；Cesium 的 `deriveBoundingVolume`）
+//! - **`3DTILES_metadata` 的 styling 全量**：只做了 `show`/`color`（表达式 /
+//!   conditions / color()），`pointSize` / `label*` / `distanceDisplayCondition`
+//!   等字段未解析（解析不报错，但不会用）
+//! - **`3DTILES_boundary_volume_cylinder`** 等其余扩展
 
 #![deny(missing_docs)]
 
 pub mod b3dm;
 pub mod cmpt;
 pub mod i3dm;
+pub mod implicit;
 pub mod loader;
 pub mod lod;
+pub mod metadata;
 pub mod pnts;
+pub mod s2;
 pub mod scheduler;
+pub mod styling;
 pub mod tileset;
 
 pub use loader::{
