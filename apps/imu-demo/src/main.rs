@@ -256,12 +256,7 @@ impl ImuSource {
                 .as_secs_f64()
                 .clamp(0.0, 0.5);
             self.last_sample = now;
-            // **带符号**的倾角（from_accel_signed）：保留「板子翻没翻面」，
-            // 否则积分器会把刚翻过去的板子按最短弧拽回来 → 永远翻不过去。
-            let accel_quat = imu::Quat::from_accel_signed(acc[0], acc[1], acc[2]);
-            if let Some(aq) = accel_quat {
-                self.pose = self.integrator.step(gyro, aq, dt_sample);
-            }
+            self.pose = self.integrator.step(gyro, acc, dt_sample);
             self.last_acc = acc;
             self.last_gyro = gyro;
         }

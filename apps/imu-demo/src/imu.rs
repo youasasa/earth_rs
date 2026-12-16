@@ -14,11 +14,13 @@
 //! | `gyro[2]` | 绕 Z 轴角速度 (`gz`) | °/s | 同上 |
 //!
 //! `ACC 0.00 0.00 1.00 | GYRO 0.00 0.00 0.00` 就是**平放且静止**：
-//! 加速度只有 Z 轴有 1g，角速度全 0。加速度计测的是**比力**
-//! （静止时指向「上」），所以 `acĉ` 就是传感器坐标系里的向上方向，
-//! 与单位是 g 还是 m/s² 无关（[`Quat::from_accel`] 会先归一化）。
-//! 真机若读到 `az≈-0.93`，说明芯片是**朝下焊/朝下放**的（比力在
-//! 本地 -Z），板面依然水平；按 `C` 键可把当前姿态设为基准。
+//! 加速度只有 Z 轴有 1g，角速度全 0。
+//!
+//! **实测固件的 ACC 是「重力矢量」方向**（与 MPU-6050 芯片内部
+//! 加速度寄存器的符号一致）：平放在桌面时它读到 `ACC ≈ (0,0,-0.93)`
+//! （z 为负）。而渲染里的「上」= 世界 +Y，所以传感器的向上方向是
+//! **-acc**（[`Quat::from_accel`] 用 `up = -acĉ`）。只有这样才能让
+//! 「板子平放」在画面上正好是板面水平。
 //!
 //! 另外兼容（便于在无硬件时测试）：
 //!
@@ -120,11 +122,12 @@ impl Quat {
         if !g.is_finite() || g < 1e-6 {
             return None;
         }
-        // 「向上」= 归一化的 acc（比力方向）。**不要取负号**：取负号
-        // 相当于认为固件输出重力矢量，会把 `ACC 0 0 1` 的平放状态
-        // 判成「本地 -Z 朝上」，本地 Z 被转到世界 -Y（板面翻过来），
-        // 五条钉住 `q·acĉ=Y` 的测试会一起变红。
-        let up = [ax / g, ay / g, az / g];
+        // 「向上」= **-acc 归一化**。固件输出的是**重力矢量**方向
+        // （COM6 实测：板子平放在桌面时 ACC≈(0.03,-0.02,-0.93)，
+        // 即本地 -Z），而「上」是它的反方向。把 acc 方向直接当成上，
+        // 平放时本地 +Z（板子朝下的那一面）会被当成朝上，画面里的
+        // 板子就竖起来/翻过去了。
+        let up = [-ax / g, -ay / g, -az / g];
         // 构造 q，使 **q · up = 世界 +Y**（把传感器的「上」转到世界的「上」）。
         // 最短弧：轴 = up × Y，角 = acos(up·Y)。
         let dot = up[1].clamp(-1.0, 1.0);
@@ -147,30 +150,7 @@ impl Quat {
     }
 }
 
-impl Quat {
-    /// **带符号的**加速度倾角：不做最短弧的「翻面消除」。
-    ///
-    /// `from_accel` 用最短弧把 `up` 转到世界 +Y，但 `up=(0,0,-1)` 与
-    /// `(0,0,+1)` 的最短弧都落到「板面水平」——**区分不了板子是朝上
-    /// 还是朝下**。积分器若拿它当校正目标，板子被甩翻（up 从 +Y 转到
-    /// -Y）后会立刻被拽回 +Y（翻回去）→ 看起来「怎么都翻不过来」。
-    ///
-    /// 这个版本：up 在世界 Y 上的分量为正 → 最短弧（同 `from_accel`）；
-    /// 为负 → 绕 X 再转 180°，使 `q·up = -Y`（保留翻转）。
-    pub fn from_accel_signed(ax: f64, ay: f64, az: f64) -> Option<Quat> {
-        let q = Quat::from_accel(ax, ay, az)?;
-        let g = (ax * ax + ay * ay + az * az).sqrt();
-        let up = [ax / g, ay / g, az / g];
-        let up_world = q.to_glam() * glam::DVec3::new(up[0], up[1], up[2]);
-        if up_world.y >= 0.0 {
-            return Some(q);
-        }
-        // 绕世界 X 转 180°：世界向量 (x,y,z) → (x,-y,-z)，即
-        // 四元数左乘 (0,1,0,0)。
-        let flip = Quat::new(0.0, 1.0, 0.0, 0.0);
-        Some(mul(flip, q).normalized().unwrap_or(q))
-    }
-}
+impl Quat {}
 
 /// 四元数乘法（公开给 main.rs 的校准用）。
 pub fn mul_quat(a: Quat, b: Quat) -> Quat {
@@ -310,12 +290,12 @@ pub struct GyroIntegrator {
     last: std::time::Instant,
     /// 每度/秒对应的原始读数（LSB/(°/s)）；**已是 °/s 就传 1.0**。
     pub lsb_per_dps: f64,
-    /// 运动时的衰减系数（每秒把姿态拉回加速度计倾角的比例，0..1）。
-    pub correction: f64,
-    /// 静止（死区内）时的衰减系数，要比 `correction` 大得多。
-    pub rest_correction: f64,
-    /// 角速度死区（°/s）：三轴绝对值都小于它就当静止。
-    pub deadband_dps: f64,
+    /// Mahony 比例增益 `Kp`：把估计重力与实测重力的叉积误差按此比例反馈到角速度。
+    pub kp: f64,
+    /// Mahony 积分增益 `Ki`：累积叉积误差估计陀螺零偏（整定后长期不漂）。
+    pub ki: f64,
+    /// 积分误差累计（估计陀螺零偏用，弧度/秒）。
+    e_int: [f64; 3],
     /// 是否已经用第一帧加速度计对齐过（首次直接跳到绝对姿态）。
     ///
     /// # 为什么需要
@@ -333,9 +313,12 @@ impl GyroIntegrator {
             attitude: Quat::IDENTITY,
             last: std::time::Instant::now(),
             lsb_per_dps: if lsb_per_dps > 0.0 { lsb_per_dps } else { 1.0 },
-            correction: 0.02,
-            rest_correction: 4.0,
-            deadband_dps: 3.0,
+            // 经典 Mahony 参数（X-IMU / Adafruit_AHRS / MotionCal 的 IMUupdate）：
+            // Kp=2.0, Ki=0.005。Kp 越大越快相信加速度计（甩动时会过冲），
+            // Ki 越大越快吃掉零偏（太小会慢漂）。每采样步用 `dt` 缩放。
+            kp: 2.0,
+            ki: 0.005,
+            e_int: [0.0; 3],
             initialized: false,
         }
     }
@@ -343,84 +326,66 @@ impl GyroIntegrator {
     /// 每帧调用：喂最新陀螺仪读数（3 轴，°/s 或 LSB）与加速度计倾角，
     /// 返回 **平滑后的姿态**（世界坐标系）。
     ///
-    /// `dt` 是距上次调用的秒数。`accel_quat` 是加速度计算的绝对倾角
-    /// （给 [`GyroIntegrator::correction`] 做衰减目标）。
-    pub fn step(&mut self, gyro: [f64; 3], accel_quat: Quat, dt: f64) -> Quat {
+    /// `dt` 是距上次调用的秒数。`accel_raw` 是原始加速度计读数
+    /// （单位 g，**重力矢量方向**，与串口 ACC 一致）。
+    pub fn step(&mut self, gyro: [f64; 3], accel_raw: [f64; 3], dt: f64) -> Quat {
         if !self.initialized {
             // 第一帧：直接用加速度计给出的绝对姿态（立刻对齐，不慢慢漂）。
             self.initialized = true;
-            self.attitude = accel_quat;
-            return accel_quat;
+            if let Some(q) = Quat::from_accel(accel_raw[0], accel_raw[1], accel_raw[2]) {
+                self.attitude = q;
+            }
+            return self.attitude;
         }
         let _ = self.last;
         self.last = std::time::Instant::now();
         // 帧间隔可能 > 0.1s（截图模式/无头/卡顿时），陀螺仪 °/s × 真实
         // 间隔才是正确的积分量；上限放到 0.5s 防止长时间停顿一次跳太远。
         let dt = dt.clamp(0.0, 0.5);
-        // 换算成 °/s（固件已给 °/s 时 k=1.0，读数原样使用）。
+        // 换算成 °/s（固件已给 °/s 时 k=1.0）→ 弧度/秒。
         let k = self.lsb_per_dps;
-        let rate = [gyro[0] / k, gyro[1] / k, gyro[2] / k];
-        let at_rest = rate.iter().all(|v| v.abs() < self.deadband_dps);
-        if at_rest {
-            // 静止：零偏不积分；加速度计可信时以 4/s 收敛到它的倾角。
-            // 同样要过「可信」判定：静止时被猛烈晃动，加速度读数会
-            // 远超 1g（含运动加速度），此时不能把板子拉歪。
-            let up_now = self.attitude.to_glam() * glam::DVec3::Z;
-            let up_acc = accel_quat.to_glam() * glam::DVec3::Z;
-            let trust = up_now.dot(up_acc).clamp(-1.0, 1.0);
-            if trust > 0.9 {
-                // 静止：每次采样以 20% 权重拉回加速度计倾角（几帧内收敛）。
-                let a = 0.2_f64.max(self.rest_correction * dt).clamp(0.0, 1.0);
-                self.attitude = nlerp(self.attitude, accel_quat, a);
-            }
-            return self.attitude;
+        let mut g = [gyro[0] / k, gyro[1] / k, gyro[2] / k].map(f64::to_radians);
+        // **Mahony 互补滤波**（X-IMU / MotionCal / Adafruit_AHRS 的
+        // `IMUupdate`，6 轴无磁力计版）：
+        //
+        //   1. 由当前四元数算出「估计的重力方向在世界系」→ 转回机体系
+        //      v = 世界 Y 在机体系的表示（加速度计测的是重力加速度方向，
+        //      静止时就是 -世界Y 的比力；固件输出重力矢量则同向）。
+        //   2. 实测重力方向 a = normalize(acc)（与之前约定一致，用 -acc 当「上」）。
+        //   3. 误差 e = a × v（机体系），比例项 Kp·e 直接修正角速度；
+        //      积分项 Ki·∫e dt 估计陀螺零偏并扣掉。
+        //
+        // 与「直接用最短弧四元数 nlerp」的区别：误差是**连续的修正量**，
+        // 不会在加速度计瞬时被甩动污染时把姿态猛拽走；静止时积分项把
+        // 零偏吃掉（COM6 的 +1.3/+1.8 °/s 不需要死区也在几秒内收敛）。
+        let q = self.attitude;
+        // 估计的「向上」在机体系：v = q⁻¹ · (0,1,0)。
+        let up_world = glam::DVec3::Y;
+        let v = (q.to_glam().conjugate() * up_world).as_vec3();
+        // 实测「向上」= -acc 归一化（固件输出重力矢量，向上是它的反方向）。
+        let (ax, ay, az) = (accel_raw[0], accel_raw[1], accel_raw[2]);
+        let norm = (ax * ax + ay * ay + az * az).sqrt();
+        if norm < 1e-6 {
+            return q;
         }
-        // 角速度（°/s）→ 弧度/秒 → 这一帧转过的四元数增量。
-        let (gx, gy, gz) = (rate[0], rate[1], rate[2]);
-        let half = 0.5 * dt;
-        let dq = Quat::new(
-            1.0,
-            gx.to_radians() * half,
-            gy.to_radians() * half,
-            gz.to_radians() * half,
-        );
-        // 传感器坐标系里的旋转增量：attitude = attitude * dq
-        // （先做 dq 再姿态；四元数乘法顺序按 Hamilton：q_new = q * dq）。
-        let integrated = mul(self.attitude, dq).normalized().unwrap_or(self.attitude);
-        // **只有加速度计可信时才往它拉**：`accel_quat` 必须和当前姿态的
-        // 「上」方向一致（点积 > 0.9，角度 < 25°）。板子被甩动时加速度
-        // 计测到的是「重力 + 运动加速度」，算出来的倾角是错的；此前把
-        // 它按 `correction` 每帧拉过去，板子会被猛地拽成竖的——实测
-        // 一次甩动让 Z 轴从 (0,+1,0) 掉到 (0,-1,0)（翻面）。
-        let up_now = self.attitude.to_glam() * glam::DVec3::Z;
-        let up_acc = accel_quat.to_glam() * glam::DVec3::Z;
-        let trust = up_now.dot(up_acc).clamp(-1.0, 1.0);
-        // 运动：陀螺仪积分主导；只有加速度计与当前姿态一致（trust>0.9）
-        // 时才按很小的权重拉一点（防止长时间积分漂移）。不一致说明
-        // 板子在甩动、acc 含运动加速度 → 纯积分。
-        if trust > 0.9 {
-            let a = self.correction.clamp(0.0, 1.0);
-            let blended = nlerp(integrated, accel_quat, a);
-            self.attitude = blended;
-            blended
-        } else {
-            self.attitude = integrated;
-            integrated
+        let a = glam::DVec3::new(-ax / norm, -ay / norm, -az / norm);
+        // 叉积误差 e = a × v。
+        let e = a.cross(glam::DVec3::new(v.x as f64, v.y as f64, v.z as f64));
+        // 积分误差累计（限幅防积分饱和）。
+        for i in 0..3 {
+            self.e_int[i] = (self.e_int[i] + e[i] * dt).clamp(-0.5, 0.5);
         }
+        // 角速度修正：g += Kp·e + Ki·∫e。
+        for i in 0..3 {
+            g[i] += self.kp * e[i] + self.ki * self.e_int[i];
+        }
+        // 积分四元数：dq = 0.5·dt·(0, g) ⊗ q（机体系角速度 → 左乘）。
+        let (gx, gy, gz) = (g[0], g[1], g[2]);
+        let dq = Quat::new(1.0, gx * 0.5 * dt, gy * 0.5 * dt, gz * 0.5 * dt);
+        let integrated = mul(dq, q).normalized().unwrap_or(q);
+        self.attitude = integrated;
+        integrated
     }
-}
-
-/// 四元数球面线性插值（简化为 nlerp：先线性后归一化，够用）。
-fn nlerp(a: Quat, b: Quat, t: f64) -> Quat {
-    let t = t.clamp(0.0, 1.0);
-    Quat::new(
-        a.w + (b.w - a.w) * t,
-        a.x + (b.x - a.x) * t,
-        a.y + (b.y - a.y) * t,
-        a.z + (b.z - a.z) * t,
-    )
-    .normalized()
-    .unwrap_or(a)
 }
 
 /// 姿态四元数 → 三个轴（传感器本地 X/Y/Z）在世界坐标里的方向。
@@ -513,32 +478,86 @@ mod tests {
         assert!(parse_line("0,0,90").is_some(), "3 个数应被识别为欧拉角");
     }
 
-    /// 加速度计：芯片平放（0,0,+1g，Z 朝上）→ **最终姿态 q** 应把
-    /// 传感器的「上」（+Z）映射到世界 +Y（`q·Z == Y`）——这样立方体
-    /// 才是正放的（这就是渲染要的效果）。
+    /// **加速度计 = 重力矢量方向**：平放（桌面、Z 轴竖直）时固件输出
+    /// `ACC ≈ (0,0,-1g)`（COM6 实测 `az≈-0.93`）→ `-acc` 指向世界 +Y。
+    /// 所以 `a,0,0,-1` 的最终姿态应把传感器的「上」（本地 -Z 方向，
+    /// 也就是板子朝上的那一面）映射到世界 +Y。
     #[test]
     fn 解析加速度行() {
-        let q = parse_line("a,0,0,1").expect("加速计");
+        let q = parse_line("a,0,0,-1").expect("加速计");
+        // 向上 = -acĉ = 本地 +Z → 本地 +Z 映射到世界 +Y（板面水平）
         let up_world = q.to_glam() * glam::DVec3::Z;
         assert!(
             (up_world - glam::DVec3::Y).length() < 1e-9,
-            "平放时传感器 Z 应映射到世界 Y：{up_world:?}"
+            "平放时本地 +Z 应映射到世界 Y：{up_world:?}"
         );
     }
 
-    /// **任意安装朝向**：from_accel 把 `acc` 方向转到世界 +Y。
-    /// 三个不同朝向（Z 朝上 / Y 朝上 / X 朝上）都应让 `q·acĉ = Y`。
+    /// **任意安装朝向**：from_accel 把「向上」(-acc) 转到世界 +Y。
+    /// 三种朝向（Z 朝下 / Y 朝下 / X 朝下平放）都应让 `q·(-acĉ) = Y`。
     #[test]
     fn 任意安装朝向都对齐到世界y() {
-        for acc in [[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]] {
+        for acc in [[0.0, 0.0, -1.0], [0.0, -1.0, 0.0], [-1.0, 0.0, 0.0]] {
             let q = Quat::from_accel(acc[0], acc[1], acc[2]).expect("姿态");
-            let a = glam::DVec3::new(acc[0], acc[1], acc[2]).normalize();
-            let got = q.to_glam() * a;
+            let up = -glam::DVec3::new(acc[0], acc[1], acc[2]).normalize();
+            let got = q.to_glam() * up;
             assert!(
                 (got - glam::DVec3::Y).length() < 1e-9,
-                "acc={acc:?} 应转到世界 Y，实际 {got:?}"
+                "acc={acc:?} 应把 -acc 转到世界 Y，实际 {got:?}"
             );
         }
+    }
+
+    /// **真实读数（COM6 平放）**：`ACC 0.03 -0.02 -0.93`（z 为负 = 重力方向）。
+    /// 验证：
+    /// 1. `q·(-acĉ) = 世界 Y`——板子朝上的那面朝世界向上；
+    /// 2. 本地 Z 轴（板子薄轴）与世界 Y 平行（仅差符号）→ 板面水平，
+    ///    屏幕上看到的是平放的板子，而不是竖着的。
+    #[test]
+    fn 真实读数对齐到世界y() {
+        let q = parse_line("ACC 0.03 -0.02 -0.93 | GYRO 1.3 1.8 -0.05").expect("解析真实行");
+        let up = -glam::DVec3::new(0.03, -0.02, -0.93).normalize();
+        let got = q.to_glam() * up;
+        assert!(
+            (got - glam::DVec3::Y).length() < 1e-9,
+            "真实读数应把 -acc 转到世界 Y，实际 {got:?}"
+        );
+        let z = axes_world(q)[2];
+        assert!(
+            z[1].abs() > 0.999,
+            "板面应水平（本地 Z 与世界 Y 平行）：{z:?}"
+        );
+        // 模长 1（合法四元数）。
+        let n = (q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z).sqrt();
+        assert!((n - 1.0).abs() < 1e-9, "模长应为 1：{n}");
+    }
+
+    /// **平放**（`ACC 0 0 -1`：Z 朝下平放）→ 板子水平、X 轴朝世界 +X。
+    ///
+    /// 物理语义：`-acc` = 本地 +Z 朝上，映射到世界 +Y；
+    /// X 轴在水平面内保持朝世界 +X。
+    #[test]
+    fn 平放时立方体正放() {
+        let q = parse_line("ACC 0.00 0.00 -1.00 | GYRO 0.00 0.00 0.00").expect("平放行应能解析");
+        let ax = axes_world(q);
+        // X 轴朝世界 +X
+        assert!(
+            (ax[0][0] - 1.0).abs() < 1e-6 && ax[0][1].abs() < 1e-6,
+            "X 轴应朝世界 +X：{:?}",
+            ax[0]
+        );
+        // 朝上那面（本地 +Z）→ 世界 +Y（板面水平）
+        assert!(
+            (ax[2][1] - 1.0).abs() < 1e-6 && ax[2][0].abs() < 1e-6,
+            "本地 Z 应朝世界 +Y（板面水平）：{:?}",
+            ax[2]
+        );
+        // Y 轴在水平面内（世界 Y 分量为 0）
+        assert!(
+            ax[1][1].abs() < 1e-6,
+            "Y 轴应在水平面内（世界 Y 分量为 0）：{:?}",
+            ax[1]
+        );
     }
 
     /// DemoImu 会转：dt 推进后姿态改变（绕 Y 转 90° 时 X 指到 ±Z）。
@@ -570,15 +589,16 @@ mod tests {
     /// 只取加速度部分（倾角）；`split_acc_gyro` 两者都能拆出来。
     #[test]
     fn 解析acc_gyro行() {
-        let q = parse_line("ACC 0.12 -0.03 9.81 | GYRO 1.5 -2.0 0.3").expect("acc/gyro 行");
-        // 加速度近似平放（0,0,1g 归一化）→ 传感器 Z（上）映射到世界 Y。
-        let up = q.to_glam() * glam::DVec3::Z;
+        // 平放（Z 朝下，z 为负）→ 朝上的面(-Z)朝世界 Y。
+        let q = parse_line("ACC 0.12 -0.03 -9.81 | GYRO 1.5 -2.0 0.3").expect("acc/gyro 行");
+        let up = -glam::DVec3::new(0.12, -0.03, -9.81).normalize();
+        let got = q.to_glam() * up;
         assert!(
-            (up - glam::DVec3::Y).length() < 0.1,
-            "平放时传感器 Z 应 ≈ 世界 Y：{up:?}"
+            (got - glam::DVec3::Y).length() < 0.1,
+            "平放时 -acc 应 ≈ 世界 Y：{got:?}"
         );
-        let (a, g) = split_acc_gyro("ACC 0.12 -0.03 9.81 | GYRO 1.5 -2.0 0.3").unwrap();
-        assert!((a[0] - 0.12).abs() < 1e-9 && (a[2] - 9.81).abs() < 1e-9);
+        let (a, g) = split_acc_gyro("ACC 0.12 -0.03 -9.81 | GYRO 1.5 -2.0 0.3").unwrap();
+        assert!((a[0] - 0.12).abs() < 1e-9 && (a[2] + 9.81).abs() < 1e-9);
         assert!((g[0] - 1.5).abs() < 1e-9 && (g[2] - 0.3).abs() < 1e-9);
         // 行不完整 → None
         assert!(parse_line("ACC 0.1 0.2 | GYRO 1 2 3").is_none());
@@ -591,12 +611,13 @@ mod tests {
     #[test]
     fn 陀螺仪积分转90度() {
         let mut integ = GyroIntegrator::new(1.0);
-        integ.correction = 0.0; // 只看积分，不被加速度计拉回
+        integ.kp = 0.0; // 只看积分，不被加速度计拉回
+        integ.ki = 0.0;
         let accel = Quat::IDENTITY;
         // 60 帧，每帧 1/60 s，绕 Z 轴 90°/s。
-        let mut q = integ.attitude;
-        for _ in 0..60 {
-            q = integ.step([0.0, 0.0, 90.0], accel, 1.0 / 60.0);
+        let mut q = integ.step([0.0, 0.0, 90.0], [0.0, 0.0, -1.0], 1.0 / 60.0);
+        for _ in 0..59 {
+            q = integ.step([0.0, 0.0, 90.0], [0.0, 0.0, -1.0], 1.0 / 60.0);
         }
         // 姿态把世界 X 转过去应 ≈ Y（±15%）。
         let v = q.to_glam() * glam::DVec3::X;
@@ -604,59 +625,6 @@ mod tests {
         // 相对初始姿态测转角：v0 与 v 的夹角约 90°。
         let cos = v0.normalize().dot(v.normalize());
         assert!(cos.abs() < 0.25, "应转过 ≈90°（cos 应 ≈0）：cos={cos}");
-    }
-
-    /// **真实读数（COM6 实测）**：`ACC -0.33 -0.86 -0.34 | GYRO ...`。
-    ///
-    /// 这是 STM32 当前静止时的真实输出（2026-12-17 实测）：最大分量
-    /// 在 **-Y**，说明板子是竖着放的（不是 Z 朝上）。验证：
-    /// `parse_line` 能读出来，且姿态满足 **`q · acĉ ≈ 世界 Y`**——
-    /// 「把传感器的向上转到世界向上」。
-    ///
-    /// 这是「任意安装朝向都对齐到世界 Y」的硬判据：如果实现错了
-    /// （例如假设 Z 朝上），`q·acĉ` 就不会等于 Y。
-    #[test]
-    fn 真实读数对齐到世界y() {
-        let line = "ACC -0.33 -0.86 -0.34 | GYRO 3.89 3.20 0.69";
-        let q = parse_line(line).expect("解析真实行");
-        let a = glam::DVec3::new(-0.33, -0.86, -0.34).normalize();
-        let got = q.to_glam() * a;
-        assert!(
-            (got - glam::DVec3::Y).length() < 1e-9,
-            "真实读数应把 acc 方向转到世界 Y，实际 {got:?}"
-        );
-        // 模长 1（合法四元数）。
-        let n = (q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z).sqrt();
-        assert!((n - 1.0).abs() < 1e-9, "模长应为 1：{n}");
-    }
-
-    /// **平放**（`ACC 0 0 1`：Z 朝上）→ 立方体正放。
-    ///
-    /// 物理语义：传感器的「上」（+Z）要映射到世界的「上」（+Y）——
-    /// `q·Z = +Y`。X 轴在水平面内保持朝世界 +X。
-    /// （立方体是各向对称的，Y/Z 互换不改变「看起来正放」。
-    #[test]
-    fn 平放时立方体正放() {
-        let q = parse_line("ACC 0.00 0.00 1.00 | GYRO 0.00 0.00 0.00").expect("平放行应能解析");
-        let ax = axes_world(q);
-        // X 轴朝世界 +X
-        assert!(
-            (ax[0][0] - 1.0).abs() < 1e-6 && ax[0][1].abs() < 1e-6,
-            "X 轴应朝世界 +X：{:?}",
-            ax[0]
-        );
-        // Z 轴（传感器的上）→ 世界 +Y
-        assert!(
-            (ax[2][1] - 1.0).abs() < 1e-6 && ax[2][0].abs() < 1e-6,
-            "Z 轴应朝世界 +Y（上）：{:?}",
-            ax[2]
-        );
-        // Y 轴在水平面内（世界 Y 分量为 0）
-        assert!(
-            ax[1][1].abs() < 1e-6,
-            "Y 轴应在水平面内（世界 Y 分量为 0）：{:?}",
-            ax[1]
-        );
     }
 
     /// 不认识的行 → None（不 panic）。
@@ -687,27 +655,36 @@ mod tests {
         );
     }
 
-    /// **GYRO 单位是 °/s**：死区抑制静止零偏，真运动照常积分。
+    /// **陀螺零偏被 Mahony 积分项逐步吃掉**（对标 Ki=0.005 的经典实现）。
     ///
-    /// COM6 实测静止零偏 `+1.33 +1.76 -0.05` °/s。若直接积分，
-    /// 10 秒会自转 ~22°；有了死区，10 秒后旋转矩阵应**几乎不变**。
-    /// 判据：本地 Z 轴（板面法线）与世界 +Y 的夹角 < 1°。
+    /// COM6 实测静止零偏 `+1.33 +1.76 -0.05` °/s。裸积分 10 秒会自转 ~22°。
+    /// Mahony：比例项（Kp=2）把叉积误差反馈成修正角速度，积分项
+    /// （Ki=0.005）在几秒内把这几个 °/s 的零偏估出来并扣掉。判据：
+    /// 前 5 秒收敛期漂移 < 3°，后 5 秒 < 1° 且明显小于前段。
     #[test]
     fn 静止零偏不会让旋转矩阵自转() {
-        let accel = Quat::from_accel(0.05, -0.02, -0.93).expect("平放");
+        let raw = [0.05, -0.02, -0.93];
         let mut integ = GyroIntegrator::new(1.0); // °/s
-        let q0 = integ.step([1.33, 1.76, -0.05], accel, 1.0 / 60.0);
+        let q0 = integ.step([1.33, 1.76, -0.05], raw, 1.0 / 60.0);
         let mut q = q0;
-        for _ in 0..600 {
-            q = integ.step([1.33, 1.76, -0.05], accel, 1.0 / 60.0);
+        for _ in 0..300 {
+            q = integ.step([1.33, 1.76, -0.05], raw, 1.0 / 60.0);
         }
-        // 判据是「旋转矩阵不变」：比较 10 秒前后**本地 Z 轴**的方向，
-        // 而不是要求它绝对竖直——真机 acc 有 0.05g 横向分量，本身就
-        // 带约 3.3° 的轻微倾斜（那是真实姿态，不是零偏漂移）。
-        let z0 = glam::DVec3::from_array(axes_world(q0)[2]);
-        let z1 = glam::DVec3::from_array(axes_world(q)[2]);
-        let drift = z0.dot(z1).clamp(-1.0, 1.0).acos().to_degrees();
-        assert!(drift < 0.2, "静止 10s 姿态不应漂移，实际转过 {drift:.2}°");
+        let q5 = q;
+        for _ in 0..300 {
+            q = integ.step([1.33, 1.76, -0.05], raw, 1.0 / 60.0);
+        }
+        let angle = |a: Quat, b: Quat| {
+            let za = glam::DVec3::from_array(axes_world(a)[2]);
+            let zb = glam::DVec3::from_array(axes_world(b)[2]);
+            za.dot(zb).clamp(-1.0, 1.0).acos().to_degrees()
+        };
+        let first5 = angle(q0, q5);
+        let last5 = angle(q5, q);
+        assert!(
+            first5 < 3.0 && last5 < 1.0 && last5 < first5,
+            "零偏应被积分项逐步吃掉：前 5s {first5:.2}°，后 5s {last5:.2}°"
+        );
     }
 
     /// **°/s 的角速度真的改变旋转矩阵**：`GYRO 0 0 90` 持续 1 秒
@@ -716,13 +693,13 @@ mod tests {
     fn 度每秒角速度积分出旋转矩阵变化() {
         let (_, gyro) = split_acc_gyro("ACC 0 0 1 | GYRO 0 0 90").expect("解析");
         assert_eq!(gyro, [0.0, 0.0, 90.0], "gyro 单位就是 °/s，不需要再除系数");
-        let accel = Quat::from_accel(0.0, 0.0, 1.0).expect("平放");
         let mut integ = GyroIntegrator::new(1.0);
-        integ.correction = 0.0;
-        let q0 = integ.step(gyro, accel, 1.0 / 60.0);
+        integ.kp = 0.0;
+        integ.ki = 0.0;
+        let q0 = integ.step(gyro, [0.0, 0.0, -1.0], 1.0 / 60.0);
         let mut q = q0;
         for _ in 0..59 {
-            q = integ.step(gyro, accel, 1.0 / 60.0);
+            q = integ.step(gyro, [0.0, 0.0, -1.0], 1.0 / 60.0);
         }
         let v0 = glam::DVec3::from_array(axes_world(q0)[0]);
         let v1 = glam::DVec3::from_array(axes_world(q)[0]);
