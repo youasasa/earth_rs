@@ -56,6 +56,34 @@ pub struct Tileset {
 }
 
 impl Tileset {
+    /// **`3DTILES_content_gltf`**：glTF 扩展声明（`extensionsUsed` / `extensionsRequired`）。
+    ///
+    /// 对齐 Cesium `isGltfExtensionUsed` / `isGltfExtensionRequired`（195809）：
+    /// tileset 的 `extensions["3DTILES_content_gltf"]` 里声明的 glTF 扩展名。
+    pub fn gltf_extension_used(&self, name: &str) -> bool {
+        self.extensions
+            .get("3DTILES_content_gltf")
+            .and_then(|g| g.get("extensionsUsed"))
+            .and_then(|a| a.as_array())
+            .map(|arr| arr.iter().any(|x| x.as_str() == Some(name)))
+            .unwrap_or(false)
+    }
+
+    /// **`3DTILES_content_gltf`** 的 `extensionsRequired` 里有没有 `name`。
+    ///
+    /// 对齐 Cesium `isGltfExtensionRequired`（195822）：只有 used 为真才看 required。
+    pub fn gltf_extension_required(&self, name: &str) -> bool {
+        if !self.gltf_extension_used(name) {
+            return false;
+        }
+        self.extensions
+            .get("3DTILES_content_gltf")
+            .and_then(|g| g.get("extensionsRequired"))
+            .and_then(|a| a.as_array())
+            .map(|arr| arr.iter().any(|x| x.as_str() == Some(name)))
+            .unwrap_or(false)
+    }
+
     /// **metadata schema**（tileset 的 `schema`，若没有则从
     /// `extensions.3DTILES_metadata` 里找 `schema`）。
     ///
@@ -322,6 +350,59 @@ impl BoundingVolume {
         ))
     }
 
+    /// **`3DTILES_bounding_volume_cylinder`** 扩展（3D Tiles 1.1 的圆柱包围体）。
+    ///
+    /// 字段（对齐 Cesium `getCylinderShape`，Cesium.js 252182）：
+    /// ```json
+    /// { "minRadius": 0, "maxRadius": 100, "height": 50,
+    ///   "minAngle": -3.14, "maxAngle": 3.14,          // 可选（缺省 ±π）
+    ///   "translation": [x, y, z],                     // 可选（缺省 `[0,0,0]`）
+    ///   "rotation": [x, y, z, w] }                    // 可选（缺省 `[0,0,0,1]`）
+    /// ```
+    ///
+    /// 返回 `(中心 ECEF, 半径)` 的保守包围球由 [`Self::to_sphere`] 算。
+    /// 这里返回一个 `(translation, maxRadius, height)` 的解析结果。
+    pub fn cylinder_extension(&self) -> Option<CylinderVolume> {
+        let ext = self.extensions.get("3DTILES_bounding_volume_cylinder")?;
+        let min_radius = ext.get("minRadius").and_then(|v| v.as_f64())?;
+        let max_radius = ext.get("maxRadius").and_then(|v| v.as_f64())?;
+        let height = ext.get("height").and_then(|v| v.as_f64())?;
+        let translation = match ext.get("translation").and_then(|v| v.as_array()) {
+            Some(a) if a.len() == 3 => [
+                a[0].as_f64().unwrap_or(0.0),
+                a[1].as_f64().unwrap_or(0.0),
+                a[2].as_f64().unwrap_or(0.0),
+            ],
+            _ => [0.0, 0.0, 0.0],
+        };
+        let min_angle = ext
+            .get("minAngle")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(-std::f64::consts::PI);
+        let max_angle = ext
+            .get("maxAngle")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(std::f64::consts::PI);
+        let rotation = match ext.get("rotation").and_then(|v| v.as_array()) {
+            Some(a) if a.len() == 4 => [
+                a[0].as_f64().unwrap_or(0.0),
+                a[1].as_f64().unwrap_or(0.0),
+                a[2].as_f64().unwrap_or(0.0),
+                a[3].as_f64().unwrap_or(1.0),
+            ],
+            _ => [0.0, 0.0, 0.0, 1.0],
+        };
+        Some(CylinderVolume {
+            min_radius,
+            max_radius,
+            height,
+            min_angle,
+            max_angle,
+            translation,
+            rotation,
+        })
+    }
+
     /// 带**瓦片累积变换**的包围球（Cesium 的做法）。
     ///
     /// Cesium 在 `Cesium3DTile.prototype.createBoundingVolume(boundingVolumeHeader,
@@ -377,6 +458,15 @@ impl BoundingVolume {
             && let Some(sphere) = s2.to_sphere(to_ecef)
         {
             return Some(sphere);
+        }
+
+        // 0.1 **`3DTILES_bounding_volume_cylinder`**（3D Tiles 1.1）：
+        //     保守包围球 = 圆柱（translation 中心 + maxRadius + height 圆柱）。
+        //     半径 = sqrt(maxRadius² + (height/2)²)（覆盖整个圆柱，忽略 minAngle/
+        //     maxAngle 的扇区裁剪——保守）。
+        if let Some(c) = self.cylinder_extension() {
+            let r = (c.max_radius * c.max_radius + (c.height * 0.5) * (c.height * 0.5)).sqrt();
+            return Some((c.translation, r));
         }
 
         // 1. sphere：直接用。
@@ -565,6 +655,79 @@ mod tests {
         );
     }
 
+    /// **`3DTILES_content_gltf`**：glTF 扩展声明（used / required）。
+    #[test]
+    fn 解析content_gltf扩展() {
+        let json = r#"{
+            "asset": {"version": "1.1"},
+            "extensions": {
+                "3DTILES_content_gltf": {
+                    "extensionsUsed": ["KHR_draco_mesh_compression", "KHR_materials_unlit"],
+                    "extensionsRequired": ["KHR_draco_mesh_compression"]
+                }
+            }
+        }"#;
+        let ts: Tileset = serde_json::from_str(json).expect("反序列化");
+        assert!(ts.gltf_extension_used("KHR_draco_mesh_compression"));
+        assert!(ts.gltf_extension_used("KHR_materials_unlit"));
+        assert!(!ts.gltf_extension_used("NOPE"));
+        assert!(ts.gltf_extension_required("KHR_draco_mesh_compression"));
+        assert!(
+            !ts.gltf_extension_required("KHR_materials_unlit"),
+            "used 但未 required"
+        );
+        assert!(!ts.gltf_extension_required("NOPE"));
+        // Cesium 语义：`isGltfExtensionRequired` 先看 used（`195822`：if (this.isGltfExtensionUsed(name)) ...）
+        // → 一个在 required 里但**不在 used 里**的名字应返回 false。
+        let json2 = r#"{
+            "extensions": {
+                "3DTILES_content_gltf": {
+                    "extensionsUsed": [],
+                    "extensionsRequired": ["KHR_draco_mesh_compression"]
+                }
+            }
+        }"#;
+        let ts2: Tileset = serde_json::from_str(json2).expect("反序列化");
+        assert!(
+            !ts2.gltf_extension_required("KHR_draco_mesh_compression"),
+            "required 里但 used 里没有 → Cesium 返回 false"
+        );
+    }
+
+    /// **`3DTILES_bounding_volume_cylinder`**（3D Tiles 1.1 圆柱包围体）：
+    /// 解析扩展 + `to_sphere` 走 cylinder 分支。
+    ///
+    /// 圆柱：minRadius 0, maxRadius 100, height 200 → 保守球半径 =
+    /// sqrt(100² + 100²) = 141.42，中心 = translation。
+    #[test]
+    fn 解析cylinder包围体扩展() {
+        let json = r#"{
+            "boundingVolume": {
+                "extensions": {
+                    "3DTILES_bounding_volume_cylinder": {
+                        "minRadius": 0, "maxRadius": 100, "height": 200,
+                        "translation": [1000, 2000, 3000]
+                    }
+                }
+            }
+        }"#;
+        let tile: Tile = serde_json::from_str(json).expect("反序列化");
+        let cyl = tile.bounding_volume.cylinder_extension().expect("cylinder");
+        assert_eq!(cyl.max_radius, 100.0);
+        assert_eq!(cyl.height, 200.0);
+        assert_eq!(cyl.translation, [1000.0, 2000.0, 3000.0]);
+        assert_eq!(cyl.min_angle, -std::f64::consts::PI, "缺省 minAngle=-π");
+        assert_eq!(cyl.max_angle, std::f64::consts::PI, "缺省 maxAngle=π");
+        // to_sphere 走 cylinder 分支 → 中心=translation，半径=sqrt(100² + 100²)
+        let (c, r) = tile
+            .bounding_volume
+            .to_sphere(crate::wgs84::geodetic_to_ecef)
+            .expect("球");
+        assert_eq!(c, [1000.0, 2000.0, 3000.0]);
+        let expect = (100.0f64 * 100.0 + 100.0 * 100.0).sqrt();
+        assert!((r - expect).abs() < 1e-6, "半径应 {expect}，实际 {r}");
+    }
+
     /// **`3DTILES_metadata`**：tileset 的 `extensions.3DTILES_metadata`、
     /// 瓦片的 `metadata`、内容的 `metadata` 都进数据模型。
     ///
@@ -734,4 +897,25 @@ mod tests {
         let bv = BoundingVolume::default();
         assert!(bv.to_sphere(|_, _, _| [0.0; 3]).is_none());
     }
+}
+
+/// **`3DTILES_bounding_volume_cylinder`** 的解析结果（3D Tiles 1.1）。
+///
+/// 对齐 Cesium `getCylinderShape`（Cesium.js 252182）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CylinderVolume {
+    /// 内半径（`minRadius`）。
+    pub min_radius: f64,
+    /// 外半径（`maxRadius`）。
+    pub max_radius: f64,
+    /// 高度（`height`，沿 z 轴）。
+    pub height: f64,
+    /// 起始角（`minAngle`，缺省 -π）。
+    pub min_angle: f64,
+    /// 终止角（`maxAngle`，缺省 π）。
+    pub max_angle: f64,
+    /// 平移（`translation`，缺省 `[0,0,0]`）。
+    pub translation: [f64; 3],
+    /// 旋转四元数（`rotation`，缺省 `[0,0,0,1]`）。
+    pub rotation: [f64; 4],
 }

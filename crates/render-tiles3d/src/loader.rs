@@ -67,6 +67,9 @@ pub enum LoadError {
         /// 原因。
         reason: String,
     },
+    /// implicit tiling 展开失败（3D Tiles 1.1）。
+    #[error("implicit tiling 失败：{0}")]
+    Implicit(String),
 }
 
 /// 加载结果。
@@ -156,6 +159,17 @@ pub fn load_tileset(dir: &Path) -> Result<LoadedTileset, LoadError> {
 
     let root = tileset.root.as_ref().ok_or(LoadError::NoRoot)?;
 
+    // **3D Tiles 1.1 implicit tiling**：root 上有 `3DTILES_implicit_tiling`
+    // → 读 subtree 展开成 Tile 树，再走普通加载路径（Cesium 的
+    // `Implicit3DTileContent` 也是把展开结果当普通 tile 用）。
+    let expanded_storage;
+    let root: &Tile = if root.implicit_tiling().is_some() {
+        expanded_storage = expand_implicit_tileset(dir, root)?;
+        &expanded_storage
+    } else {
+        root
+    };
+
     let mut scene = Scene::new();
     let mut resources = render_core::Resources::new();
     let mut stats = Stats::default();
@@ -176,6 +190,55 @@ pub fn load_tileset(dir: &Path) -> Result<LoadedTileset, LoadError> {
         resources,
         stats,
     })
+}
+
+/// 加载 implicit tiling 的 tileset（3D Tiles 1.1）：展开成 Tile 树后返回。
+///
+/// - `root` 上有 `3DTILES_implicit_tiling` 扩展
+/// - 按 subtree URI 读 `.subtree` 文件（`dir` 相对路径），
+///   用 [`crate::implicit::expand_to_tiles`] 展开成 `Tile` 树
+/// - 展开失败 → 返回 `LoadError::Implicit`
+///
+/// 对齐 Cesium `Implicit3DTileContent`（读 subtree + deriveBoundingVolume）。
+pub fn expand_implicit_tileset(dir: &Path, root: &Tile) -> Result<Tile, LoadError> {
+    let Some(implicit) = root.implicit_tiling() else {
+        return Err(LoadError::Implicit("root 没有 implicit_tiling 扩展".into()));
+    };
+    if !implicit.is_valid() {
+        return Err(LoadError::Implicit("implicit_tiling 参数非法".into()));
+    }
+    let mut load = |uri: &str| -> Option<(String, Vec<u8>)> {
+        let json_path = dir.join(format!("{uri}.json"));
+        let bin_path = dir.join(format!("{uri}.bin"));
+        // 3D Tiles 1.1 的 subtree 是「JSON + 二进制」两段：`.subtree` 文件里
+        // 有 magic + 头（jsonByteLength / binaryByteLength）+ json + bin。
+        // 但我们的测试常用「直接给 JSON 文本 + binary」的形式。
+        if let Ok(text) = std::fs::read_to_string(&json_path) {
+            let bin = std::fs::read(&bin_path).unwrap_or_default();
+            return Some((text, bin));
+        }
+        // `.subtree` 单文件：magic("subtree") + u64 jsonLen + u64 binLen + json + bin
+        let bytes = std::fs::read(dir.join(uri)).ok()?;
+        // Cesium `Cesium3DTileContentType.IMPLICIT_SUBTREE = "subt"`（4 字节 magic）。
+        if bytes.len() < 24 || &bytes[0..4] != b"subt" {
+            return None;
+        }
+        // 头（Cesium `parseSubtreeChunks`，172105 行）：
+        // magic(4) + version(4) + jsonByteLength(u32 @8) + 4 pad
+        //   + binaryByteLength(u32 @16) + 4 pad → json 从偏移 24 开始
+        let json_len = u32::from_le_bytes(bytes[8..12].try_into().ok()?) as usize;
+        let bin_len = u32::from_le_bytes(bytes[16..20].try_into().ok()?) as usize;
+        let json_start = 24;
+        let bin_start = json_start + json_len;
+        if bin_start + bin_len > bytes.len() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&bytes[json_start..bin_start]).to_string();
+        let bin = bytes[bin_start..bin_start + bin_len].to_vec();
+        Some((text, bin))
+    };
+    crate::implicit::expand_to_tiles(root, &implicit, &mut load)
+        .ok_or_else(|| LoadError::Implicit("expand_to_tiles 失败".into()))
 }
 
 /// 把 3D Tiles 的 `transform`（4×4 **列主序**）转成 `DMat4`。
@@ -988,5 +1051,80 @@ mod tests {
             .filter(|(_, n)| n.name == "pnts")
             .count();
         assert_eq!(n, 1, "应有一个点云节点");
+    }
+}
+
+#[cfg(test)]
+mod implicit_expand_tests {
+    use super::*;
+
+    /// **`load_tileset` 的 implicit 路径**：读 `.subtree`（单文件二进制）展开。
+    ///
+    /// 造一个临时目录：
+    /// - tileset.json：root 带 `3DTILES_implicit_tiling`，boundingVolume=box，
+    ///   content.uri 模板 `{level}/{x}/{y}.b3dm`
+    /// - `0/0/0.subtree`：subtree JSON + binary（tile 5 位全 1，content 5 位全 1，
+    ///   childSubtree 16 位全 0）
+    ///
+    /// 断言：root 上有 4 个 level1 子（含 content uri 模板替换）。
+    #[test]
+    fn load_tileset走implicit展开() {
+        let tmp = std::env::temp_dir().join("earth_rs_implicit_expand");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("0/0")).expect("建目录");
+
+        let tileset = r#"{
+            "asset": {"version": "1.1"},
+            "geometricError": 1000,
+            "root": {
+                "boundingVolume": {"box": [0,0,0, 1,0,0, 0,1,0, 0,0,1]},
+                "geometricError": 1000,
+                "refine": "REPLACE",
+                "extensions": {
+                    "3DTILES_implicit_tiling": {
+                        "subdivisionScheme": "QUADTREE",
+                        "subtreeLevels": 2,
+                        "maximumLevel": 2,
+                        "subtrees": {"uri": "{level}/{x}/{y}.subtree"},
+                        "content": {"uri": "{level}/{x}/{y}.b3dm"}
+                    }
+                }
+            }
+        }"#;
+        std::fs::write(tmp.join("tileset.json"), tileset).expect("写 tileset");
+
+        // 写 .subtree 单文件：magic "subtree" + u64 jsonLen + u64 binLen + json + bin
+        let subtree_json = r#"{"tileAvailability":{"bitstream":0},"contentAvailability":[{"bitstream":1}],"childSubtreeAvailability":{"bitstream":2},"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":1},{"buffer":0,"byteOffset":1,"byteLength":1},{"buffer":0,"byteOffset":2,"byteLength":2}]}"#;
+        let binary: [u8; 4] = [0b0001_1111, 0b0001_1111, 0, 0];
+        // Cesium 的 .subtree 头（`parseSubtreeChunks`）：
+        // magic(4) + version(4) + jsonLen(u32) + pad(4) + binLen(u32) + pad(4)
+        let mut sb = Vec::new();
+        sb.extend_from_slice(b"subt"); // magic（4 字节，Cesium IMPLICIT_SUBTREE = "subt"）
+        sb.extend_from_slice(&1u32.to_le_bytes()); // version
+        sb.extend_from_slice(&(subtree_json.len() as u32).to_le_bytes());
+        sb.extend_from_slice(&0u32.to_le_bytes()); // pad
+        sb.extend_from_slice(&(binary.len() as u32).to_le_bytes());
+        sb.extend_from_slice(&0u32.to_le_bytes()); // pad
+        sb.extend_from_slice(subtree_json.as_bytes());
+        sb.extend_from_slice(&binary);
+        std::fs::write(tmp.join("0/0/0.subtree"), &sb).expect("写 subtree");
+
+        let loaded = load_tileset(&tmp).expect("加载 implicit tileset");
+        // content 的 b3dm 文件不存在 → 加载会 skip；但 stats 会记录内容尝试。
+        // 只要不报 implicit 错误、且 tiles_visited 统计把 4 个子也算上即可。
+        // 这里主要验证「implicit 展开成功、没有返回 Implicit 错误」。
+        assert!(loaded.stats.contents_loaded == 0, "b3dm 不存在不应加载成功");
+        assert!(
+            loaded.stats.errors.iter().all(|e| !e.contains("implicit")),
+            "不应有 implicit 错误：{:?}",
+            loaded.stats.errors
+        );
+        // 展开后应有 5 个瓦片被访问（根 + 4 个 level1 子）。
+        assert_eq!(
+            loaded.stats.tiles_visited, 5,
+            "展开后应访问 5 个瓦片（根 + 4 level1），实际 {}",
+            loaded.stats.tiles_visited
+        );
+        std::fs::remove_dir_all(&tmp).ok();
     }
 }

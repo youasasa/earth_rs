@@ -60,18 +60,31 @@
 //! - 状态机：`NotRequested` → `Loading` → `Loaded` / `Failed`
 //! - 「子瓦片没加载就回退画父」（见 [`lod::traverse`] 的 `TileStatus`）
 //!
+//! - **`3DTILES_implicit_tiling` 的「展开成瓦片树」**：
+//!   [`implicit::expand_to_tiles`]（读 subtree + 可用性筛选 + `deriveBoundingVolume`
+//!   三种形态 box/region/S2 + `geometricError = root / 2^level`）；
+//!   [`loader::load_tileset`] 自动走这条路径（`.subtree` 单文件，magic `subt`）
+//! - **`3DTILES_metadata` 的 styling 全量**：`Cesium3DTileStyle` 的全部字段
+//!   （`show`/`color`/`pointSize`/`label*`/`distanceDisplayCondition`/
+//!   `scaleByDistance`/`translucencyByDistance`/`heightOffset`/`anchorLine*`/
+//!   `background*`/`image`/`disableDepthTestDistance`/`*Origin`/`lineWidth`/`meta`）；
+//!   表达式支持算术/比较/逻辑/三元/`color()`/`vec2()`/`vec4()`/字符串内插
+//! - **`3DTILES_bounding_volume_cylinder`**：解析 + 保守包围球
+//! - **`3DTILES_batch_table_hierarchy`**（[`batch_hierarchy`]）：classes/classIds/
+//!   parentCounts/parentIds 解析、父链继承查询、环路检测
+//! - **`3DTILES_content_gltf`**：`gltf_extension_used` / `gltf_extension_required`
+//! - **`3DTILES_draco_point_compression`**：draco-core 解码 pnts 点云
+//!   （POSITION / RGB / RGBA）
+//!
 //! **未支持**（明确记录，不假装有）：
-//! - **`3DTILES_implicit_tiling` 的「展开成瓦片树」**：解析/可用性查询已做，
-//!   但把 implicit 展开成 `Tile` 树交给 LOD 遍历还没接（需要读 subtree +
-//!   生成 boundingVolume；Cesium 的 `deriveBoundingVolume`）
-//! - **`3DTILES_metadata` 的 styling 全量**：只做了 `show`/`color`（表达式 /
-//!   conditions / color()），`pointSize` / `label*` / `distanceDisplayCondition`
-//!   等字段未解析（解析不报错，但不会用）
-//! - **`3DTILES_boundary_volume_cylinder`** 等其余扩展
+//! - `3DTILES_content_gltf_vector` / `3DTILES_tileset_vectors`（矢量 tileset）
+//! - `3DTILES_content_voxels` / `3DTILES_tileset_voxels`（体素 tileset）
+//! - `3DTILES_content_gltf` 的 glTF 扩展本身由 `render-gltf` 决定
 
 #![deny(missing_docs)]
 
 pub mod b3dm;
+pub mod batch_hierarchy;
 pub mod cmpt;
 pub mod i3dm;
 pub mod implicit;

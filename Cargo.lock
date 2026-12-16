@@ -474,6 +474,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d8b14ccef22fc6f5a8f4d7d768562a182c04ce9a3b3157b91390b52ddfdf1a76"
 
 [[package]]
+name = "draco-core"
+version = "2.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c9e72b31bd28988cf679d8327143002dfa27d8884877fd5779a20a4b59dddbf7"
+dependencies = [
+ "bytemuck",
+]
+
+[[package]]
 name = "env_filter"
 version = "2.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1766,6 +1775,7 @@ dependencies = [
 name = "render-tiles3d"
 version = "0.1.0"
 dependencies = [
+ "draco-core",
  "glam",
  "log",
  "render-core",

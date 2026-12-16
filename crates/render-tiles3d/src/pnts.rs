@@ -68,6 +68,9 @@ pub enum PntsError {
         /// binary 段长度。
         len: usize,
     },
+    /// **`3DTILES_draco_point_compression`** 解码失败。
+    #[error("draco 点云解码失败：{0}")]
+    Draco(String),
 }
 
 /// pnts 的 28 字节头（与 b3dm 同构）。
@@ -162,6 +165,78 @@ pub fn parse(bytes: &[u8]) -> Result<Contents, PntsError> {
         .get("POINTS_LENGTH")
         .and_then(|x| x.as_u64())
         .ok_or(PntsError::MissingField("POINTS_LENGTH"))? as usize;
+
+    // **`3DTILES_draco_point_compression`**：要素既可能明文也可能在 draco 里。
+    // Cesium 的 `parseDracoProperties`（162158）：feature table 的
+    // `extensions.3DTILES_draco_point_compression` = { properties, byteOffset, byteLength }，
+    // `byteOffset` 是相对**整个 feature table buffer** 的偏移（含 JSON 头）。
+    if let Some(draco) = v
+        .get("extensions")
+        .and_then(|e| e.get("3DTILES_draco_point_compression"))
+    {
+        let (positions, colors) = decode_draco_points(draco, ft_bin, ft_json.len(), &v)?;
+        // 后面 RTC_CENTER 等仍照常从 v 里读。
+        let rtc_center = v
+            .get("RTC_CENTER")
+            .and_then(|x| x.as_array())
+            .and_then(|a| {
+                if a.len() == 3 {
+                    Some([
+                        a[0].as_f64().unwrap_or(0.0),
+                        a[1].as_f64().unwrap_or(0.0),
+                        a[2].as_f64().unwrap_or(0.0),
+                    ])
+                } else {
+                    None
+                }
+            });
+        let mut batch_id: Option<Vec<u32>> = None;
+        if let Some(meta) = v.get("BATCH_ID")
+            && let Some(off) = meta.get("byteOffset").and_then(|x| x.as_u64())
+        {
+            let off = off as usize;
+            let ct = meta
+                .get("componentType")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(5121);
+            let size = match ct {
+                5123 => 2usize,
+                5125 => 4usize,
+                _ => 1usize,
+            };
+            let need = point_count * size;
+            if off + need <= ft_bin.len() {
+                let mut ids = Vec::with_capacity(point_count);
+                for i in 0..point_count {
+                    let o = off + i * size;
+                    let id = match ct {
+                        5123 => {
+                            u16::from_le_bytes(ft_bin[o..o + 2].try_into().expect("2 字节")) as u32
+                        }
+                        5125 => u32::from_le_bytes(ft_bin[o..o + 4].try_into().expect("4 字节")),
+                        _ => ft_bin[o] as u32,
+                    };
+                    ids.push(id);
+                }
+                batch_id = Some(ids);
+            }
+        }
+        let bt_json = cut(header.batch_table_json_len);
+        let batch_table: serde_json::Value = if bt_json.is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::from_slice(bt_json).unwrap_or(serde_json::Value::Null)
+        };
+        return Ok(Contents {
+            header,
+            point_count: positions.len(),
+            positions,
+            colors,
+            rtc_center,
+            batch_id,
+            batch_table,
+        });
+    }
 
     // POSITION：JSON 里是 {"byteOffset": N}；offset 指向 binary 段。
     let pos_off = v
@@ -452,5 +527,211 @@ mod tests {
         out.extend_from_slice(ft.as_bytes());
         out.extend_from_slice(&[0u8; 12]);
         assert!(matches!(parse(&out), Err(PntsError::OutOfRange { .. })));
+    }
+}
+
+/// draco 解码出来的（位置, 颜色）。
+type DecodedDracoPoints = (Vec<[f32; 3]>, Vec<[u8; 4]>);
+
+/// 解码 `3DTILES_draco_point_compression` 的 draco 点云。
+///
+/// 对应 Cesium `parseDracoProperties`（Cesium.js 162158）：
+/// - `featureTable.extensions.3DTILES_draco_point_compression` =
+///   `{ "properties": { "POSITION": 0, "RGB": 1, ... }, "byteOffset": N, "byteLength": M }`
+/// - `byteOffset` 相对**整个 feature table buffer**（JSON + binary）——
+///   这里减去 `ft_json_len` 得到 binary 段内偏移
+/// - 用 `draco_core::PointCloudDecoder` 解码得到 POSITION / COLOR 等属性
+fn decode_draco_points(
+    draco: &serde_json::Value,
+    ft_bin: &[u8],
+    ft_json_len: usize,
+    _ft: &serde_json::Value,
+) -> Result<DecodedDracoPoints, PntsError> {
+    let props = draco
+        .get("properties")
+        .and_then(|x| x.as_object())
+        .ok_or(PntsError::MissingField("draco.properties"))?;
+    let byte_offset = draco
+        .get("byteOffset")
+        .and_then(|x| x.as_u64())
+        .ok_or(PntsError::MissingField("draco.byteOffset"))? as usize;
+    let byte_length = draco
+        .get("byteLength")
+        .and_then(|x| x.as_u64())
+        .ok_or(PntsError::MissingField("draco.byteLength"))? as usize;
+    // byteOffset 整个 ft buffer → binary 段内偏移。
+    let bin_off = byte_offset.saturating_sub(ft_json_len);
+    if bin_off + byte_length > ft_bin.len() {
+        return Err(PntsError::OutOfRange {
+            offset: bin_off,
+            need: byte_length,
+            len: ft_bin.len(),
+        });
+    }
+    let data = &ft_bin[bin_off..bin_off + byte_length];
+
+    // draco 解码（point cloud）。
+    let mut buffer = draco_core::DecoderBuffer::new(data);
+    let mut decoder = draco_core::PointCloudDecoder::new();
+    let mut pc = draco_core::PointCloud::new();
+    decoder
+        .decode(&mut buffer, &mut pc)
+        .map_err(|e| PntsError::Draco(format!("{e:?}")))?;
+
+    let n = pc.num_points();
+    let has = |name: &str| props.contains_key(name);
+
+    // POSITION。用 `named_attribute(Position)` 拿属性；draco 解码默认会
+    // 做 dequantize（除非 set_skip_attribute_transform）。用 read_f32s
+    // 拿 f32（自动 widen 整数类型）。
+    let mut positions: Vec<[f32; 3]> = Vec::new();
+    if has("POSITION")
+        && let Some(att) = pc.named_attribute(draco_core::GeometryAttributeType::Position)
+    {
+        let vals = att.read_f32s(n, 3);
+        positions = vals
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|c| [c[0], c[1], c[2]])
+            .collect();
+    }
+    if positions.is_empty() {
+        return Err(PntsError::Draco("draco 点云缺少 POSITION".into()));
+    }
+
+    // 颜色：RGB（3 分量）→ alpha 255；RGBA（4 分量）→ 直接用。
+    let mut colors: Vec<[u8; 4]> = Vec::new();
+    if (has("RGB") || has("RGBA"))
+        && let Some(att) = pc.named_attribute(draco_core::GeometryAttributeType::Color)
+    {
+        let comps = att.num_components() as usize;
+        // `read_f32s` 会把整数类型 widen 成 f32：pnts 的颜色是 u8（0..255）
+        // → 解出来就是 0..255 的 f32，无需再缩放。
+        let vals = att.read_f32s(n, comps);
+        for i in 0..n {
+            let o = i * comps;
+            let r = vals[o].clamp(0.0, 255.0) as u8;
+            let g = vals[o + 1].clamp(0.0, 255.0) as u8;
+            let b = vals[o + 2].clamp(0.0, 255.0) as u8;
+            let a = if comps >= 4 {
+                vals[o + 3].clamp(0.0, 255.0) as u8
+            } else {
+                255
+            };
+            colors.push([r, g, b, a]);
+        }
+    }
+
+    Ok((positions, colors))
+}
+
+#[cfg(test)]
+mod draco_tests {
+    use super::*;
+    use draco_core::{
+        DataType, EncoderBuffer, EncoderOptions, GeometryAttributeType, PointAttribute, PointCloud,
+        PointCloudEncoder,
+    };
+
+    /// 用 draco 编码 3 个带颜色的点。
+    fn encode_draco_points() -> Vec<u8> {
+        let n = 3;
+        let mut pc = PointCloud::new();
+        pc.set_num_points(n);
+        let mut pos = PointAttribute::new();
+        pos.init(
+            GeometryAttributeType::Position,
+            3,
+            DataType::Float32,
+            false,
+            n,
+        );
+        let positions: [[f32; 3]; 3] = [[0.0, 0.0, 0.0], [1.0, 2.0, 3.0], [10.0, 20.0, 30.0]];
+        for (i, p) in positions.iter().enumerate() {
+            for (k, v) in p.iter().enumerate() {
+                pos.buffer_mut().write((i * 3 + k) * 4, &v.to_le_bytes());
+            }
+        }
+        pc.add_attribute(pos);
+        // 颜色：u8 RGB。
+        let mut col = PointAttribute::new();
+        col.init(GeometryAttributeType::Color, 3, DataType::Uint8, false, n);
+        let colors: [[u8; 3]; 3] = [[255, 0, 0], [0, 255, 0], [0, 0, 255]];
+        for (i, c) in colors.iter().enumerate() {
+            for (k, v) in c.iter().enumerate() {
+                col.buffer_mut().write(i * 3 + k, &[*v]);
+            }
+        }
+        pc.add_attribute(col);
+
+        let mut encoder = PointCloudEncoder::new();
+        encoder.set_point_cloud(pc);
+        let options = EncoderOptions::new();
+        let mut buffer = EncoderBuffer::new();
+        encoder.encode(&options, &mut buffer).expect("draco 编码");
+        buffer.data().to_vec()
+    }
+
+    /// **`3DTILES_draco_point_compression`**：draco 编码的点云 → pnts::parse 解码出
+    /// 3 个点（位置 + 颜色）。
+    #[test]
+    fn 解析draco点云() {
+        let draco = encode_draco_points();
+        // feature table JSON（有 draco 扩展），byteOffset 指向整个 ft buffer（JSON+binary）里
+        // draco 数据的位置。
+        // 构造：ft_json 固定长度后再算 offset。
+        let ft_json_template = |off: usize| {
+            format!(
+                r#"{{"POINTS_LENGTH":3,"extensions":{{"3DTILES_draco_point_compression":{{"properties":{{"POSITION":0,"RGB":1}},"byteOffset":{off},"byteLength":{}}}}}}}"#,
+                draco.len()
+            )
+        };
+        // 先估 ft_json 长度：offset 数字位数会变，迭代两次直到稳定。
+        let mut json_len = ft_json_template(0).len();
+        for _ in 0..3 {
+            let next = ft_json_template(json_len).len();
+            if next == json_len {
+                break;
+            }
+            json_len = next;
+        }
+        let ft_bin = &draco;
+        let ft_json = ft_json_template(json_len).into_bytes();
+        assert_eq!(ft_json.len(), json_len, "ft_json 长度应稳定");
+
+        let total = 28 + ft_json.len() + ft_bin.len();
+        let mut out = Vec::new();
+        out.extend_from_slice(b"pnts");
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&(total as u32).to_le_bytes());
+        out.extend_from_slice(&(ft_json.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(ft_bin.len() as u32).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&ft_json);
+        out.extend_from_slice(ft_bin);
+
+        let c = parse(&out).expect("解析 draco pnts");
+        assert_eq!(c.point_count, 3, "应 3 个点");
+        assert_eq!(c.positions.len(), 3);
+        // 位置：draco 默认会量化/反量化，允许误差。
+        let p = c.positions;
+        assert!(
+            (p[1][0] - 1.0).abs() < 0.01,
+            "第 2 点 x≈1，实际 {}",
+            p[1][0]
+        );
+        assert!(
+            (p[2][2] - 30.0).abs() < 0.05,
+            "第 3 点 z≈30，实际 {}",
+            p[2][2]
+        );
+        // 颜色（RGB → alpha 255）。
+        let cols = &c.colors;
+        assert_eq!(cols.len(), 3);
+        assert_eq!((cols[0][0], cols[0][1], cols[0][2]), (255, 0, 0), "点0 红");
+        assert_eq!((cols[1][0], cols[1][1], cols[1][2]), (0, 255, 0), "点1 绿");
+        assert_eq!((cols[2][0], cols[2][1], cols[2][2]), (0, 0, 255), "点2 蓝");
     }
 }
