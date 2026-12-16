@@ -1,0 +1,23 @@
+[package]
+name = "imu-demo"
+description = "示例：串口 IMU（MPU-6050）驱动立方体姿态的桌面实时渲染 demo。"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+render-core.workspace = true
+render-gpu.workspace = true
+render-wgpu.workspace = true
+render-scene.workspace = true
+wgpu.workspace = true
+winit = { workspace = true, features = ["x11"] }
+pollster.workspace = true
+glam.workspace = true
+log.workspace = true
+env_logger = "0.11"
+png = "0.18"
+
+[lints]
+workspace = true
