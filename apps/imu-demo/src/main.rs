@@ -26,7 +26,16 @@
 //! # 串口数据格式
 //!
 //! 见 [`imu::parse_line`]：支持 `q,w,x,y,z`（四元数）、`pitch,roll,yaw`
-//! （欧拉角）、`a,ax,ay,az`（加速度计）。每行一条，换行结尾。
+//! （欧拉角）、`a,ax,ay,az`（加速度计）、**`ACC ax ay az | GYRO gx gy gz`**
+//! （STM32 固件实测格式）。每行一条，换行结尾。
+//!
+//! # 画面里有什么
+//!
+//! - 一个被姿态驱动的立方体
+//! - **三根坐标轴**（红 X / 绿 Y / 蓝 Z）：从立方体表面沿 +轴伸出，
+//!   跟着立方体一起转（轴是立方体的子节点，不用每帧单独设姿态）
+//! - 地面参考平面
+//! - stdout **每 250ms 打一行**：`q`、三轴在世界里的方向、原始 acc/gyro
 
 use glam::{DMat4, DQuat, DVec3, Vec4};
 use render_core::{Camera, Geometry, Handle, Light, Material, Node, Payload, Resources, Scene};
@@ -42,7 +51,6 @@ use winit::window::{Window, WindowId};
 mod imu;
 
 /// 命令行给的 IMU 目标（`--imu COM3` / `--imu demo`）。
-#[derive(Default)]
 struct App {
     state: Option<State>,
     imu_target: Option<String>,
@@ -51,6 +59,8 @@ struct App {
     frame_count: u32,
     /// 陀螺仪换算系数（`--gyro-scale`）。
     gyro_scale: f64,
+    /// 程序启动时刻（`--screenshot` 要等够时间再截）。
+    start_time: std::time::Instant,
 }
 
 /// 有窗口之后的状态。
@@ -64,7 +74,7 @@ struct State {
     renderer: SceneRenderer,
     scene: Scene,
     resources: Resources,
-    /// 被 IMU 驱动的节点。
+    /// 被 IMU 驱动的节点（立方体）。
     imu_node: Handle,
     /// 相机（固定机位，看立方体）。
     camera: Camera,
@@ -72,6 +82,8 @@ struct State {
     imu: ImuSource,
     /// 上一帧时间（算 dt / 帧率）。
     last_frame: std::time::Instant,
+    /// 上一次打印姿态的时间（每 250ms 打一行）。
+    last_print: std::time::Instant,
     /// 最近一次姿态（写进标题栏，方便无屏幕时看日志）。
     last_quat: imu::Quat,
     /// 校准用的基准姿态的逆（C 键设）：显示 = 基准逆 × 当前姿态。
@@ -111,22 +123,36 @@ impl ImuSource {
                 demo_last: std::time::Instant::now(),
             });
         }
-        // Windows 串口设备名：`\\.\COM3`。
+        // **用 serialport 打开**（它会在内部设置 DCB 波特率）。
+        //
+        // # 为什么不用 `std::fs::File::open`
+        //
+        // 实测：`File::open("\\.\COM6")` 打开后**没设波特率**，Windows
+        // 默认 9600，而 STM32 发的是 115200 → 读到的是乱码/EOF，数据
+        // 全丢（立方体不动）。`serialport` 会 SetCommState 把波特率
+        // 设成 115200（并配 8N1 无流控）。
         let path = if target.starts_with(r"\\.\") || target.contains(':') {
             target.to_string()
         } else {
             format!(r"\\.\{target}")
         };
-        let file = std::fs::File::open(&path).map_err(|e| format!("打开串口 {path} 失败：{e}"))?;
+        let mut port = serialport::new(&path, 115_200)
+            .timeout(std::time::Duration::from_millis(200))
+            .open()
+            .map_err(|e| format!("打开串口 {path} 失败：{e}"))?;
         let (tx, rx) = std::sync::mpsc::channel::<([f64; 3], [f64; 3])>();
         std::thread::spawn(move || {
             use std::io::{BufRead, BufReader};
-            let mut reader = BufReader::new(file);
+            let mut reader = BufReader::new(&mut port);
             let mut line = String::new();
             loop {
                 line.clear();
                 match reader.read_line(&mut line) {
-                    Ok(0) => break, // EOF（拔线）
+                    Ok(0) => {
+                        // 超时（200ms 没数据）或 EOF：继续等，不退出。
+                        // （串口有超时时 read_line 返回 Ok(0)，不能当拔线。）
+                        continue;
+                    }
                     Ok(_) => {
                         // 优先按 STM32 格式（acc + gyro）解析；
                         // 解析出别的姿态格式（q / 欧拉角 / 加速度单值）
@@ -243,13 +269,20 @@ impl ApplicationHandler for App {
                 state.render();
                 if let Some(path) = &self.screenshot {
                     self.frame_count += 1;
-                    if self.frame_count >= 30 {
-                        log::info!(
-                            "截图前最后一帧姿态：q=({:.3},{:.3},{:.3},{:.3})",
+                    // 等够时间再截图：串口 5 Hz，30 帧在现代 GPU 上不到 0.2s
+                    // ——还没收到数据就退出了（截图里立方体是初始姿态）。
+                    // 所以要求「至少 40 帧 **且** 已过 1.2 秒」。
+                    if self.frame_count >= 40 && self.start_time.elapsed().as_millis() >= 1200 {
+                        let axes = imu::axes_world(state.last_quat);
+                        println!(
+                            "截图前姿态 q=({:+.3},{:+.3},{:+.3},{:+.3}) | X{:?} Y{:?} Z{:?}",
                             state.last_quat.w,
                             state.last_quat.x,
                             state.last_quat.y,
-                            state.last_quat.z
+                            state.last_quat.z,
+                            axes[0].map(|v| (v * 100.0).round() / 100.0),
+                            axes[1].map(|v| (v * 100.0).round() / 100.0),
+                            axes[2].map(|v| (v * 100.0).round() / 100.0),
                         );
                         state.save_screenshot(path);
                         event_loop.exit();
@@ -333,6 +366,62 @@ impl State {
             render_core::unit_cube().bounding_radius(),
         );
 
+        // **3 个坐标轴**（红 X / 绿 Y / 蓝 Z）：细长的杆，从原点伸出。
+        // 用 `unit_cube()` 缩放得到（沿各轴 1.8 长、0.06 粗）。用 unlit
+        // 材质，否则背光面会发黑看不清。
+        // **世界坐标轴**（红 X / 绿 Y / 蓝 Z）：粗 0.16、长 2.2，从原点
+        // 向外伸。挂在 `scene.root()` 上（**不跟立方体转**）——它们是
+        // 「世界参考方向」，立方体转的时候轴不动，方便对比。
+        // （之前挂在 imu_node 下会跟着转，且 0.08 太细看不清。）
+        let axis_specs: [(Vec4, [f64; 3], f64, &str); 3] = [
+            (
+                Vec4::new(1.0, 0.15, 0.15, 1.0),
+                [2.2, 0.16, 0.16],
+                1.1,
+                "axis-x",
+            ),
+            (
+                Vec4::new(0.15, 1.0, 0.15, 1.0),
+                [0.16, 2.2, 0.16],
+                1.1,
+                "axis-y",
+            ),
+            (
+                Vec4::new(0.2, 0.45, 1.0, 1.0),
+                [0.16, 0.16, 2.2],
+                1.1,
+                "axis-z",
+            ),
+        ];
+        for (color, scale, along, name) in axis_specs {
+            let s = DVec3::new(scale[0], scale[1], scale[2]);
+            let t = match name {
+                "axis-x" => DVec3::new(along, 0.0, 0.0),
+                "axis-y" => DVec3::new(0.0, along, 0.0),
+                _ => DVec3::new(0.0, 0.0, along),
+            };
+            // 每根轴用两条：一条沿轴、一条在原点补一个小方块（原点标记）？
+            // 简化：就一根细杆。
+            let mat = resources.add_material(Material::unlit(color));
+            let geo = resources
+                .add_geometry(Geometry {
+                    material: mat,
+                    ..render_core::unit_cube()
+                })
+                .expect("轴几何合法");
+            // 挂在 **scene.root()**（世界坐标，不跟立方体转）。
+            scene.add_child_with_radius(
+                scene.root(),
+                Node {
+                    local_transform: DMat4::from_scale_rotation_translation(s, DQuat::IDENTITY, t),
+                    payload: Some(Payload::Geometry(geo)),
+                    name: name.into(),
+                    ..Default::default()
+                },
+                render_core::unit_cube().bounding_radius() * 2.0,
+            );
+        }
+
         let ground_mat = resources.add_material(Material::solid(Vec4::new(0.22, 0.42, 0.55, 1.0)));
         let ground_geo = resources
             .add_geometry(Geometry {
@@ -355,9 +444,10 @@ impl State {
             render_core::unit_cube().bounding_radius() * 6.0,
         );
 
-        // 相机：固定机位看立方体 + 一点俯角，能看出「倾斜」。
-        let eye = DVec3::new(3.2, 2.6, 4.2);
-        let target = DVec3::new(0.0, 0.6, 0.0);
+        // 相机：固定机位看立方体 + 三根世界轴（俯视一点，能同时看到
+        // 红 X / 绿 Y / 蓝 Z 三根轴）。
+        let eye = DVec3::new(4.2, 3.6, 5.6);
+        let target = DVec3::new(0.2, 0.7, 0.0);
         let camera = Camera::new(
             eye,
             target,
@@ -393,6 +483,7 @@ impl State {
             camera,
             imu,
             last_frame: std::time::Instant::now(),
+            last_print: std::time::Instant::now(),
             last_quat: imu::Quat::IDENTITY,
             calib: imu::Quat::IDENTITY,
         })
@@ -472,22 +563,29 @@ impl State {
 
         // 3) 标题栏显示姿态（无屏幕看日志也能确认数据在变）。
         let now = std::time::Instant::now();
-        let dt = now.duration_since(self.last_frame);
+        let dt = now.duration_since(self.last_print);
         if dt.as_millis() >= 250 {
-            self.last_frame = now;
+            self.last_print = now;
+            // **实时打印 XYZ 轴**（每 250ms 一次，直接写 stdout，不需要
+            // 额外开关）：三个轴（传感器本地 X/Y/Z）在世界里指哪。
+            let axes = imu::axes_world(shown);
+            let fmt = |a: [f64; 3]| format!("({:+.2},{:+.2},{:+.2})", a[0], a[1], a[2]);
+            println!(
+                "IMU q=({:+.3},{:+.3},{:+.3},{:+.3}) | X{} Y{} Z{} | acc{} gyro{}",
+                self.last_quat.w,
+                self.last_quat.x,
+                self.last_quat.y,
+                self.last_quat.z,
+                fmt(axes[0]),
+                fmt(axes[1]),
+                fmt(axes[2]),
+                fmt(self.imu.last_acc),
+                fmt(self.imu.last_gyro),
+            );
             self.window.set_title(&format!(
                 "earth_rs — IMU 姿态 | q=({:.3},{:.3},{:.3},{:.3})",
                 self.last_quat.w, self.last_quat.x, self.last_quat.y, self.last_quat.z
             ));
-            if std::env::var_os("IMU_VERBOSE").is_some() {
-                log::info!(
-                    "q=({:.3},{:.3},{:.3},{:.3})",
-                    self.last_quat.w,
-                    self.last_quat.x,
-                    self.last_quat.y,
-                    self.last_quat.z
-                );
-            }
         }
     }
 
@@ -638,6 +736,7 @@ fn main() {
         screenshot,
         frame_count: 0,
         gyro_scale,
+        start_time: std::time::Instant::now(),
     };
     event_loop.run_app(&mut app).expect("事件循环运行");
 }

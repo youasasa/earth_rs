@@ -110,8 +110,8 @@ impl Quat {
             // up 与世界 Y 反向 → 绕 X 转 180°。
             return Some(Quat::new(0.0, 1.0, 0.0, 0.0));
         }
-        // up × Y（Y=(0,1,0)）: (up_y*0-up_z*1, up_z*0-up_x*0, up_x*1-up_y*0)
-        //                      = (-up_z, 0, up_x)
+        // 把 up 转到世界 Y 的轴：(−up_z, 0, up_x) 对 up=(0,0,1) 得 (-1,0,0)，
+        // 即**绕 X 转 -90°**——它把 Z 转到 +Y（+90° 则转 Z 到 -Y，反了）。
         let axis = [-up[2], 0.0, up[0]];
         let angle = dot.acos();
         let sin = angle.sin();
@@ -330,6 +330,19 @@ fn nlerp(a: Quat, b: Quat, t: f64) -> Quat {
     .unwrap_or(a)
 }
 
+/// 姿态四元数 → 三个轴（传感器本地 X/Y/Z）在世界坐标里的方向。
+///
+/// 给「实时打印 XYZ 轴」用：`q · X` 是立方体 X 轴在世界里指哪。
+/// 单位向量。
+pub fn axes_world(q: Quat) -> [[f64; 3]; 3] {
+    let g = q.to_glam();
+    let v = |a: glam::DVec3| {
+        let r = g * a;
+        [r.x, r.y, r.z]
+    };
+    [v(glam::DVec3::X), v(glam::DVec3::Y), v(glam::DVec3::Z)]
+}
+
 /// 没有硬件时的**模拟**姿态源（`--imu demo`）。
 ///
 /// 绕世界 Y 轴匀速转（yaw），画面里能看到立方体在转——用来验证
@@ -522,6 +535,35 @@ mod tests {
         // 模长 1（合法四元数）。
         let n = (q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z).sqrt();
         assert!((n - 1.0).abs() < 1e-9, "模长应为 1：{n}");
+    }
+
+    /// **平放**（`ACC 0 0 1`：Z 朝上）→ 立方体正放。
+    ///
+    /// 物理语义：传感器的「上」（+Z）要映射到世界的「上」（+Y）——
+    /// `q·Z = +Y`。X 轴在水平面内保持朝世界 +X。
+    /// （立方体是各向对称的，Y/Z 互换不改变「看起来正放」。
+    #[test]
+    fn 平放时立方体正放() {
+        let q = parse_line("ACC 0.00 0.00 1.00 | GYRO 0.00 0.00 0.00").expect("平放行应能解析");
+        let ax = axes_world(q);
+        // X 轴朝世界 +X
+        assert!(
+            (ax[0][0] - 1.0).abs() < 1e-6 && ax[0][1].abs() < 1e-6,
+            "X 轴应朝世界 +X：{:?}",
+            ax[0]
+        );
+        // Z 轴（传感器的上）→ 世界 +Y
+        assert!(
+            (ax[2][1] - 1.0).abs() < 1e-6 && ax[2][0].abs() < 1e-6,
+            "Z 轴应朝世界 +Y（上）：{:?}",
+            ax[2]
+        );
+        // Y 轴在水平面内（世界 Y 分量为 0）
+        assert!(
+            ax[1][1].abs() < 1e-6,
+            "Y 轴应在水平面内（世界 Y 分量为 0）：{:?}",
+            ax[1]
+        );
     }
 
     /// 不认识的行 → None（不 panic）。
