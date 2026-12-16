@@ -23,18 +23,21 @@
 //! 不是渲染引擎的一部分——引擎（`render-*`）不知道 IMU、串口、姿态
 //! 这些概念。
 //!
-//! # 串口数据格式
+//! # 串口数据格式（用户确认的语义）
 //!
-//! 见 [`imu::parse_line`]：支持 `q,w,x,y,z`（四元数）、`pitch,roll,yaw`
-//! （欧拉角）、`a,ax,ay,az`（加速度计）、**`ACC ax ay az | GYRO gx gy gz`**
-//! （STM32 固件实测格式）。每行一条，换行结尾。
+//! `ACC ax ay az | GYRO gx gy gz`：**ACC 单位 g**（1g = 9.8 m/s²），
+//! **GYRO 单位 °/s**（绕 X/Y/Z 轴的角速度）。
+//! `ACC 0.00 0.00 1.00 | GYRO 0.00 0.00 0.00` = **平放且静止**。
+//! 细节见 [`imu::parse_line`] / [`imu::GyroIntegrator`]。亦兼容
+//! `q,w,x,y,z`（四元数）、`pitch,roll,yaw`（欧拉角）、
+//! `a,ax,ay,az`（加速度计）。每行一条，换行结尾。
 //!
 //! # 画面里有什么
 //!
 //! - 一个被姿态驱动的立方体
 //! - **三根坐标轴**（红 X / 绿 Y / 蓝 Z）：从立方体表面沿 +轴伸出，
 //!   跟着立方体一起转（轴是立方体的子节点，不用每帧单独设姿态）
-//! - 地面参考平面
+//! - 地面参考平面（下方一点，不与板子共面；远处会落到画外，属正常）
 //! - stdout **每 250ms 打一行**：`q`、三轴在世界里的方向、原始 acc/gyro
 
 use glam::{DMat4, DQuat, DVec3, Vec4};
@@ -50,6 +53,32 @@ use winit::window::{Window, WindowId};
 
 mod hud;
 mod imu;
+
+/// 姿态指示板的尺寸（1.2 宽 × 1.2 高 × 0.08 厚）。
+///
+/// **薄轴是本地 Z**（不是 Y）：because 姿态 q 把传感器的 Z 转到世界 Y
+/// （上）——「板平放时板面水平」要求板的薄轴朝上，所以薄轴必须是本地 Z。
+/// （写成 Y 薄的话，板会被转成竖立，看不到板面。）
+const BOARD_SCALE: DVec3 = DVec3::new(1.2, 1.2, 0.06);
+
+/// 轴标签 X/Y/Z 的颜色（与轴同色：红/绿/蓝）。
+const AXIS_LABEL_COLORS: [[u8; 4]; 3] =
+    [[255, 80, 80, 255], [80, 255, 120, 255], [90, 140, 255, 255]];
+
+/// 姿态四元数 → `(roll, pitch, yaw)`（度）——给 HUD 用（对齐参考图）。
+///
+/// ZYX 约定：`roll = atan2(m32, m33)`，`pitch = -asin(m31)`，
+/// `yaw = atan2(m21, m22)`（矩阵列主序：`x_axis/y_axis/z_axis`）。
+fn euler_deg(q: &imu::Quat) -> (f64, f64, f64) {
+    let m = glam::DMat3::from_quat(q.to_glam());
+    let m31 = m.x_axis.z;
+    let (m32, m33) = (m.y_axis.z, m.z_axis.z);
+    let (m21, m22) = (m.y_axis.x, m.y_axis.y);
+    let roll = m32.atan2(m33).to_degrees();
+    let pitch = (-m31).clamp(-1.0, 1.0).asin().to_degrees();
+    let yaw = m21.atan2(m22).to_degrees();
+    (roll, pitch, yaw)
+}
 
 /// 命令行给的 IMU 目标（`--imu COM3` / `--imu demo`）。
 struct App {
@@ -89,8 +118,6 @@ struct State {
     last_quat: imu::Quat,
     /// **屏幕 HUD**（IMU 数据的实时文字显示）。
     hud: hud::HudRenderer,
-    /// 第一次填 HUD 文字之前（避免一上来 250ms 空白）。
-    hud_ready: bool,
     /// 校准用的基准姿态的逆（C 键设）：显示 = 基准逆 × 当前姿态。
     ///
     /// 板子竖放时，不校准的话立方体会转 150°（它的「上」是传感器的
@@ -109,8 +136,12 @@ struct ImuSource {
     last_acc: [f64; 3],
     /// 最近一次的陀螺仪（积分用）。
     last_gyro: [f64; 3],
-    /// 陀螺仪积分器（每帧 step 一次，得到平滑姿态）。
+    /// 陀螺仪积分器。
     integrator: imu::GyroIntegrator,
+    /// 最新姿态（只在收到新数据时更新）。
+    pose: imu::Quat,
+    /// 上一条串口数据的到达时间（算采样间隔 dt）。
+    last_sample: std::time::Instant,
     /// `demo` 模式：不读串口，用模拟旋转。
     demo: Option<imu::DemoImu>,
     demo_last: std::time::Instant,
@@ -123,7 +154,9 @@ impl ImuSource {
                 rx: std::sync::mpsc::channel().1,
                 last_acc: [0.0, 0.0, 0.0],
                 last_gyro: [0.0, 0.0, 0.0],
-                integrator: imu::GyroIntegrator::new(16.4),
+                integrator: imu::GyroIntegrator::new(1.0),
+                pose: imu::Quat::IDENTITY,
+                last_sample: std::time::Instant::now(),
                 demo: Some(imu::DemoImu::new(60.0)),
                 demo_last: std::time::Instant::now(),
             });
@@ -182,13 +215,15 @@ impl ImuSource {
             rx,
             last_acc: [0.0, 0.0, 0.0],
             last_gyro: [0.0, 0.0, 0.0],
-            integrator: imu::GyroIntegrator::new(16.4), // MPU-6050 ±2000dps 常见灵敏度
+            integrator: imu::GyroIntegrator::new(1.0), // 固件输出已是 °/s
+            pose: imu::Quat::IDENTITY,
+            last_sample: std::time::Instant::now(),
             demo: None,
             demo_last: std::time::Instant::now(),
         })
     }
 
-    /// 每帧取一次**姿态**（`dt` = 距上一帧秒数）。
+    /// 每帧取一次**姿态旋转矩阵**（等价的 `DMat4` 由 render() 组装）。
     ///
     /// 串口 5 Hz 的数据每次来一对 (acc, gyro)：加速度给绝对倾角，
     /// 陀螺仪给角速度；用 `GyroIntegrator` 按帧积分出平滑姿态，
@@ -210,18 +245,29 @@ impl ImuSource {
                 // 混用格式时出现。
                 continue;
             }
+            // **陀螺仪零偏校准**：串口 5Hz，每 200ms 才来一条。若每帧
+            // 都用「新读数（8°/s 旋转中）」×「每帧 dt（16ms）」去积分，
+            // 等于把 0.2 秒的转动摊薄成 0.016 秒 → 板子转得比实际慢 12 倍！
+            // 正确做法：**只在收到新数据时**把「这段间隔（≈200ms）× 本次
+            // 角速度」一次性积分进去，两次数据之间姿态保持不动。
+            let now = std::time::Instant::now();
+            let dt_sample = now
+                .duration_since(self.last_sample)
+                .as_secs_f64()
+                .clamp(0.0, 0.5);
+            self.last_sample = now;
+            // **带符号**的倾角（from_accel_signed）：保留「板子翻没翻面」，
+            // 否则积分器会把刚翻过去的板子按最短弧拽回来 → 永远翻不过去。
+            let accel_quat = imu::Quat::from_accel_signed(acc[0], acc[1], acc[2]);
+            if let Some(aq) = accel_quat {
+                self.pose = self.integrator.step(gyro, aq, dt_sample);
+            }
             self.last_acc = acc;
             self.last_gyro = gyro;
         }
-        // 要等真的有数据（acc 非零）才算「拿到第一帧」；否则首帧的
-        // 零向量会被当成姿态，把 initialized 设成 true，后面的真数据
-        // 就只能靠 0.02 的 correction 慢慢漂过来。
-        let accel_quat =
-            imu::Quat::from_accel(self.last_acc[0], self.last_acc[1], self.last_acc[2]);
-        match accel_quat {
-            Some(q) => self.integrator.step(self.last_gyro, q, dt),
-            None => self.integrator.attitude, // 还没有数据：保持现状
-        }
+        // 没收到新数据：保持上一帧姿态（不重复积分，否则会多转）。
+        let _ = dt;
+        self.pose
     }
 }
 
@@ -351,65 +397,87 @@ impl State {
             ..Default::default()
         });
         scene.add(Node {
-            payload: Some(Payload::Light(Light::ambient())),
+            payload: Some(Payload::Light(Light::Ambient {
+                color: Vec4::new(1.0, 1.0, 1.0, 1.0),
+                intensity: 0.55,
+            })),
             name: "ambient".into(),
             ..Default::default()
         });
 
-        let cube_mat = resources.add_material(Material::solid(Vec4::new(0.85, 0.55, 0.28, 1.0)));
-        let cube_geo = resources
-            .add_geometry(Geometry {
-                material: cube_mat,
-                ..render_core::unit_cube()
-            })
-            .expect("立方体几何合法");
+        // **姿态节点**（只有旋转，无缩放）：
+        //
+        //   imu_node（旋转）             ← 每帧写 local_transform = 姿态四元数
+        //     ├─ 板子（1.2×0.08×1.2 绿板）  ← 自己的 scale 在子节点上
+        //     ├─ 轴 X（红，1.6 长）
+        //     ├─ 轴 Y（绿）
+        //     └─ 轴 Z（蓝）
+        //
+        // 为什么不让板子和轴直接用同一个节点带 scale：`imu_node` 若有
+        // scale，子节点会继承它 → 轴的形状被压扁（0.16 → 0.0128 细如针）。
+        // 所以「旋转」与「各自形状」分开：imu_node 只旋转。
         let imu_node = scene.add_child_with_radius(
             scene.root(),
             Node {
                 local_transform: DMat4::IDENTITY,
-                payload: Some(Payload::Geometry(cube_geo)),
-                name: "imu-cube".into(),
+                payload: None,
+                name: "imu-pose".into(),
                 ..Default::default()
             },
-            render_core::unit_cube().bounding_radius(),
+            render_core::unit_cube().bounding_radius() * 3.0,
         );
 
-        // **3 个坐标轴**（红 X / 绿 Y / 蓝 Z）：细长的杆，从原点伸出。
-        // 用 `unit_cube()` 缩放得到（沿各轴 1.8 长、0.06 粗）。用 unlit
-        // 材质，否则背光面会发黑看不清。
-        // **世界坐标轴**（红 X / 绿 Y / 蓝 Z）：粗 0.16、长 2.2，从原点
-        // 向外伸。挂在 `scene.root()` 上（**不跟立方体转**）——它们是
-        // 「世界参考方向」，立方体转的时候轴不动，方便对比。
-        // （之前挂在 imu_node 下会跟着转，且 0.08 太细看不清。）
+        // **绿色姿态指示板**（unlit 亮绿，像参考图里的小板）。
+        let board_mat = resources.add_material(Material::solid(Vec4::new(0.12, 0.78, 0.25, 1.0)));
+        let board_geo = resources
+            .add_geometry(Geometry {
+                material: board_mat,
+                ..render_core::unit_cube()
+            })
+            .expect("板子几何合法");
+        scene.add_child_with_radius(
+            imu_node,
+            Node {
+                local_transform: DMat4::from_scale(BOARD_SCALE),
+                payload: Some(Payload::Geometry(board_geo)),
+                name: "imu-board".into(),
+                ..Default::default()
+            },
+            render_core::unit_cube().bounding_radius() * 2.0,
+        );
+
+        // **3 根本地轴**（红 X / 绿 Y / 蓝 Z）：从原点沿各轴伸出 1.6 长。
+        // 挂在 `imu_node` 下（本地轴：跟着板子一起转）。
+        // 轴长 1.6，粗 0.16；沿轴平移 0.8（让杆从原点 0 到 1.6）。
         let axis_specs: [(Vec4, [f64; 3], f64, &str); 3] = [
             (
                 Vec4::new(1.0, 0.15, 0.15, 1.0),
-                [2.2, 0.16, 0.16],
-                1.1,
+                [1.5, 0.07, 0.07],
+                0.75,
                 "axis-x",
             ),
             (
                 Vec4::new(0.15, 1.0, 0.15, 1.0),
-                [0.16, 2.2, 0.16],
-                1.1,
+                [0.07, 1.5, 0.07],
+                0.75,
                 "axis-y",
             ),
             (
                 Vec4::new(0.2, 0.45, 1.0, 1.0),
-                [0.16, 0.16, 2.2],
-                1.1,
+                [0.07, 0.07, 1.5],
+                0.75,
                 "axis-z",
             ),
         ];
         for (color, scale, along, name) in axis_specs {
             let s = DVec3::new(scale[0], scale[1], scale[2]);
+            // 从板心（本地原点，也就是板子中心）沿各轴伸出。
+            let base = DVec3::ZERO;
             let t = match name {
-                "axis-x" => DVec3::new(along, 0.0, 0.0),
-                "axis-y" => DVec3::new(0.0, along, 0.0),
-                _ => DVec3::new(0.0, 0.0, along),
+                "axis-x" => base + DVec3::new(along, 0.0, 0.0),
+                "axis-y" => base + DVec3::new(0.0, along, 0.0),
+                _ => base + DVec3::new(0.0, 0.0, along),
             };
-            // 每根轴用两条：一条沿轴、一条在原点补一个小方块（原点标记）？
-            // 简化：就一根细杆。
             let mat = resources.add_material(Material::unlit(color));
             let geo = resources
                 .add_geometry(Geometry {
@@ -417,9 +485,8 @@ impl State {
                     ..render_core::unit_cube()
                 })
                 .expect("轴几何合法");
-            // 挂在 **scene.root()**（世界坐标，不跟立方体转）。
             scene.add_child_with_radius(
-                scene.root(),
+                imu_node,
                 Node {
                     local_transform: DMat4::from_scale_rotation_translation(s, DQuat::IDENTITY, t),
                     payload: Some(Payload::Geometry(geo)),
@@ -430,7 +497,7 @@ impl State {
             );
         }
 
-        let ground_mat = resources.add_material(Material::solid(Vec4::new(0.22, 0.42, 0.55, 1.0)));
+        let ground_mat = resources.add_material(Material::solid(Vec4::new(0.35, 0.45, 0.55, 1.0)));
         let ground_geo = resources
             .add_geometry(Geometry {
                 material: ground_mat,
@@ -441,9 +508,9 @@ impl State {
             scene.root(),
             Node {
                 local_transform: DMat4::from_scale_rotation_translation(
-                    DVec3::new(6.0, 0.08, 6.0),
+                    DVec3::new(10.0, 0.04, 10.0),
                     DQuat::IDENTITY,
-                    DVec3::new(0.0, -1.6, 0.0),
+                    DVec3::new(0.0, -1.3, 0.0),
                 ),
                 payload: Some(Payload::Geometry(ground_geo)),
                 name: "ground".into(),
@@ -454,8 +521,8 @@ impl State {
 
         // 相机：固定机位看立方体 + 三根世界轴（俯视一点，能同时看到
         // 红 X / 绿 Y / 蓝 Z 三根轴）。
-        let eye = DVec3::new(4.2, 3.6, 5.6);
-        let target = DVec3::new(0.2, 0.7, 0.0);
+        let eye = DVec3::new(3.2, 3.0, 4.2);
+        let target = DVec3::new(0.0, 0.0, 0.0);
         let camera = Camera::new(
             eye,
             target,
@@ -497,7 +564,6 @@ impl State {
             last_quat: imu::Quat::IDENTITY,
             calib: imu::Quat::IDENTITY,
             hud,
-            hud_ready: false,
         })
     }
 
@@ -523,14 +589,18 @@ impl State {
     fn render(&mut self) {
         // 1) 每帧取一次姿态（陀螺仪积分 + 加速度计校正）并写进节点。
         let now = std::time::Instant::now();
-        let dt = now.duration_since(self.last_frame).as_secs_f64().min(0.1);
+        let dt = now.duration_since(self.last_frame).as_secs_f64().min(0.5);
         self.last_frame = now;
         let q = self.imu.step(dt);
         self.last_quat = q;
         // 显示姿态 = 校准逆 × 当前姿态（校准前 calib = 单位四元数，不改变）。
+        // **不做自动校准**：from_accel 已把「上 = acĉ（比力方向）」转到世界 Y，
+        // ACC 0 0 1 的平放状态自然就是「本地 Z 朝上、X/Y 水平」。
         let shown = imu::mul_quat(self.calib, q);
         if let Some(node) = self.scene.get_mut(self.imu_node) {
-            // 立方体只改旋转、不改位置。
+            // **旋转 × 缩放**：板子（1.2×0.08×1.2）的 scale 不能丢，
+            // 单纯 `from_quat` 会把它变回 1×1×1 的方块。
+            // imu_node 只有旋转（板子/轴自己的 scale 在子节点上）。
             node.local_transform = DMat4::from_quat(shown.to_glam());
         }
 
@@ -572,18 +642,40 @@ impl State {
         });
 
         // 2.5) **屏幕 HUD**：把 IMU 数据实时画到左上角（LoadOp::Load，
-        // 叠在 3D 画面之上）。每隔 250ms 更新一次文字。
-        if self.last_print.elapsed().as_millis() >= 250 || !self.hud_ready {
-            self.hud_ready = true;
-            let axes = imu::axes_world(shown);
-            let fmt = |a: [f64; 3]| format!("{:+.2},{:+.2},{:+.2}", a[0], a[1], a[2]);
-            let a = self.imu.last_acc;
-            let g = self.imu.last_gyro;
-            self.hud.set_lines(&[
+        // 叠在 3D 画面之上）。文字每 250ms 更新；轴标签 X/Y/Z 每帧按
+        // 3D 轴端点的投影位置更新。
+        let axes = imu::axes_world(shown);
+        // 轴端点（世界坐标）：板子本地 (1.6,0,0) 等经板子旋转 → 世界。
+        let g = shown.to_glam();
+        let axis_ends = [
+            g * glam::DVec3::new(1.5, 0.0, 0.0),
+            g * glam::DVec3::new(0.0, 1.5, 0.0),
+            g * glam::DVec3::new(0.0, 0.0, 1.5),
+        ];
+        let vp = self.camera.viewport;
+        let mut labels: Vec<(char, (f32, f32), [u8; 4])> = Vec::new();
+        for (i, ch) in ['X', 'Y', 'Z'].iter().enumerate() {
+            let (ndc, w) = self.camera.project(axis_ends[i]);
+            if w > 0.0 {
+                let sx = ((ndc.x * 0.5 + 0.5) * vp.0 as f64) as f32;
+                // NDC y 向上 → 屏幕 y 向下。
+                let sy = ((1.0 - (ndc.y * 0.5 + 0.5)) * vp.1 as f64) as f32;
+                labels.push((*ch, (sx - 12.0, sy - 16.0), AXIS_LABEL_COLORS[i]));
+            }
+        }
+        // 每帧重画 HUD（text + 轴标签）：标签位置随姿态变，必须每帧更新。
+        let fmt = |a: [f64; 3]| format!("{:+.2},{:+.2},{:+.2}", a[0], a[1], a[2]);
+        let a = self.imu.last_acc;
+        let gy = self.imu.last_gyro;
+        // Roll / Pitch / Yaw（度）——从姿态四元数算（参考图里那种）。
+        let (roll, pitch, yaw) = euler_deg(&shown);
+        self.hud.set_text_and_labels(
+            &[
                 format!(
                     "COM6  acc({:+.2},{:+.2},{:+.2})  gyro({:+.2},{:+.2},{:+.2})",
-                    a[0], a[1], a[2], g[0], g[1], g[2]
+                    a[0], a[1], a[2], gy[0], gy[1], gy[2]
                 ),
+                format!("Roll {:+.1}  Pitch {:+.1}  Yaw {:+.1}", roll, pitch, yaw),
                 format!(
                     "q=({:+.3},{:+.3},{:+.3},{:+.3})",
                     shown.w, shown.x, shown.y, shown.z
@@ -594,8 +686,9 @@ impl State {
                     fmt(axes[1]),
                     fmt(axes[2])
                 ),
-            ]);
-        }
+            ],
+            &labels,
+        );
         self.hud.prepare(&self.queue);
         self.hud.draw(&mut encoder, &view);
 
@@ -762,9 +855,8 @@ fn main() {
         .iter()
         .position(|a| a == "--screenshot")
         .and_then(|i| args.get(i + 1).cloned());
-    // `--gyro-scale <f>`：陀螺仪读数是「每度/秒多少原始单位」。
-    // 固件若已输出 °/s，传 1（默认）；若是 LSB（MPU-6050 ±2000dps
-    // 常见 16.4），传 16.4。
+    // `--gyro-scale <f>`：**仅当固件输出原始 LSB 时**才需要（每 °/s
+    // 多少 LSB，MPU-6050 ±2000dps 是 16.4）。本固件已输出 °/s，默认 1。
     let gyro_scale = args
         .iter()
         .position(|a| a == "--gyro-scale")
