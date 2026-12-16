@@ -48,6 +48,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
+mod hud;
 mod imu;
 
 /// 命令行给的 IMU 目标（`--imu COM3` / `--imu demo`）。
@@ -86,6 +87,10 @@ struct State {
     last_print: std::time::Instant,
     /// 最近一次姿态（写进标题栏，方便无屏幕时看日志）。
     last_quat: imu::Quat,
+    /// **屏幕 HUD**（IMU 数据的实时文字显示）。
+    hud: hud::HudRenderer,
+    /// 第一次填 HUD 文字之前（避免一上来 250ms 空白）。
+    hud_ready: bool,
     /// 校准用的基准姿态的逆（C 键设）：显示 = 基准逆 × 当前姿态。
     ///
     /// 板子竖放时，不校准的话立方体会转 150°（它的「上」是传感器的
@@ -138,6 +143,9 @@ impl ImuSource {
         };
         let mut port = serialport::new(&path, 115_200)
             .timeout(std::time::Duration::from_millis(200))
+            // 不动 DTR：很多 CH340 板把 DTR 接 STM32 的 NRST（一键下载
+            // 电路），拉低会复位板子 → 一打开就把它弄停了。
+            .dtr_on_open(false)
             .open()
             .map_err(|e| format!("打开串口 {path} 失败：{e}"))?;
         let (tx, rx) = std::sync::mpsc::channel::<([f64; 3], [f64; 3])>();
@@ -470,6 +478,8 @@ impl State {
                 .unwrap_or("demo（未指定 --imu，默认模拟）")
         );
 
+        let hud = hud::HudRenderer::new(&device, &queue, config.format);
+
         Ok(Self {
             window,
             surface,
@@ -486,6 +496,8 @@ impl State {
             last_print: std::time::Instant::now(),
             last_quat: imu::Quat::IDENTITY,
             calib: imu::Quat::IDENTITY,
+            hud,
+            hud_ready: false,
         })
     }
 
@@ -558,6 +570,35 @@ impl State {
             target: &view,
             encoder: &mut encoder,
         });
+
+        // 2.5) **屏幕 HUD**：把 IMU 数据实时画到左上角（LoadOp::Load，
+        // 叠在 3D 画面之上）。每隔 250ms 更新一次文字。
+        if self.last_print.elapsed().as_millis() >= 250 || !self.hud_ready {
+            self.hud_ready = true;
+            let axes = imu::axes_world(shown);
+            let fmt = |a: [f64; 3]| format!("{:+.2},{:+.2},{:+.2}", a[0], a[1], a[2]);
+            let a = self.imu.last_acc;
+            let g = self.imu.last_gyro;
+            self.hud.set_lines(&[
+                format!(
+                    "COM6  acc({:+.2},{:+.2},{:+.2})  gyro({:+.2},{:+.2},{:+.2})",
+                    a[0], a[1], a[2], g[0], g[1], g[2]
+                ),
+                format!(
+                    "q=({:+.3},{:+.3},{:+.3},{:+.3})",
+                    shown.w, shown.x, shown.y, shown.z
+                ),
+                format!(
+                    "X({}) Y({}) Z({})",
+                    fmt(axes[0]),
+                    fmt(axes[1]),
+                    fmt(axes[2])
+                ),
+            ]);
+        }
+        self.hud.prepare(&self.queue);
+        self.hud.draw(&mut encoder, &view);
+
         self.queue.submit([encoder.finish()]);
         self.queue.present(frame);
 
@@ -623,6 +664,9 @@ impl State {
             target: &view,
             encoder: &mut enc,
         });
+        // 截图路径也要叠 HUD（与窗口里看到的一致）。
+        self.hud.prepare(&self.queue);
+        self.hud.draw(&mut enc, &view);
         let unpadded = w * 4;
         let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
         let padded = unpadded.div_ceil(align) * align;
