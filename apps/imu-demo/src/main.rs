@@ -422,8 +422,14 @@ impl State {
             render_core::unit_cube().bounding_radius() * 3.0,
         );
 
-        // **绿色姿态指示板**（unlit 亮绿，像参考图里的小板）。
-        let board_mat = resources.add_material(Material::solid(Vec4::new(0.12, 0.78, 0.25, 1.0)));
+        // **绿色姿态指示板**：必须用 **unlit**。
+        //
+        // 板子平放时板面法线 = 世界 +Y，而 sun 的光照方向也是斜向下
+        // （Light::sun() 的传播方向 y 分量为负）→ `dot(N, -sun) < 0`，
+        // 受光材质只有环境光，板面和地面颜色几乎一样、肉眼看不见
+        // （实测截图里只剩一根绿轴）。参考图里那种「亮绿色平板」是
+        // 自发光色块，所以用 unlit。
+        let board_mat = resources.add_material(Material::unlit(Vec4::new(0.15, 0.85, 0.3, 1.0)));
         let board_geo = resources
             .add_geometry(Geometry {
                 material: board_mat,
@@ -492,7 +498,7 @@ impl State {
             );
         }
 
-        let ground_mat = resources.add_material(Material::solid(Vec4::new(0.35, 0.45, 0.55, 1.0)));
+        let ground_mat = resources.add_material(Material::solid(Vec4::new(0.28, 0.36, 0.46, 1.0)));
         let ground_geo = resources
             .add_geometry(Geometry {
                 material: ground_mat,
