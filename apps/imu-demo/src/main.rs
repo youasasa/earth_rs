@@ -498,7 +498,7 @@ impl State {
             );
         }
 
-        let ground_mat = resources.add_material(Material::solid(Vec4::new(0.28, 0.36, 0.46, 1.0)));
+        let ground_mat = resources.add_material(Material::solid(Vec4::new(0.18, 0.25, 0.34, 1.0)));
         let ground_geo = resources
             .add_geometry(Geometry {
                 material: ground_mat,
